@@ -49,6 +49,13 @@ def pick_local_text_model(models: list[str], *, preferred: str = "") -> str:
         return pref
     text_models = [m for m in clean if not any(h in m.lower() for h in _NON_TEXT_MODEL_HINTS)]
     pool = text_models or clean
+    gptfree = [m for m in pool if m.lower().startswith("gptfree-pool/")]
+    if gptfree:
+        for m in gptfree:
+            low = m.lower()
+            if any(h in low for h in ("gpt-6-mini", "gpt-5-6-mini", "gpt-6-luna", "gpt-6", "auto")):
+                return m
+        return gptfree[0]
     for m in pool:
         low = m.lower()
         if any(h in low for h in _FAST_TEXT_HINTS) and "pro" not in low and "opus" not in low:
