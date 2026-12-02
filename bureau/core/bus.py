@@ -22,6 +22,7 @@ class Event:
     type: str
     data: Any
     ts: str = ""
+    confidential: int = 0
 
 
 @dataclass
@@ -30,6 +31,7 @@ class Subscription:
     loop: asyncio.AbstractEventLoop
     dropped: int = 0
     closed: bool = False
+    allow_confidential: bool = False
     _bus: "EventBus | None" = field(default=None, repr=False)
 
     async def get(self, timeout: float | None = None) -> Event | None:
@@ -45,6 +47,18 @@ class Subscription:
             self._bus.unsubscribe(self)
 
 
+def _is_confidential_payload(data: Any, confidential: int | bool = 0) -> bool:
+    if bool(confidential):
+        return True
+    if isinstance(data, dict):
+        if bool(data.get("confidential")):
+            return True
+        nested = data.get("report") or data.get("group") or data.get("stage")
+        if isinstance(nested, dict) and bool(nested.get("confidential")):
+            return True
+    return False
+
+
 class EventBus:
     def __init__(self, maxsize: int = 256, tz: str = "Asia/Shanghai") -> None:
         self.maxsize = maxsize
@@ -53,9 +67,14 @@ class EventBus:
         self._lock = threading.Lock()
         self.published = 0
 
-    def subscribe(self, maxsize: int | None = None) -> Subscription:
+    def subscribe(self, maxsize: int | None = None, *, allow_confidential: bool = False) -> Subscription:
         loop = asyncio.get_running_loop()
-        sub = Subscription(queue=asyncio.Queue(maxsize or self.maxsize), loop=loop, _bus=self)
+        sub = Subscription(
+            queue=asyncio.Queue(maxsize or self.maxsize),
+            loop=loop,
+            allow_confidential=bool(allow_confidential),
+            _bus=self,
+        )
         with self._lock:
             self._subs.append(sub)
         return sub
@@ -71,14 +90,20 @@ class EventBus:
         with self._lock:
             return len(self._subs)
 
-    def publish(self, type_: str, data: Any = None) -> None:
-        event = Event(type=type_, data=data if data is not None else {},
-                      ts=datetime.now(self.tz).isoformat(timespec="seconds"))
+    def publish(self, type_: str, data: Any = None, *, confidential: int | bool = 0) -> None:
+        payload = data if data is not None else {}
+        is_conf = 1 if _is_confidential_payload(payload, confidential) else 0
+        event = Event(type=type_, data=payload,
+                      ts=datetime.now(self.tz).isoformat(timespec="seconds"),
+                      confidential=is_conf)
         self.published += 1
         with self._lock:
             subs = list(self._subs)
         for sub in subs:
             if sub.closed:
+                continue
+            # 闸 3（SSE 推送流强隔离）：涉密事件严禁投递给任何公开 SSE 订阅者
+            if event.confidential and not sub.allow_confidential:
                 continue
             try:
                 running = asyncio.get_running_loop()

@@ -130,18 +130,29 @@ def _num(sec: str, key: str, v: Any, lo: float, hi: float, *, integer: bool = Tr
 
 
 def _validate_v2(patch: dict[str, Any]) -> None:
-    """v2 新增设置项的取值范围（docs/V2_KNOWLEDGE.md §6）。"""
+    """v2 新增设置项的取值范围（含解除篇数死锁、预算护栏、联网搜索 follow_llm 解绑）。"""
     pipe = patch.get("pipeline") or {}
     if "risk_policy" in pipe and pipe["risk_policy"] not in RISK_POLICIES:
         raise ApiError(400, "invalid_risk_policy", f"risk_policy 只能是 {' / '.join(RISK_POLICIES)}",
                        "label：只标注不扣分（推荐）；flag：标注并降权；drop：剔除")
-    for key, lo, hi, integer in (("max_features", 8, 15, True), ("risk_penalty", 0, 5, False), ("top_n", 1, 20, True),
-                                 ("group_digest_min_msgs", 0, 100000, True), ("group_digest_max", 1, 50, True)):
+    for key, lo, hi, integer in (
+        ("max_features", 0, 200, True),
+        ("max_tokens_per_run", 0, 50_000_000, True),
+        ("max_duration_sec", 0, 86400, True),
+        ("risk_penalty", 0, 5, False),
+        ("top_n", 1, 20, True),
+        ("group_digest_min_msgs", 0, 100000, True),
+        ("group_digest_max", 1, 50, True),
+    ):
         if key in pipe:
             _num("pipeline", key, pipe[key], lo, hi, integer=integer)
+    llm = patch.get("llm") or {}
+    for key, lo, hi, integer in (("max_tokens_per_run", 0, 50_000_000, True), ("max_duration_sec", 0, 86400, True)):
+        if key in llm:
+            _num("llm", key, llm[key], lo, hi, integer=integer)
     research = patch.get("research") or {}
-    if "provider" in research and research["provider"] not in ("deepseek", "none"):
-        raise ApiError(400, "invalid_settings", "research.provider 只能是 deepseek / none")
+    if "provider" in research and research["provider"] not in ("follow_llm", "magpie", "deepseek", "none"):
+        raise ApiError(400, "invalid_settings", "research.provider 只能是 follow_llm / magpie / deepseek / none")
     for key, lo, hi in (("max_searches", 0, 500), ("max_fetches", 0, 500), ("per_article_queries", 1, 3)):
         if key in research:
             _num("research", key, research[key], lo, hi)
@@ -177,7 +188,7 @@ async def llm_test(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict
     body = await json_body(request)
     name = str(body.get("provider") or ctx.config.get("llm.provider") or "auto")
     if name == "auto":
-        for cand in ("openai_compat", "anthropic", "claude_code"):
+        for cand in ("openai_compat", "anthropic", "claude_code", "codex_cli", "agy_cli"):
             if build_provider(ctx, cand).ready()[0]:
                 name = cand
                 break

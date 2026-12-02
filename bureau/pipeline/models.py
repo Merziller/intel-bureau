@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
@@ -31,6 +32,7 @@ class CleanMsg:
     thread_id: str = ""
     raw_text: str = ""           # v2：数据库原文（未脱敏），提示词原文、提取码从这里截取
     media: dict[str, Any] | None = None     # v2：图片 / 文件候选 {kind, name, attachment}
+    confidential: int = 0        # 0=公开群, 1=涉密签约群（NDA）
 
     @property
     def source_text(self) -> str:
@@ -68,6 +70,7 @@ class Chunk:
     hash: str
     priority: float = 0.0
     route: str = "llm"           # llm / offline
+    confidential: int = 0        # 0=公开群, 1=涉密签约群（NDA）
 
 
 @dataclass
@@ -98,6 +101,7 @@ class Candidate:
     tool_notes: list[dict[str, Any]] = field(default_factory=list)    # [{tool, scene, verdict, msg}]
     media_refs: list[dict[str, Any]] = field(default_factory=list)    # [{msg, why}]
     privacy: bool = False
+    confidential: int = 0        # 0=公开群, 1=涉密签约群（NDA）
 
 
 @dataclass
@@ -148,6 +152,9 @@ class Item:
     research: list[dict[str, Any]] = field(default_factory=list)     # [{n, title, url, excerpt}]
     media: list[dict[str, Any]] = field(default_factory=list)        # 取回并处理后的媒体（MediaDTO 雏形）
     kb_id: str | None = None
+    confidential: int = 0                                            # 0=公开群, 1=涉密签约群（NDA）
+    arbitrage_score: float = 0.0                                     # 商业价值热度（0~100，与合规风险分离）
+    compliance_risk_score: float = 0.0                               # 合规风险雷达分（0~100，不归零）
 
 
 @dataclass
@@ -197,13 +204,16 @@ class RunContext:
     llm_reason: str = ""
     totals: dict[str, Any] = field(default_factory=dict)
     failed_groups: list[str] = field(default_factory=list)
-    budget_capped: int = 0               # 因达到单次费用上限而改用离线提取的块数
+    budget_capped: int = 0               # 因达到单次费用/token/时长护栏而改用离线提取的块数
     budget_warned: bool = False
+    started_monotonic: float = field(default_factory=time.monotonic)
     # ---- v2 ----
     media: list[dict[str, Any]] = field(default_factory=list)       # 被引用的图片与文档（处理后）
     resources: list[dict[str, Any]] = field(default_factory=list)   # 资源库条目（ResourceDTO）
     digests: list[dict[str, Any]] = field(default_factory=list)     # 分群摘要（GroupDigestDTO）
     v2: dict[str, Any] = field(default_factory=dict)                # 其它 v2 中间结果（overview 摘要、计数、跳过原因）
+    confidential_report: dict[str, Any] = field(default_factory=dict)   # 涉密签约群独立红锁水印内参报告
+    confidential_stats: dict[str, Any] = field(default_factory=dict)    # 涉密签约群独立统计（严禁与公开 rc.stats 混用）
 
     @property
     def tz(self) -> str:
@@ -221,14 +231,38 @@ class RunContext:
             cur = cur[part]
         return cur
 
-    def budget_exhausted(self) -> tuple[bool, bool]:
-        """单次运行的模型费用是否已达上限（llm.max_cost_cny，0 或未设置表示不限）。
-        返回 (是否已达上限, 是否第一次发现)，调用方据此只告警一次。"""
+    def budget_reason(self) -> str | None:
+        """检查费用（llm.max_cost_cny）、单轮 token（pipeline.max_tokens_per_run）与时长（pipeline.max_duration_sec）护栏。"""
         try:
-            cap = float(self.cfg("llm.max_cost_cny", 0) or 0)
+            cost_cap = float(self.cfg("llm.max_cost_cny", 0) or 0)
         except (TypeError, ValueError):
-            cap = 0.0
-        if cap <= 0 or float(self.totals.get("cost_cny", 0.0)) < cap:
+            cost_cap = 0.0
+        if cost_cap > 0 and float(self.totals.get("cost_cny", 0.0)) >= cost_cap:
+            return f"费用已达上限 ¥{cost_cap:g}"
+        try:
+            tok_raw = self.cfg("pipeline.max_tokens_per_run", None)
+            if tok_raw is None:
+                tok_raw = self.cfg("llm.max_tokens_per_run", 0)
+            tok_cap = int(tok_raw or 0)
+        except (TypeError, ValueError):
+            tok_cap = 0
+        used_tokens = int(self.totals.get("tokens_in", 0)) + int(self.totals.get("tokens_out", 0))
+        if tok_cap > 0 and used_tokens >= tok_cap:
+            return f"单轮 token 消耗已达上限 {tok_cap:,}"
+        try:
+            dur_raw = self.cfg("pipeline.max_duration_sec", None)
+            if dur_raw is None:
+                dur_raw = self.cfg("llm.max_duration_sec", 0)
+            dur_cap = float(dur_raw or 0)
+        except (TypeError, ValueError):
+            dur_cap = 0.0
+        if dur_cap > 0 and (time.monotonic() - self.started_monotonic) >= dur_cap:
+            return f"单轮运行耗时已达上限 {dur_cap:g} 秒"
+        return None
+
+    def budget_exhausted(self) -> tuple[bool, bool]:
+        """单次运行是否触发任一预算护栏（费用 / token / 时长）。返回 (是否触发, 是否首次发现)。"""
+        if self.budget_reason() is None:
             return False, False
         first = not self.budget_warned
         self.budget_warned = True

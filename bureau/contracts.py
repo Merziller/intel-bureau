@@ -17,6 +17,8 @@ class Platform(str, Enum):
     WECHAT = "wechat"
     QQ = "qq"
     FEISHU = "feishu"
+    DINGTALK = "dingtalk"
+    WECOM = "wecom"
     DEMO = "demo"
 
 
@@ -24,6 +26,8 @@ PLATFORM_LABELS: dict[Platform, str] = {
     Platform.WECHAT: "微信",
     Platform.QQ: "QQ",
     Platform.FEISHU: "飞书",
+    Platform.DINGTALK: "钉钉",
+    Platform.WECOM: "企业微信",
     Platform.DEMO: "演示",
 }
 

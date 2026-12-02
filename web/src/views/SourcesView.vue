@@ -34,6 +34,9 @@ onMounted(load)
         <span v-if="dtos.find((d) => d.platform === p)" class="hs" :style="{ color: HEALTH[dtos.find((d) => d.platform === p)!.health].color }">●</span>
       </button>
     </div>
+    <div class="nda-callout">
+      <b>🔒 涉密四闸物理级隔离：</b>在下方群列表中将签约 / 内部群标记为「涉密 NDA」后，其消息、热词、FTS5 检索、SSE 实时流、Word 导出与公开网盘进货流均强制隔离，绝不混入公开渠道。
+    </div>
     <div class="top">
       <PlatformConfig :platform="tab" :dto="dto" @updated="onUpdated" />
       <ImportBox :platform="tab" @imported="version++" />
@@ -45,5 +48,7 @@ onMounted(load)
 <style scoped>
 .pd { width: 8px; height: 8px; border-radius: 50%; box-shadow: 0 0 6px currentColor; }
 .hs { font-size: 9px; }
+.nda-callout { padding: 9px 14px; border: 1px solid rgba(255, 77, 94, 0.42); background: rgba(255, 77, 94, 0.08); color: var(--text-1); font-size: 12.5px; border-radius: 3px; }
+.nda-callout b { color: #ff7b88; }
 .top { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 18px; align-items: start; }
 </style>

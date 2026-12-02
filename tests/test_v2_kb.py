@@ -88,12 +88,15 @@ def test_migration_adds_only_and_v1_code_still_works(tmp_path):
     conn.close()
     db = Database(path, backup_dir=tmp_path / "backups")
     try:
-        assert db.user_version == LATEST_VERSION == 2
+        assert db.user_version == LATEST_VERSION == 3
         assert {"kb_articles", "kb_versions"} <= set(db.tables()) and db.kb_fts_enabled
+        for tbl in ("groups", "messages", "kb_articles", "reports", "intel_items"):
+            cols = {r["name"] for r in db.query(f"PRAGMA table_info({tbl})")}
+            assert "confidential" in cols, tbl
         assert list((tmp_path / "backups").glob("bureau-v1-*.db"))                       # 迁移前已备份
         store = Store(db)
         old = store.get_report("rpt-old")
-        assert old["title"] == "旧报告" and old["v2_data"] == {}                         # 已有数据不变
+        assert old["title"] == "旧报告" and old["v2_data"] == {} and old["confidential"] == 0   # 已有数据不变
         # v1 代码的写法（显式列清单、不带 v2_data）在新结构上照常可用
         store.save_report({"id": "rpt-v1", "run_id": "r", "title": "t", "date_label": "d", "window_label": "w",
                            "window_start": "s", "window_end": "e"}, [])

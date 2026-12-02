@@ -119,8 +119,9 @@ def resource_line(x: dict[str, Any]) -> list[Any]:
 def article_blocks(it: Item, art: dict[str, Any], sources: list[dict[str, Any]]) -> list[mb.Block]:
     flags = "、".join(it.risk_flags)
     src = "；".join(src_line(s) for s in sources[:4]) + (f" 等 {len(sources)} 处" if len(sources) > 4 else "")
+    dual_score = f"｜商业热度：{it.arbitrage_score:g}｜合规风险：{it.compliance_risk_score:g}"
     B: list[mb.Block] = [mb.h(1, f"{it.seq:02d}-{art['title']}"),
-                         mb.note(f"分类：{it.category}｜来源：{src or '—'}" + (f"｜{flags}" if flags else ""), "meta"),
+                         mb.note(f"分类：{it.category}｜来源：{src or '—'}{dual_score}" + (f"｜{flags}" if flags else ""), "meta"),
                          *mb.p([("b", "一句话"), "：" + art["hook"]])]
     B.append(mb.h(2, "背景与群内讨论"))
     for para in art["background"] or [it.summary]:
@@ -244,8 +245,10 @@ async def llm_article(rc: RunContext, provider: Any, it: Item, cache: LLMCache, 
     data_text = json.dumps(article_input(it), ensure_ascii=False)
     system, user = render_prompt(rc.app.paths.prompts, "article",
                                  {"data": data_text, "window": window_label(rc.start, rc.end, rc.tz)})
-    key = cache_key("article", provider.name, provider.model, system, user)
-    hit = cache.get(key)
+    conf_flag = 1 if int(getattr(it, "confidential", 0)) else 0
+    key = cache_key("article", f"conf:{conf_flag}", provider.name, provider.model, system, user)
+    active_cache = LLMCache(cache.dir / "confidential", enabled=cache.enabled) if conf_flag else cache
+    hit = active_cache.get(key)
     out: ArticleOut | None = None
     if hit is not None:
         try:
@@ -271,5 +274,5 @@ async def llm_article(rc: RunContext, provider: Any, it: Item, cache: LLMCache, 
                     prompt = user + f"\n\n你上一次的输出没有通过校验：{str(exc)[:300]}\n请只输出符合要求的 JSON。"
         if out is None:
             return None
-        cache.put(key, {"parsed": out.model_dump(), "provider": provider.name})
+        active_cache.put(key, {"parsed": out.model_dump(), "provider": provider.name, "confidential": conf_flag})
     return from_llm(out, it, data_text, research_note, provider.name)

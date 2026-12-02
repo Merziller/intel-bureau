@@ -19,6 +19,10 @@ const emit = defineEmits<{ open: [seq: number] }>()
       </div>
       <h4 class="tt">{{ a.title }}</h4>
       <p class="hk">{{ a.hook }}</p>
+      <div v-if="a.arbitrage_score != null || a.compliance_risk_score != null" class="dual">
+        <span class="db arb">商业热度 <b class="num">{{ (a.arbitrage_score ?? 0).toFixed(1) }}</b></span>
+        <span class="db comp" :class="{ high: (a.compliance_risk_score ?? 0) >= 60 }">合规风险 <b class="num">{{ (a.compliance_risk_score ?? 0).toFixed(1) }}</b></span>
+      </div>
       <div class="ft">
         <span class="src ellipsis">{{ srcSummary(a.sources) }}</span>
         <RiskBadge :flags="a.risk_flags" :max="2" sm />
@@ -39,6 +43,12 @@ const emit = defineEmits<{ open: [seq: number] }>()
 .img { margin-left: auto; font-size: 11.5px; color: var(--text-2); border: 1px solid var(--line); padding: 0 6px; border-radius: 2px; }
 .tt { margin: 0; font-size: 16px; line-height: 1.5; color: var(--text-0); font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .hk { margin: 0; font-size: 13.5px; line-height: 1.65; color: var(--text-1); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.dual { display: flex; flex-wrap: wrap; gap: 6px; }
+.db { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; font-size: 11.5px; border-radius: 2px; border: 1px solid var(--line); }
+.db.arb { color: var(--green); border-color: rgba(43, 255, 154, 0.45); background: rgba(43, 255, 154, 0.08); }
+.db.comp { color: var(--amber); border-color: rgba(255, 176, 32, 0.45); background: rgba(255, 176, 32, 0.08); }
+.db.comp.high { color: var(--red); border-color: rgba(255, 77, 94, 0.55); background: rgba(255, 77, 94, 0.12); }
+.db b { font-weight: 700; }
 .ft { display: flex; align-items: center; gap: 8px; margin-top: auto; padding-top: 8px; border-top: 1px solid rgba(80, 200, 255, 0.08); }
 .src { flex: 1; min-width: 0; font-size: 12px; color: var(--text-2); }
 </style>

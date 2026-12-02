@@ -39,6 +39,33 @@ class ResearchContext:
     transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False)
     resolver: Resolver | None = field(default=None, repr=False)
     down_hosts: set[str] = field(default_factory=set, repr=False)   # 本次运行中已超时 / 连不上的主机，之后直接跳过
+    llm_provider: Any = field(default=None, repr=False)             # 当前激活模型（follow_llm 搜索提炼与 GitHub 中文简介）
+    usage_callback: Any = field(default=None, repr=False)           # 记账回调：add_usage(tokens_in, tokens_out, cost_cny)
+    budget_check: Any = field(default=None, repr=False)             # 预算护栏检查：() -> bool（True 表示已达上限）
+    llm_tokens_in: int = 0
+    llm_tokens_out: int = 0
+    llm_cost_cny: float = 0.0
+
+    def is_budget_exhausted(self) -> bool:
+        cb = self.budget_check
+        if callable(cb):
+            try:
+                return bool(cb())
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
+    def record_llm_usage(self, tokens_in: int, tokens_out: int, cost_cny: float = 0.0) -> None:
+        tin, tout, cost = int(tokens_in or 0), int(tokens_out or 0), float(cost_cny or 0.0)
+        self.llm_tokens_in += tin
+        self.llm_tokens_out += tout
+        self.llm_cost_cny = round(self.llm_cost_cny + cost, 4)
+        cb = self.usage_callback
+        if callable(cb):
+            try:
+                cb(tin, tout, cost)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class SearchHit(BaseModel):

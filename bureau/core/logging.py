@@ -50,6 +50,9 @@ class RedactFilter(logging.Filter):
 class RingHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            # 涉密四闸隔离：涉密日志严禁进入公开内存环形缓冲（/api/logs）
+            if getattr(record, "confidential", 0):
+                return
             entry = {
                 "ts": datetime.fromtimestamp(record.created, _TZ[0]).isoformat(timespec="seconds"),
                 "level": LEVEL_NAMES.get(record.levelno, "info"),
@@ -137,7 +140,9 @@ class RunLogger:
         self.tz = ZoneInfo(tz)
         self._log = logging.getLogger("bureau.run")
 
-    def log(self, level: str, source: str, message: str, stage: str | None = None) -> dict[str, Any]:
+    def log(self, level: str, source: str, message: str, stage: str | None = None, *,
+            confidential: int | bool = 0) -> dict[str, Any]:
+        is_conf = 1 if confidential else 0
         entry: dict[str, Any] = {
             "ts": datetime.now(self.tz).isoformat(timespec="seconds"),
             "level": level if level in ("debug", "info", "warn", "error") else "info",
@@ -147,21 +152,30 @@ class RunLogger:
         }
         if stage:
             entry["stage"] = stage
-        try:
-            self.store.add_run_log(self.run_id, entry["ts"], entry["level"], source, stage, message)
-        except Exception as exc:                           # noqa: BLE001
-            self._log.warning("写运行日志失败：%s", exc)
+        if is_conf:
+            entry["confidential"] = 1
+        else:
+            # 涉密四闸隔离：仅公开日志落入公开 run_logs 表，涉密日志严禁进入公开 /api/runs/{id}/logs
+            try:
+                self.store.add_run_log(self.run_id, entry["ts"], entry["level"], source, stage, message)
+            except Exception as exc:                       # noqa: BLE001
+                self._log.warning("写运行日志失败：%s", exc)
         if self.bus is not None:
-            self.bus.publish("run.log", entry)
-        self._log.log(LEVEL_VALUES.get(entry["level"], logging.INFO), "[%s] %s %s", self.run_id, source, message,
-                      extra={"run_id": self.run_id, "stage": stage})
+            self.bus.publish("run.log", entry, confidential=is_conf)
+        if is_conf:
+            self._log.log(LEVEL_VALUES.get(entry["level"], logging.INFO),
+                          "[%s] %s [涉密日志已隔离]", self.run_id, source,
+                          extra={"run_id": self.run_id, "stage": stage, "confidential": 1})
+        else:
+            self._log.log(LEVEL_VALUES.get(entry["level"], logging.INFO), "[%s] %s %s", self.run_id, source, message,
+                          extra={"run_id": self.run_id, "stage": stage, "confidential": 0})
         return entry
 
-    def info(self, source: str, message: str, stage: str | None = None) -> None:
-        self.log("info", source, message, stage)
+    def info(self, source: str, message: str, stage: str | None = None, *, confidential: int | bool = 0) -> None:
+        self.log("info", source, message, stage, confidential=confidential)
 
-    def warn(self, source: str, message: str, stage: str | None = None) -> None:
-        self.log("warn", source, message, stage)
+    def warn(self, source: str, message: str, stage: str | None = None, *, confidential: int | bool = 0) -> None:
+        self.log("warn", source, message, stage, confidential=confidential)
 
-    def error(self, source: str, message: str, stage: str | None = None) -> None:
-        self.log("error", source, message, stage)
+    def error(self, source: str, message: str, stage: str | None = None, *, confidential: int | bool = 0) -> None:
+        self.log("error", source, message, stage, confidential=confidential)

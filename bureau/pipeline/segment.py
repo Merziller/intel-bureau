@@ -74,8 +74,10 @@ def pack_chunks(threads: list[Thread], tz: str, budget: int = 6000) -> list[Chun
                 prio = len(cur_msgs) + 2 * speakers + 3 * sum(1 for m in cur_msgs if m.urls) + \
                     2 * sum(1 for m in cur_msgs if m.reply_ref) + sum(len(m.text) for m in cur_msgs) / 200
                 prio *= max(0.2, cur_msgs[0].group_weight)
+                conf = 1 if any(getattr(m, "confidential", 0) for m in cur_msgs) else 0
                 chunks.append(Chunk(id=f"c{len(chunks) + 1}", group_key=key, group_name=first.group_name,
-                                    platform=first.platform, msgs=cur_msgs, text=text, hash=h, priority=round(prio, 2)))
+                                    platform=first.platform, msgs=cur_msgs, text=text, hash=h, priority=round(prio, 2),
+                                    confidential=conf))
             cur_msgs, cur_lines, size = [], [], len(header)
 
         for t in ts:

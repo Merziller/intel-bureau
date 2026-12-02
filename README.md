@@ -272,9 +272,20 @@ bash scripts/tools/install-bundled-tools-mac.sh feishu    # 飞书（按 CPU 自
 - **QQ**：1411574209（加好友请说明来意）
 - **GitHub Issues**：<https://github.com/Merziller/intel-bureau/issues>（装不上、报错、功能建议都可以在这里提，附上日志更容易定位）
 
+## v2.1 深度升级（涉密四闸隔离与跨进程契约）
+
+- **双主体版权与双仓安全同步**：使用 `scripts/sync-to-live.ps1`（支持 `-DryRun` 干跑预览）增量同步源码与 `web/dist` 至运行仓，硬编码排除 `data/`、`config/secrets.yaml`、`.venv/`、`.git/`，确保零覆盖用户数据与密钥；开源发布前可运行 `scripts/release_guard.py` 扫描阻断真实聊天库、手机号与机密配置混入。
+- **涉密四闸隔离**：数据库迁移至版本 3（`groups` / `messages` / `kb_articles` / `reports` / `intel_items` 增加 `confidential INTEGER NOT NULL DEFAULT 0`）；「情报源」页支持一键标记签约群为「🔒 涉密 NDA」；`pipeline/merge.py` 严禁跨密级合并；缓存、SQLite FTS5 搜索索引、SSE 推送流、`.docx`/外部导出及公开网盘进货流全链路强锁 `WHERE confidential = 0`；公开热词与涉密内参接口彻底分拆。
+- **模型预设与 CLI 通道升级**：OpenAI 兼容预设置顶 `Magpie (http://127.0.0.1:3425/v1)` 与 `禾杨算力 (https://api.heyangai.com/v1)`；新增 `codex_cli` 与 `agy_cli`（强制独立隔离沙盒配置目录，绝不覆写污染全局 `~/.gemini/`）。
+- **解除篇数与 DeepSeek 死锁**：`pipeline.max_features` 开放 `0~200` 且默认 `0`（按话题密度自动独立成篇），配套 `max_tokens_per_run` 与 `max_duration_sec` 预算护栏；联网研究与 GitHub 补全默认 `follow_llm`（跟随当前激活模型，Magpie 号池优先，通用内置 `netsafe.py` 安全抓网页 + `og:` 兜底，向下兼容 DeepSeek）。
+- **商业热度与合规风险分离打分**：`config/taxonomy.yaml` 新增 `10 网盘拉新与副业实操` 与 `11 轻纺面料与垂直电商`，同时完整保留风险词表；每条情报独立计算并展示 `arbitrage_score`（商业价值热度）与 `compliance_risk_score`（合规风险提示）。
+- **可选只读数据源与跨进程契约**：洁净室新增可选只读采集器 `dingtalk`（官方 `dws` CLI 只读）与 `wecom`（企微合规归档导入）；提供公开群网盘进货流 `GET /api/v2/netdisk-feed?confidential=0`、公开群 FTS5 导出 Word `GET/POST /api/v2/export-docx?confidential=0`、以及零外网依赖黑白 PNG 二维码接口 `GET /api/v2/auth/qr`。
+
 ## 许可
 
-本项目自有代码以 **MIT** 发布，见 [LICENSE](LICENSE)。接入时下载的第三方工具由各自作者授权，条款与注意事项见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)（本仓库不分发这些二进制）。
+Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室 (Heyang Zhihui Software Studio) & Merziller.
+
+本项目自有代码以 **MIT** 发布，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。接入时下载的第三方工具由各自作者授权，条款与注意事项见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)（本仓库不分发这些二进制）。
 
 ## 免责声明
 

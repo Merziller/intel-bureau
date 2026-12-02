@@ -16,6 +16,7 @@ const mode = ref<'file' | 'text'>('file')
 const file = ref<File | null>(null)
 const text = ref('')
 const groupName = ref('')
+const confidential = ref(false)
 const over = ref(false)
 const busy = ref(false)
 const result = ref<ImportResult | null>(null)
@@ -38,6 +39,7 @@ async function submit(): Promise<void> {
   if (mode.value === 'file') { if (!file.value) return; fd.append('file', file.value) } else { if (!text.value.trim()) return; fd.append('text', text.value) }
   fd.append('platform', props.platform)
   if (groupName.value.trim()) fd.append('group_name', groupName.value.trim())
+  fd.append('confidential', confidential.value ? 'true' : 'false')
   busy.value = true
   try {
     result.value = await api.importChat(fd)
@@ -53,12 +55,18 @@ async function submit(): Promise<void> {
     <template #actions><SegPicker v-model="mode" :options="[{ value: 'file', label: '文件' }, { value: 'text', label: '粘贴文本' }]" /></template>
     <div class="ib">
       <label v-if="mode === 'file'" class="drop" :class="{ over, has: file }" @dragover.prevent="over = true" @dragleave="over = false" @drop.prevent="onDrop">
-        <input type="file" accept=".json,.csv,.txt,.html" class="sr-only" @change="pick(($event.target as HTMLInputElement).files?.[0])" />
+        <input type="file" accept=".json,.jsonl,.csv,.tsv,.txt,.html,.zip" class="sr-only" @change="pick(($event.target as HTMLInputElement).files?.[0])" />
         <Icon name="upload" :size="26" />
         <template v-if="file"><b>{{ file.name }}</b><span class="num">{{ (file.size / 1024).toFixed(1) }} KB · 点击更换</span></template>
-        <template v-else><b>拖入导出文件，或点击选择</b><span>WeChatDataAnalysis / WeFlow / ChatLab JSON、通用 CSV、TXT</span></template>
+        <template v-else><b>拖入导出文件，或点击选择</b><span>企业微信存档 JSON / JSONL、WeChatDataAnalysis / WeFlow / ChatLab JSON、ZIP、CSV、TXT</span></template>
       </label>
       <textarea v-else v-model="text" class="textarea mono" rows="7" :placeholder="`粘贴复制的聊天记录，例如：\n${SAMPLE}`" />
+      <label class="nda-check" :class="{ on: confidential }">
+        <input v-model="confidential" type="checkbox" />
+        <Icon name="lock" :size="14" />
+        <span>标记为涉密签约群（NDA）</span>
+        <small>勾选后导入的群与消息自动隔离至涉密内参，严禁进入公开报告、公开 FTS5、公开 SSE 与导出流</small>
+      </label>
       <div class="row">
         <div class="field grow">
           <input v-model="groupName" class="input" :placeholder="`群名（导入到${PLATFORM[platform].label}）`" aria-label="群名" />
@@ -86,5 +94,10 @@ async function submit(): Promise<void> {
 .r1 { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .r1 b { color: var(--text-0); }
 .warn { margin-top: 6px; font-size: 12px; color: var(--amber); }
+.nda-check { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--line); border-radius: 3px; background: rgba(4, 12, 28, 0.35); cursor: pointer; font-size: 12.5px; color: var(--text-1); }
+.nda-check.on { border-color: rgba(255, 77, 94, 0.55); background: rgba(255, 77, 94, 0.08); color: #ff9ca6; }
+.nda-check input { accent-color: var(--red); }
+.nda-check small { width: 100%; font-size: 11.5px; color: var(--text-2); padding-left: 22px; }
+.nda-check.on small { color: #f5b4bc; }
 .hint-box { margin: 0; }
 </style>

@@ -12,6 +12,11 @@ from bureau.core.security import is_loopback
 from bureau.llm.base import LLMError, LLMProvider, LLMResult, estimate_cost
 
 PRESETS: dict[str, dict[str, str]] = {
+    # 置顶：本机 Magpie 号池与禾杨算力（Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室 & Merziller）
+    "magpie": {"label": "Magpie（本机号池 · http://127.0.0.1:3425/v1）", "base_url": "http://127.0.0.1:3425/v1",
+               "model": "gpt-5.4"},
+    "heyang": {"label": "禾杨算力（https://api.heyangai.com/v1）", "base_url": "https://api.heyangai.com/v1",
+               "model": "deepseek-chat"},
     # 官方文档（api-docs.deepseek.com，2026-10-30 核对）：OpenAI 格式的 base_url 不带 /v1，模型名 deepseek-flash / deepseek-v4-pro
     "deepseek": {"label": "DeepSeek", "base_url": "https://api.deepseek.com", "model": "deepseek-flash"},
     "dashscope": {"label": "通义千问（DashScope 兼容模式）", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -25,6 +30,70 @@ PRESETS: dict[str, dict[str, str]] = {
 }
 
 
+_NON_TEXT_MODEL_HINTS: tuple[str, ...] = (
+    "image", "flux", "dall", "sdxl", "sd3", "jimeng", "seedream", "kolors",
+    "wanx", "cogview", "ideogram", "recraft", "imagen", "banana", "paint",
+    "sora", "video", "kling", "seedance", "hailuo", "tts", "whisper", "audio",
+    "embed", "rerank",
+)
+_FAST_TEXT_HINTS: tuple[str, ...] = ("flash", "mini", "lite", "chat", "sonnet", "haiku", "turbo")
+
+
+def pick_local_text_model(models: list[str], *, preferred: str = "") -> str:
+    """从本机回环网关（如 Magpie :3425）实测 /models 列表中优选可用文本模型。"""
+    clean = [str(m).strip() for m in (models or []) if str(m).strip()]
+    if not clean:
+        return preferred
+    pref = (preferred or "").strip()
+    if pref and pref in clean:
+        return pref
+    text_models = [m for m in clean if not any(h in m.lower() for h in _NON_TEXT_MODEL_HINTS)]
+    pool = text_models or clean
+    for m in pool:
+        low = m.lower()
+        if any(h in low for h in _FAST_TEXT_HINTS) and "pro" not in low and "opus" not in low:
+            return m
+    return pool[0]
+
+
+def _extract_message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text") or item.get("content")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "".join(parts)
+    return ""
+
+
+async def _fetch_local_models(client: httpx.AsyncClient, base_url: str, headers: dict[str, str]) -> list[str]:
+    try:
+        resp = await client.get(f"{base_url}/models", headers=headers, timeout=3.0)
+        if resp.status_code >= 400:
+            return []
+        data = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    raw_list = data.get("data") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    if not isinstance(raw_list, list):
+        return []
+    out: list[str] = []
+    for item in raw_list:
+        if isinstance(item, dict):
+            mid = str(item.get("id") or item.get("model") or "").strip()
+            if mid:
+                out.append(mid)
+        elif isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return out
+
+
 class OpenAICompatProvider(LLMProvider):
     name = "openai_compat"
     label = "OpenAI 兼容接口"
@@ -34,8 +103,12 @@ class OpenAICompatProvider(LLMProvider):
         self.transport = transport
 
     @property
+    def preset_name(self) -> str:
+        return str(self.cfg.get("preset") or "magpie")
+
+    @property
     def preset(self) -> dict[str, str]:
-        return PRESETS.get(str(self.cfg.get("preset") or "deepseek"), PRESETS["custom"])
+        return PRESETS.get(self.preset_name, PRESETS["custom"])
 
     @property
     def base_url(self) -> str:
@@ -75,22 +148,39 @@ class OpenAICompatProvider(LLMProvider):
         ok, why = self.ready()
         if not ok:
             raise LLMError(why, hint="在「智能体」页面填写接口地址、模型和 API Key")
-        body: dict[str, Any] = {"model": self.model, "temperature": temperature, "max_tokens": max_tokens,
-                                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-        if self.cfg.get("json_mode", True):
-            body["response_format"] = {"type": "json_object"}
-        if self.is_deepseek:
-            # DeepSeek 默认开启思考模式：推理内容计入 max_tokens，会把 JSON 截断，temperature 也不生效
-            body["thinking"] = {"type": "enabled" if str(self.cfg.get("thinking") or "disabled") == "enabled"
-                                else "disabled"}
+        explicit_model = str(self.cfg.get("model") or "").strip()
+        active_model = self.model
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         timeout = httpx.Timeout(float(self.cfg.get("timeout_sec") or 120), connect=10)
         t0 = time.perf_counter()
-        async with httpx.AsyncClient(timeout=timeout, transport=self.transport) as client:
+        # 本机回环网关（如 Magpie :3425 / Ollama）强制 trust_env=False，避免系统代理劫持回环请求
+        async with httpx.AsyncClient(timeout=timeout, transport=self.transport, trust_env=self.is_cloud) as client:
+            discovered_models: list[str] | None = None
+            if not self.is_cloud and self.preset_name == "magpie" and not explicit_model:
+                discovered_models = await _fetch_local_models(client, self.base_url, headers)
+                if discovered_models:
+                    active_model = pick_local_text_model(discovered_models, preferred=active_model)
+            body: dict[str, Any] = {"model": active_model, "temperature": temperature, "max_tokens": max_tokens,
+                                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+            if self.cfg.get("json_mode", True):
+                body["response_format"] = {"type": "json_object"}
+            if self.is_deepseek:
+                # DeepSeek 默认开启思考模式：推理内容计入 max_tokens，会把 JSON 截断，temperature 也不生效
+                body["thinking"] = {"type": "enabled" if str(self.cfg.get("thinking") or "disabled") == "enabled"
+                                    else "disabled"}
             try:
                 resp = await client.post(f"{self.base_url}/chat/completions", json=body, headers=headers)
+                if (resp.status_code == 404 and not self.is_cloud
+                        and ("knows no model" in resp.text.lower() or "model" in resp.text.lower())):
+                    if discovered_models is None:
+                        discovered_models = await _fetch_local_models(client, self.base_url, headers)
+                    fallback_model = pick_local_text_model(discovered_models or [], preferred="")
+                    if fallback_model and fallback_model != body["model"]:
+                        active_model = fallback_model
+                        body["model"] = active_model
+                        resp = await client.post(f"{self.base_url}/chat/completions", json=body, headers=headers)
                 if resp.status_code == 400 and any(k in body and k in resp.text for k in ("response_format", "thinking")):
                     for k in ("response_format", "thinking"):
                         if k in resp.text:
@@ -102,27 +192,50 @@ class OpenAICompatProvider(LLMProvider):
                 raise LLMError(f"无法连接模型接口：{exc.__class__.__name__}", hint=f"检查地址 {self.base_url}") from exc
         latency = time.perf_counter() - t0
         if resp.status_code >= 400:
-            raise _http_error(resp)
+            raise _http_error(resp, api_key=self.api_key)
         try:
             data = resp.json()
-            text = data["choices"][0]["message"]["content"] or ""
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            text = _extract_message_text(data["choices"][0]["message"].get("content"))
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise LLMError("模型接口返回格式不正确") from exc
         usage = data.get("usage") or {}
         tin, tout = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
         cost = estimate_cost(tin, tout, self.cfg.get("price_in_per_m", 0), self.cfg.get("price_out_per_m", 0))
         return LLMResult(text=text, usage={"input_tokens": tin, "output_tokens": tout}, cost=cost,
-                         provider=self.name, model=str(data.get("model") or self.model), latency=latency)
+                         provider=self.name, model=str(data.get("model") or active_model), latency=latency)
 
 
-def _http_error(resp: httpx.Response) -> LLMError:
+def _extract_upstream_detail(resp: httpx.Response, *, api_key: str = "") -> str:
+    try:
+        data = resp.json()
+    except ValueError:
+        text = resp.text or ""
+    else:
+        err = data.get("error") if isinstance(data, dict) else None
+        if isinstance(err, dict):
+            text = str(err.get("message") or err.get("code") or "")
+        elif isinstance(err, str):
+            text = err
+        elif isinstance(data, dict):
+            text = str(data.get("message") or data.get("detail") or "")
+        else:
+            text = ""
+    text = " ".join(text.split())
+    if api_key:
+        text = text.replace(api_key, "***")
+    return text[:240]
+
+
+def _http_error(resp: httpx.Response, *, api_key: str = "") -> LLMError:
     code = resp.status_code
+    detail = _extract_upstream_detail(resp, api_key=api_key)
+    tail = f"：{detail}" if detail else ""
     if code in (401, 403):
-        return LLMError(f"API Key 无效或没有权限（HTTP {code}）", hint="检查 API Key 是否填写正确、是否已开通该模型")
+        return LLMError(f"API Key 无效或没有权限（HTTP {code}）{tail}", hint="检查 API Key 是否填写正确、是否已开通该模型")
     if code == 402:
-        return LLMError("账户余额不足（HTTP 402）", hint="到服务商控制台充值")
+        return LLMError(f"账户余额不足（HTTP 402）{tail}", hint="到服务商控制台充值")
     if code == 404:
-        return LLMError("接口地址或模型不存在（HTTP 404）", hint="检查 base_url 和模型名")
+        return LLMError(f"接口地址或模型不存在（HTTP 404）{tail}", hint="检查 base_url 和模型名")
     if code == 429:
-        return LLMError("请求过于频繁或额度用完（HTTP 429）", hint="稍后再试，或调低并发", retryable=True)
-    return LLMError(f"模型接口出错（HTTP {code}）", retryable=code >= 500)
+        return LLMError(f"请求过于频繁或额度用完（HTTP 429）{tail}", hint="稍后再试，或调低并发", retryable=True)
+    return LLMError(f"模型接口出错（HTTP {code}）{tail}", retryable=code >= 500)

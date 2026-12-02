@@ -18,6 +18,10 @@ COLLECTOR_REGISTRY: dict[str, str] = {
     "qq.file_import": "bureau.collectors.file_import:FileImportCollector",
     "feishu.lark_cli": "bureau.collectors.feishu_lark:LarkCliCollector",
     "feishu.file_import": "bureau.collectors.file_import:FileImportCollector",
+    "dingtalk.dws_cli": "bureau.collectors.dingtalk_dws:DingTalkDwsCollector",
+    "dingtalk.file_import": "bureau.collectors.file_import:FileImportCollector",
+    "wecom.archive_import": "bureau.collectors.wecom_archive:WeComArchiveCollector",
+    "wecom.file_import": "bureau.collectors.file_import:FileImportCollector",
     "demo.synthetic": "bureau.collectors.demo:DemoCollector",
 }
 

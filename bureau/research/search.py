@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import re
+from html import unescape
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 import httpx
 
@@ -27,6 +29,14 @@ from bureau.research.models import PageContent, ResearchContext, SearchHit
 
 SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
 FETCH_URL = "https://api.deepseek.com/v1/tools/fetch"
+MAGPIE_BASE_URL = "http://127.0.0.1:3425/v1"
+GENERIC_SEARCH_URL = "https://cn.bing.com/search?q={query}&setlang=zh-Hans"
+GENERIC_SEARCH_ENDPOINTS: tuple[str, ...] = (
+    "https://cn.bing.com/search?q={query}&setlang=zh-Hans",
+    "https://www.baidu.com/s?wd={query}&rn=10",
+    "https://html.duckduckgo.com/html/?q={query}",
+)
+RESEARCH_PROVIDERS = ("follow_llm", "magpie", "deepseek", "none")
 PRICE_PER_CALL_USD = 0.75 / 1000          # Search 与 Fetch 同价：每千次成功请求 0.75 美元
 RETRY_DELAY = 2.0                          # 429 / 5xx 之后等多久再试一次（测试里改成 0）
 API_TIMEOUT = 30.0
@@ -69,13 +79,90 @@ def api_key(ctx: ResearchContext) -> str:
     return key
 
 
-def deepseek_unavailable(ctx: ResearchContext) -> str | None:
-    """返回不能调用 DeepSeek 的原因（中文）；可以调用时返回 None。"""
+def _magpie_base_url(ctx: ResearchContext) -> str:
+    s = ctx.settings or {}
+    rs = research_settings(ctx)
+    raw = str(rs.get("magpie_base_url") or "").strip()
+    if raw:
+        return raw.rstrip("/")
+    oc = ((s.get("llm") or {}).get("openai_compat") or {}) if isinstance(s.get("llm"), dict) else {}
+    burl = str(oc.get("base_url") or "").strip()
+    if burl and ("127.0.0.1:3425" in burl or "localhost:3425" in burl):
+        return burl.rstrip("/")
+    return MAGPIE_BASE_URL
+
+
+def _is_magpie_configured(ctx: ResearchContext) -> bool:
+    s = ctx.settings or {}
+    llm = s.get("llm") if isinstance(s.get("llm"), dict) else {}
+    oc = llm.get("openai_compat") if isinstance(llm.get("openai_compat"), dict) else {}
+    preset = str(oc.get("preset") or "").strip().lower()
+    burl = str(oc.get("base_url") or "").strip().lower()
+    return preset == "magpie" or "127.0.0.1:3425" in burl or "localhost:3425" in burl
+
+
+def _is_deepseek_llm(ctx: ResearchContext) -> bool:
+    s = ctx.settings or {}
+    llm = s.get("llm") if isinstance(s.get("llm"), dict) else {}
+    prov = str(llm.get("provider") or "auto").strip().lower()
+    if prov not in ("auto", "openai_compat"):
+        return False
+    oc = llm.get("openai_compat") if isinstance(llm.get("openai_compat"), dict) else {}
+    preset = str(oc.get("preset") or "").strip().lower()
+    burl = str(oc.get("base_url") or "").strip().lower()
+    return preset == "deepseek" or "deepseek.com" in burl
+
+
+def resolve_search_mode(ctx: ResearchContext) -> str:
+    """解析联网搜索执行模式：follow_llm（默认）/ magpie / deepseek / none。
+    - follow_llm：配置了 Magpie (:3425) 时优先走号池；否则若明确配了 DeepSeek key 且走 DeepSeek 兼容走 DeepSeek；
+      通用任意激活模型走 generic_web（内置 netsafe.py 安全网页抓取 + 当前激活模型提炼）。
+    """
+    rs = research_settings(ctx)
+    if rs.get("enabled") is False:
+        return "none"
+    raw = str(rs.get("provider") or "follow_llm").strip().lower()
+    if raw == "none":
+        return "none"
+    if raw == "deepseek":
+        return "deepseek"
+    if raw == "magpie":
+        return "magpie"
+    # follow_llm：自动跟随当前激活模型，绝不死绑 DeepSeek
+    if _is_magpie_configured(ctx):
+        return "magpie"
+    if api_key(ctx) and _is_deepseek_llm(ctx):
+        return "deepseek"
+    return "generic_web"
+
+
+def search_unavailable(ctx: ResearchContext) -> str | None:
+    """返回当前模式下不能联网搜索的原因（中文）；可用时返回 None。"""
     rs = research_settings(ctx)
     if rs.get("enabled") is False:
         return "联网研究已关闭（research.enabled=false）"
-    if str(rs.get("provider") or "deepseek").strip().lower() == "none":
+    mode = resolve_search_mode(ctx)
+    if mode == "none":
         return "联网研究提供方为 none"
+    if not cloud_consent(ctx):
+        return "未同意使用云端服务（privacy.cloud_llm_consent=false）"
+    if mode == "deepseek" and not api_key(ctx):
+        return "没有配置 DeepSeek API Key（research.deepseek_api_key 或 llm.openai_compat.api_key）"
+    return None
+
+
+def deepseek_unavailable(ctx: ResearchContext) -> str | None:
+    """返回不能调用 DeepSeek Search/Fetch 的原因（中文）；可以调用时返回 None。"""
+    rs = research_settings(ctx)
+    if rs.get("enabled") is False:
+        return "联网研究已关闭（research.enabled=false）"
+    raw = str(rs.get("provider") or "follow_llm").strip().lower()
+    if raw == "none":
+        return "联网研究提供方为 none"
+    if raw not in ("deepseek", "follow_llm"):
+        return f"当前联网提供方为 {raw}，不走 DeepSeek 官方接口"
+    if raw == "follow_llm" and not (_is_deepseek_llm(ctx) and api_key(ctx)):
+        return "follow_llm 模式下当前模型非 DeepSeek"
     if not cloud_consent(ctx):
         return "未同意使用云端服务（privacy.cloud_llm_consent=false）"
     if not api_key(ctx):
@@ -167,20 +254,233 @@ def _hit(r: dict[str, Any]) -> SearchHit | None:
     )
 
 
+_DDG_LINK = re.compile(
+    r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.I | re.S
+)
+_DDG_SNIP = re.compile(
+    r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>', re.I | re.S
+)
+_BING_ITEM = re.compile(r'<li[^>]+class="[^"]*\bb_algo\b[^"]*"[^>]*>(.*?)</li>', re.I | re.S)
+_BING_H2_LINK = re.compile(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.I | re.S)
+_BING_SNIP = re.compile(r'<p[^>]*>(.*?)</p>', re.I | re.S)
+_BAIDU_H3_LINK = re.compile(r'<h3[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>.*?</h3>', re.I | re.S)
+_BAIDU_SNIP = re.compile(r'class="[^"]*(?:content-right|c-abstract|c-span)[^"]*"[^>]*>(.*?)</(?:div|span)>', re.I | re.S)
+_HTML_TAG = re.compile(r"<[^>]+>")
+
+
+def _clean_html_text(raw: str) -> str:
+    return re.sub(r"\s+", " ", _HTML_TAG.sub("", unescape(raw or ""))).strip()
+
+
+def _unwrap_search_url(href: str) -> str:
+    raw = unescape(href or "").strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    parsed = urlparse(raw)
+    if parsed.path.startswith("/l/") or "uddg=" in parsed.query:
+        uddg = parse_qs(parsed.query).get("uddg")
+        if uddg:
+            return unquote(uddg[0]).strip()
+    return raw
+
+
+def _parse_generic_search_html(html: str, limit: int) -> list[SearchHit]:
+    hits: list[SearchHit] = []
+    seen: set[str] = set()
+    body = html or ""
+
+    def _add(raw_url: str, raw_title: str, raw_snip: str) -> bool:
+        url = _unwrap_search_url(raw_url)
+        if not url.lower().startswith(("http://", "https://")) or url in seen:
+            return False
+        seen.add(url)
+        title = _clean_html_text(raw_title) or url
+        summary = _clean_html_text(raw_snip)
+        site = urlparse(url).hostname
+        hits.append(SearchHit(title=title, url=url, summary=summary, site=site))
+        return len(hits) >= limit
+
+    # 1. DuckDuckGo HTML
+    snips = [_clean_html_text(m.group(1)) for m in _DDG_SNIP.finditer(body)]
+    for idx, m in enumerate(_DDG_LINK.finditer(body)):
+        if _add(m.group(1), m.group(2), snips[idx] if idx < len(snips) else ""):
+            return hits
+    if hits:
+        return hits
+
+    # 2. Bing 中国 (cn.bing.com) HTML
+    for blk in _BING_ITEM.finditer(body):
+        chunk = blk.group(1)
+        lm = _BING_H2_LINK.search(chunk)
+        if not lm:
+            continue
+        sm = _BING_SNIP.search(chunk)
+        if _add(lm.group(1), lm.group(2), sm.group(1) if sm else ""):
+            return hits
+    if hits:
+        return hits
+
+    # 3. 百度网页搜索 (www.baidu.com) HTML
+    b_snips = [_clean_html_text(m.group(1)) for m in _BAIDU_SNIP.finditer(body)]
+    for idx, m in enumerate(_BAIDU_H3_LINK.finditer(body)):
+        if _add(m.group(1), m.group(2), b_snips[idx] if idx < len(b_snips) else ""):
+            return hits
+    return hits
+
+
+def _search_endpoints(ctx: ResearchContext) -> list[str]:
+    """返回通用搜索源降级链：用户自定义搜索网关优先，其次国内可达检索源（Bing 中国 → 百度 → DuckDuckGo 兜底）。"""
+    rs = research_settings(ctx)
+    custom = str(rs.get("search_url") or "").strip()
+    out: list[str] = []
+    if custom and "{query}" in custom:
+        out.append(custom)
+    for ep in GENERIC_SEARCH_ENDPOINTS:
+        if ep not in out:
+            out.append(ep)
+    return out
+
+
+async def _refine_hits_with_active_llm(ctx: ResearchContext, query: str, hits: list[SearchHit]) -> list[SearchHit]:
+    """真正调用当前激活模型提炼检索要点，并将 token/费用计入预算与 rc.add_usage。"""
+    provider = getattr(ctx, "llm_provider", None)
+    if not hits or provider is None or getattr(provider, "name", "offline") == "offline":
+        return hits
+    if ctx.is_budget_exhausted():
+        ctx.logger.info("触发预算护栏，跳过搜索要点模型提炼")
+        return hits
+    sample = [
+        {"index": i, "title": h.title[:100], "url": h.url, "snippet": (h.summary or "")[:240]}
+        for i, h in enumerate(hits[:5])
+    ]
+    try:
+        import json as _json
+        from bureau.llm.base import parse_json_text
+
+        prompt = (
+            f"检索主题：{query}\n"
+            f"候选搜索结果：{_json.dumps(sample, ensure_ascii=False)}\n"
+            '请为每条结果提炼一句简体中文要点（<=60字，忠于标题与摘要，不编造），严格输出 JSON：'
+            '{"items": [{"index": 0, "summary": "要点"}]}'
+        )
+        schema = {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "index": {"type": "integer"},
+                            "summary": {"type": "string"},
+                        },
+                        "required": ["index", "summary"],
+                    },
+                }
+            },
+            "required": ["items"],
+        }
+        res = await provider.complete_json(
+            "你是联网检索要点提炼助手，只输出合法 JSON。",
+            prompt,
+            schema,
+            max_tokens=400,
+            temperature=0.2,
+            task="research_search_refine",
+        )
+        usage = getattr(res, "usage", None) or {}
+        ctx.record_llm_usage(
+            int(usage.get("input_tokens") or 0),
+            int(usage.get("output_tokens") or 0),
+            float(getattr(res, "cost", 0.0) or 0.0),
+        )
+        parsed = res.parsed if isinstance(res.parsed, dict) else parse_json_text(res.text)
+        if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+            for entry in parsed["items"]:
+                if not isinstance(entry, dict):
+                    continue
+                idx = entry.get("index")
+                summ = str(entry.get("summary") or "").strip()
+                if isinstance(idx, int) and 0 <= idx < len(hits) and summ:
+                    hits[idx].summary = summ[:180]
+    except Exception as exc:  # noqa: BLE001 — 模型提炼失败时保留原始摘要/标题
+        ctx.logger.info("联网搜索要点模型提炼跳过：%s", type(exc).__name__)
+    for h in hits:
+        if not h.summary:
+            h.summary = h.title
+    return hits
+
+
+async def _magpie_search(ctx: ResearchContext, query: str, count: int) -> list[SearchHit] | None:
+    """优先调用本机 Magpie (:3425) 号池联网搜索；不可用时返回 None 交给通用安全抓网页兜底。"""
+    base = _magpie_base_url(ctx)
+    headers = {"Content-Type": "application/json"}
+    key = api_key(ctx)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        async with httpx.AsyncClient(transport=ctx.transport, timeout=httpx.Timeout(12.0, connect=3.0),
+                                     follow_redirects=False) as client:
+            resp = await client.post(f"{base}/tools/search", json={"query": query, "count": count, "need_content": True},
+                                     headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                results = data.get("results") if isinstance(data, dict) else None
+                if isinstance(results, list):
+                    return [h for h in (_hit(r) for r in results if isinstance(r, dict)) if h][:count]
+    except (httpx.HTTPError, ValueError):
+        return None
+    return None
+
+
+async def _generic_web_search(ctx: ResearchContext, query: str, count: int) -> list[SearchHit]:
+    """通用模式：按国内可达检索源降级链走 netsafe.py 安全抓取，并用当前激活模型提炼要点。"""
+    hits: list[SearchHit] = []
+    for template in _search_endpoints(ctx):
+        url = template.format(query=quote_plus(query))
+        try:
+            resp = await safe_get(url, transport=ctx.transport, resolver=ctx.resolver, timeout=PAGE_TIMEOUT,
+                                  max_bytes=PAGE_MAX_BYTES)
+        except (UnsafeURLError, FetchError) as exc:
+            ctx.logger.info("通用联网搜索源抓取失败（%s）：%s", urlparse(url).hostname, exc)
+            continue
+        if resp.status >= 400:
+            ctx.logger.info("通用联网搜索源（%s）返回 HTTP %s，尝试下一降级源", urlparse(url).hostname, resp.status)
+            continue
+        ctype = resp.content_type
+        if ctype == "application/json" or ctype.endswith("+json"):
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            raw_list = (data.get("results") or data.get("items")) if isinstance(data, dict) else None
+            if isinstance(raw_list, list):
+                hits = [h for h in (_hit(r) for r in raw_list if isinstance(r, dict)) if h][:count]
+                if hits:
+                    break
+        hits = _parse_generic_search_html(resp.text(), count)
+        if hits:
+            break
+    if not hits:
+        return []
+    return await _refine_hits_with_active_llm(ctx, query, hits)
+
+
 async def web_search(ctx: ResearchContext, query: str, *, count: int = 5) -> list[SearchHit]:
-    """DeepSeek 联网搜索。不可用、超出预算或失败时返回空列表并记日志，不抛异常。"""
+    """联网搜索（默认 follow_llm：Magpie 号池优先，通用走 netsafe.py 安全网页抓取，向下兼容 DeepSeek）。"""
     q, scrubbed = clean_query(query)
     if scrubbed:
         ctx.logger.warning("检索词里有手机号或邮箱，已删除后再搜索")
     if not q:
         return []
-    reason = deepseek_unavailable(ctx)
+    reason = search_unavailable(ctx)
     if reason:
         ctx.logger.info("跳过联网搜索：%s", reason)
         return []
+    mode = resolve_search_mode(ctx)
     n = max(1, min(int(count or 5), 50))
     cache = _cache(ctx, "search", SEARCH_TTL)
-    ckey = f"search|{n}|{q}"
+    ckey = f"search|{mode}|{n}|{q}"
     cached = cache.get(ckey)
     if isinstance(cached, list):
         return [SearchHit(**h) for h in cached if isinstance(h, dict)]
@@ -188,19 +488,30 @@ async def web_search(ctx: ResearchContext, query: str, *, count: int = 5) -> lis
         ctx.logger.info("联网搜索已达本次上限（%d 次），跳过", ctx.max_searches)
         return []
     ctx.used_searches += 1
-    status, data, err = await _post(ctx, SEARCH_URL, {"query": q, "count": n, "need_content": True})
-    if status != 200 or not isinstance(data, dict):
-        ctx.logger.warning("联网搜索失败：%s", err or "返回格式不正确")
-        return []
-    results = data.get("results")
-    if not isinstance(results, list):
-        ctx.logger.warning("联网搜索返回格式不正确（缺少 results）")
-        return []
-    hits = [h for h in (_hit(r) for r in results if isinstance(r, dict)) if h]
-    if results:
-        ctx.cost_usd += PRICE_PER_CALL_USD
+    hits: list[SearchHit] = []
+    if mode == "deepseek":
+        status, data, err = await _post(ctx, SEARCH_URL, {"query": q, "count": n, "need_content": True})
+        if status != 200 or not isinstance(data, dict):
+            ctx.logger.warning("联网搜索失败：%s", err or "返回格式不正确")
+            return []
+        results = data.get("results")
+        if not isinstance(results, list):
+            ctx.logger.warning("联网搜索返回格式不正确（缺少 results）")
+            return []
+        hits = [h for h in (_hit(r) for r in results if isinstance(r, dict)) if h]
+        if results:
+            ctx.cost_usd += PRICE_PER_CALL_USD
+    elif mode == "magpie":
+        magpie_hits = await _magpie_search(ctx, q, n)
+        if magpie_hits is not None:
+            hits = magpie_hits
+        else:
+            ctx.logger.info("本机 Magpie 搜索端点不可用，降级为内置 netsafe 通用网页抓取")
+            hits = await _generic_web_search(ctx, q, n)
+    else:
+        hits = await _generic_web_search(ctx, q, n)
     cache.set(ckey, [h.model_dump() for h in hits])
-    ctx.logger.info("联网搜索完成：%d 条结果", len(hits))
+    ctx.logger.info("联网搜索完成（%s）：%d 条结果", mode, len(hits))
     return hits[:n]
 
 

@@ -9,7 +9,7 @@ from typing import Any
 from bureau.collectors import COLLECTOR_REGISTRY, CollectorUnavailable, load_collector_class
 from bureau.collectors.base import CollectorContext
 from bureau.contracts import PLATFORM_LABELS, Health, HealthStatus, Platform
-from bureau.core.constants import ADAPTER_FALLBACK_LABELS, LIVE_PLATFORMS
+from bureau.core.constants import ADAPTER_FALLBACK_LABELS, ALL_LIVE_PLATFORMS, LIVE_PLATFORMS
 from bureau.core.security import is_unchanged_secret, mask_secret
 
 log = logging.getLogger("bureau.platforms")
@@ -99,6 +99,7 @@ async def check_health(app: Any, platform: str, *, timeout: float = 6.0) -> dict
 
 
 def platform_dto(app: Any, platform: str, *, demo_view: bool = False, scope_demo: bool | None = None,
+                 confidential: bool | None = None,
                  activity: dict[str, dict[str, int]] | None = None, end: Any = None) -> dict[str, Any]:
     """scope_demo=None 统计全部群；True/False 只统计演示 / 真实群。demo_view=True 时按演示模式展示健康状态。"""
     enabled = bool(app.config.get(f"sources.{platform}.enabled", False))
@@ -111,7 +112,11 @@ def platform_dto(app: Any, platform: str, *, demo_view: bool = False, scope_demo
         detail = f"{PLATFORM_LABELS[Platform(platform)]}采集未启用" if not enabled else (
             "尚未检查" if cur and cur["available"] else f"适配器 {adapter} 未实现")
         health = {"state": state, "detail": detail, "hint": None, "checked_at": None}
-    groups, _ = app.store.list_groups(platform=platform, is_demo=True if demo_view else scope_demo)
+    groups, _ = app.store.list_groups(
+        platform=platform,
+        is_demo=True if demo_view else scope_demo,
+        confidential=confidential,
+    )
     keys = [g["key"] for g in groups]
     wl = [g for g in groups if g["whitelisted"]]
     act = activity if activity is not None else app.store.group_activity(keys, end or app.now())
@@ -143,7 +148,7 @@ def masked_platform_config(app: Any, platform: str, adapter: str) -> dict[str, A
 
 
 def save_platform_config(app: Any, platform: str, body: dict[str, Any]) -> None:
-    if platform not in LIVE_PLATFORMS:
+    if platform not in ALL_LIVE_PLATFORMS:
         raise ValueError(f"不支持的平台：{platform}")
     patch: dict[str, Any] = {}
     if body.get("enabled") is not None:
@@ -191,7 +196,7 @@ def _coerce(v: Any, t: str) -> Any:
 async def health_loop(app: Any, interval: float) -> None:
     """后台定期检查已启用的平台，状态变化时发 platform.health 事件。"""
     while True:
-        for p in LIVE_PLATFORMS:
+        for p in ALL_LIVE_PLATFORMS:
             if not app.config.get(f"sources.{p}.enabled", False):
                 continue
             before = (app.health_cache.get(p) or {}).get("state")

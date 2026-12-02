@@ -39,8 +39,10 @@ async def _fetch_group(rc: RunContext, collector: Any, g: dict[str, Any], sem: a
     store.set_cursor(g["key"], last_ts=iso(rc.end), last_native_id=last_msg.native_id if last_msg else None,
                      collector_cursor=res.next_cursor)
     store.touch_group_collected(g["key"], store.now_iso())
+    is_conf = bool(int(g.get("confidential") or 0))
     if not res.complete or res.warnings:
-        rc.log.warn("SCOUT", f"群「{g['name']}」只拿到部分消息：{'；'.join(res.warnings) or '达到上限'}", "collect")
+        rc.log.warn("SCOUT", f"群「{g['name']}」只拿到部分消息：{'；'.join(res.warnings) or '达到上限'}", "collect",
+                    confidential=is_conf)
     return inserted
 
 
@@ -49,13 +51,14 @@ async def _collect_platform(rc: RunContext, platform: str, groups: list[dict[str
     out = {"inserted": 0, "failed": 0}
 
     async def one(g: dict[str, Any]) -> None:
+        is_conf = bool(int(g.get("confidential") or 0))
         try:
             out["inserted"] += await _fetch_group(rc, collector, g, sem)
-            rc.log.info("SCOUT", f"已采集群「{g['name']}」", "collect")
+            rc.log.info("SCOUT", f"已采集群「{g['name']}」", "collect", confidential=is_conf)
         except Exception as exc:                                     # noqa: BLE001  单群失败不中断
             out["failed"] += 1
             rc.failed_groups.append(g["key"])
-            rc.log.warn("SCOUT", f"群「{g['name']}」采集失败：{exc}", "collect")
+            rc.log.warn("SCOUT", f"群「{g['name']}」采集失败：{exc}", "collect", confidential=is_conf)
 
     try:
         await asyncio.gather(*(one(g) for g in groups))

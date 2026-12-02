@@ -41,7 +41,7 @@ def test_deep_merge_and_update(paths):
     cfg = ConfigManager(paths)
     cfg.update_settings({"pipeline": {"top_n": 7}})
     assert cfg.get("pipeline.top_n") == 7
-    assert cfg.get("pipeline.max_features") == 12         # 其它键保留（v2 默认 12 篇专题）
+    assert cfg.get("pipeline.max_features") == 0          # 其它键保留（默认 0：不硬限篇数，按质量密度自动成篇）
     assert cfg.get("pipeline.risk_policy") == "label" and cfg.get("pipeline.risk_penalty") == 0   # v2 默认
     assert ConfigManager(paths).get("pipeline.top_n") == 7  # 已写回文件
 

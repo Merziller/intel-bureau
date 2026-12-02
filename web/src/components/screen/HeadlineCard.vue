@@ -32,6 +32,10 @@ const col = computed(() => categoryColor(props.item.category))
     </div>
     <div class="side">
       <div class="score"><b class="num">{{ item.score.toFixed(1) }}</b><span>综合分</span></div>
+      <div v-if="item.arbitrage_score != null || item.compliance_risk_score != null" class="dual">
+        <span class="db arb">商业热度 <b class="num">{{ (item.arbitrage_score ?? 0).toFixed(0) }}</b></span>
+        <span class="db comp" :class="{ high: (item.compliance_risk_score ?? 0) >= 60 }">合规风险 <b class="num">{{ (item.compliance_risk_score ?? 0).toFixed(0) }}</b></span>
+      </div>
       <ScoreBars :scores="item.scores" :color="col" compact />
     </div>
   </button>
@@ -67,4 +71,10 @@ const col = computed(() => categoryColor(props.item.category))
 .score { display: flex; align-items: baseline; gap: 6px; }
 .score b { font-size: 24px; font-weight: 600; color: var(--cc); line-height: 1; text-shadow: 0 0 12px var(--cc); }
 .score span { font-size: 11px; color: var(--text-2); }
+.dual { display: flex; flex-wrap: wrap; gap: 4px; }
+.db { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; font-size: 10.5px; border-radius: 2px; border: 1px solid var(--line); line-height: 1.5; }
+.db.arb { color: var(--green); border-color: rgba(43, 255, 154, 0.4); background: rgba(43, 255, 154, 0.08); }
+.db.comp { color: var(--amber); border-color: rgba(255, 176, 32, 0.4); background: rgba(255, 176, 32, 0.08); }
+.db.comp.high { color: var(--red); border-color: rgba(255, 77, 94, 0.55); background: rgba(255, 77, 94, 0.12); }
+.db b { font-weight: 700; }
 </style>

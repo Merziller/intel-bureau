@@ -272,6 +272,108 @@ def _json(resp) -> Any:
         return None
 
 
+_GH_STARS_RE = re.compile(r'([0-9][0-9,\.]*[kKmM]?)\s*stars?\b', re.I)
+_GH_LANG_RE = re.compile(r'itemprop="programmingLanguage"[^>]*>([^<]+)<', re.I)
+
+
+def _parse_star_count(raw: str) -> int | None:
+    s = (raw or "").strip().replace(",", "").lower()
+    try:
+        if s.endswith("k"):
+            return int(float(s[:-1]) * 1000)
+        if s.endswith("m"):
+            return int(float(s[:-1]) * 1_000_000)
+        return int(float(s))
+    except ValueError:
+        return None
+
+
+async def _github_og_fallback(ctx: ResearchContext, url: str, owner: str, name: str) -> LinkMeta | None:
+    """GitHub API 限流或异常时，通过页面 og: 元标签兜底提取简介、星数与语言。"""
+    page_url = f"https://github.com/{quote(owner, safe='')}/{quote(name, safe='')}"
+    try:
+        resp = await _get(ctx, page_url)
+    except (UnsafeURLError, FetchError):
+        return None
+    if resp.status != 200:
+        return None
+    ctype = resp.content_type
+    if ctype and "html" not in ctype and "xml" not in ctype:
+        return None
+    html = resp.text()
+    doc = html_to_markdown(html)
+    og_title = (doc.meta.get("og:title") or doc.title or "").strip()
+    og_desc = (doc.meta.get("og:description") or doc.meta.get("description") or "").strip()
+    if not (og_title or og_desc):
+        return None
+    meta: dict[str, Any] = {"owner": owner, "repo": name, "full_name": f"{owner}/{name}", "source": "og_fallback"}
+    sm = _GH_STARS_RE.search(html)
+    if sm:
+        stars = _parse_star_count(sm.group(1))
+        if stars is not None:
+            meta["stars"] = stars
+    lm = _GH_LANG_RE.search(html)
+    if lm:
+        meta["language"] = lm.group(1).strip()
+    return LinkMeta(url=url, kind="github", title=f"{owner}/{name}", description=og_desc or None, meta=meta)
+
+
+async def _summarize_github_with_active_llm(ctx: ResearchContext, meta: LinkMeta) -> LinkMeta:
+    """使用当前激活模型（follow_llm，不绑死 DeepSeek）提炼中文简介与核心卖点，严格受预算护栏约束并记账。"""
+    provider = getattr(ctx, "llm_provider", None)
+    if provider is None or getattr(provider, "name", "offline") == "offline":
+        return meta
+    if not meta.ok or not meta.description:
+        return meta
+    if ctx.is_budget_exhausted():
+        ctx.logger.info("触发预算护栏，跳过 GitHub 仓库中文提炼：%s", meta.title)
+        return meta
+    try:
+        from bureau.llm.base import parse_json_text
+
+        prompt = (
+            f"GitHub 仓库：{meta.title}\n"
+            f"语言：{meta.meta.get('language') or '未知'}；Stars：{meta.meta.get('stars') or '未知'}\n"
+            f"原始简介：{meta.description}\n"
+            '请用简体中文输出 JSON：{"cn_summary": "一句话中文简介(<=40字)", "highlights": ["核心卖点1", "核心卖点2"]}'
+        )
+        res = await provider.complete_json(
+            "你是技术情报提炼助手，只输出合法 JSON。",
+            prompt,
+            {
+                "type": "object",
+                "properties": {
+                    "cn_summary": {"type": "string"},
+                    "highlights": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["cn_summary"],
+            },
+            max_tokens=220,
+            temperature=0.2,
+            task="github_enrich",
+        )
+        usage = getattr(res, "usage", None) or {}
+        ctx.record_llm_usage(
+            int(usage.get("input_tokens") or 0),
+            int(usage.get("output_tokens") or 0),
+            float(getattr(res, "cost", 0.0) or 0.0),
+        )
+        parsed = res.parsed if isinstance(res.parsed, dict) else parse_json_text(res.text)
+        if isinstance(parsed, dict):
+            cn = str(parsed.get("cn_summary") or "").strip()
+            highlights = [str(x).strip() for x in (parsed.get("highlights") or []) if str(x).strip()][:4]
+            new_meta = dict(meta.meta)
+            if cn:
+                new_meta["cn_summary"] = cn
+            if highlights:
+                new_meta["highlights"] = highlights
+            new_meta["summarized_by"] = getattr(provider, "name", "llm")
+            return meta.model_copy(update={"description": cn or meta.description, "meta": new_meta})
+    except Exception:  # noqa: BLE001 — 模型提炼失败时静默保留 GitHub 原始简介
+        return meta
+    return meta
+
+
 async def _github(ctx: ResearchContext, url: str) -> LinkMeta:
     repo = github_repo(url)
     if not repo:
@@ -288,10 +390,16 @@ async def _github(ctx: ResearchContext, url: str) -> LinkMeta:
     if resp.status == 404:
         return base.model_copy(update={"ok": False, "error": "GitHub 上找不到这个仓库（可能已删除或为私有仓库）"})
     if resp.status in (403, 429):
+        og = await _github_og_fallback(ctx, url, owner, name)
+        if og is not None:
+            return await _summarize_github_with_active_llm(ctx, og)
         hint = "" if token else "，可在 secrets.yaml 的 research.github_token 填写令牌提高额度"
         return base.model_copy(update={"ok": False, "error": f"GitHub 接口限流（HTTP {resp.status}）{hint}"})
     data = _json(resp)
     if resp.status != 200 or not isinstance(data, dict):
+        og = await _github_og_fallback(ctx, url, owner, name)
+        if og is not None:
+            return await _summarize_github_with_active_llm(ctx, og)
         return base.model_copy(update={"ok": False, "error": f"GitHub 接口返回 HTTP {resp.status}"})
     meta = {
         "owner": owner, "repo": name, "full_name": data.get("full_name") or f"{owner}/{name}",
@@ -301,9 +409,10 @@ async def _github(ctx: ResearchContext, url: str) -> LinkMeta:
         "license": ((data.get("license") or {}).get("spdx_id") if isinstance(data.get("license"), dict) else None),
         "homepage": data.get("homepage") or None,
     }
-    return LinkMeta(url=url, kind="github", title=str(data.get("full_name") or f"{owner}/{name}"),
-                    description=(str(data.get("description") or "").strip() or None),
-                    meta={k: v for k, v in meta.items() if v is not None and v != "" and v != []})
+    res = LinkMeta(url=url, kind="github", title=str(data.get("full_name") or f"{owner}/{name}"),
+                   description=(str(data.get("description") or "").strip() or None),
+                   meta={k: v for k, v in meta.items() if v is not None and v != "" and v != []})
+    return await _summarize_github_with_active_llm(ctx, res)
 
 
 async def _x(ctx: ResearchContext, url: str) -> LinkMeta:

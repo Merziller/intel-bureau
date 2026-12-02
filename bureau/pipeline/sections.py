@@ -9,11 +9,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from bureau.core.constants import DISCLAIMER, ILLEGAL_NOTE, RESOURCE_GROUPS, SECTION_KEYS, SECTION_TITLES
+from bureau.core.constants import (CONFIDENTIAL_WATERMARK, DISCLAIMER, ILLEGAL_NOTE, RESOURCE_GROUPS,
+                                   SECTION_KEYS, SECTION_TITLES)
 from bureau.core.textutil import fmt_int, truncate
 from bureau.pipeline import mdblocks as mb
 from bureau.pipeline.compose_article import KIND_LABELS, article_blocks, plat_label, src_line, when
 from bureau.pipeline.models import Item, RunContext
+from bureau.pipeline.report_model import confidential_stats_of
 from bureau.pipeline.risk import has_risk, is_illegal
 
 
@@ -250,17 +252,38 @@ def groups_blocks(digests: list[dict[str, Any]]) -> list[mb.Block]:
     return B or mb.p("今日没有达到摘要门槛的活跃群。")
 
 
-def overview_blocks(rc: RunContext, items: list[Item], feats: list[Item], n_res: int) -> list[mb.Block]:
-    st = rc.stats
+def overview_blocks(rc: RunContext, items: list[Item], feats: list[Item], n_res: int, *,
+                    confidential: int = 0) -> list[mb.Block]:
+    cval = 1 if int(confidential) else 0
+    st = confidential_stats_of(rc, items) if cval else rc.stats
     groups = len(st.get("top_groups", []))
     kpis = [("消息", fmt_int(st.get("messages_raw", 0))), ("群", str(groups)), ("情报", str(len(items))),
             ("专题", str(len(feats))), ("资源", str(n_res))]
-    B: list[mb.Block] = [*mb.p([("b", "一句话"), "：" + (rc.v2.get("summary") or "今日没有足够的信息形成总结。")])]
+    if cval:
+        lead_titles = "、".join(f"「{it.title}」" for it in feats[:3])
+        summary_txt = (
+            f"本期涉密签约群内参统计 {groups} 个涉密群、{fmt_int(st.get('messages_clean', 0))} 条有效消息，"
+            f"整理出 {len(items)} 条涉密情报、{len(feats)} 篇涉密专题"
+            + (f"，重点包括{lead_titles}" if lead_titles else "")
+            + "（仅限本地授权查阅，严禁外传）。"
+        )
+    else:
+        summary_txt = rc.v2.get("summary") or "今日没有足够的信息形成总结。"
+    B: list[mb.Block] = [*mb.p([("b", "一句话"), "：" + summary_txt])]
     kpi_card = mb.card([mb.card([mb.note(k, "k"), mb.note(v, "v")], "kpi") for k, v in kpis], "kpis")
     kpi_card["md"] = "数据卡：" + " · ".join(f"{k} {v}" for k, v in kpis)
     B.append(kpi_card)
     B.append(mb.h(3, "今日风向"))
-    if rc.judgments:
+    if cval:
+        heads = [it for it in items if it.is_headline] or items[:3]
+        if heads:
+            B.append(mb.ol([
+                [("b", it.title), f"（涉密群来源：{'、'.join(s['group_name'] for s in it.sources[:3]) or '涉密签约群'}）"]
+                for it in heads[:5]
+            ]))
+        else:
+            B += mb.p("涉密签约群内参独立成册，不混入公开风向标趋势判断。")
+    elif rc.judgments:
         B.append(mb.ol([[("b", j["text"]), f"（依据：{j.get('basis') or '—'}）"] for j in rc.judgments]))
     else:
         B += mb.p("今日没有足够的信息形成判断。")
@@ -270,7 +293,7 @@ def overview_blocks(rc: RunContext, items: list[Item], feats: list[Item], n_res:
                          f"｜{it.category}" + (f"｜{flags_text(it.risk_flags)}" if it.risk_flags else "")] for it in feats]))
     else:
         B += mb.p("今日没有适合写成专题的话题。")
-    privacy = int(rc.v2.get("privacy_dropped") or 0)
+    privacy = 0 if cval else int(rc.v2.get("privacy_dropped") or 0)
     B.append(mb.note(f"有效消息 {fmt_int(st.get('messages_clean', 0))} / {fmt_int(st.get('messages_raw', 0))}"
                      f"（信噪比 {100 * st.get('snr', 0):.1f}%）" + (f"；隐私内容剔除 {privacy} 条" if privacy else ""), "meta"))
     return B
@@ -281,6 +304,9 @@ def article_dto(it: Item, report_id: str) -> dict[str, Any]:
     return {"id": f"{report_id}-a{it.seq:02d}", "seq": it.seq, "title": art.get("title") or it.title,
             "hook": art.get("hook") or it.hook, "category": it.category, "body_md": art.get("body_md", ""),
             "risk_flags": list(it.risk_flags), "risk_note": art.get("risk_note") or None,
+            "arbitrage_score": float(getattr(it, "arbitrage_score", 0.0)),
+            "compliance_risk_score": float(getattr(it, "compliance_risk_score", 0.0)),
+            "confidential": 1 if int(getattr(it, "confidential", 0)) else 0,
             "sources": [{"group_name": s["group_name"], "platform": s["platform"], "sender": s["sender"],
                          "sent_at": s["sent_at"]} for s in art.get("sources") or []],
             "source_lines": [src_line(s) for s in (art.get("sources") or [])[:6]],
@@ -289,18 +315,21 @@ def article_dto(it: Item, report_id: str) -> dict[str, Any]:
             "item_id": it.id, "provider": art.get("provider") or "offline"}
 
 
-def build_sections(rc: RunContext, items: list[Item], report_id: str) -> dict[str, Any]:
+def build_sections(rc: RunContext, items: list[Item], report_id: str, *, confidential: int = 0) -> dict[str, Any]:
     """返回 {blocks: {key: [块]}, articles: [ArticleDTO], resources, media, counts, feats}。
     专题的 body_md（§3.2 模板）也在这里生成：此时图片已经有 assets 相对路径。"""
+    cval = 1 if int(confidential) else 0
     feats = sorted((it for it in items if it.is_feature and it.article), key=lambda x: x.seq)
     for it in feats:
         it.article["blocks"] = article_blocks(it, it.article, it.article.get("sources") or [])
         it.article["body_md"] = mb.to_md(it.article["blocks"]) + "\n"
     resources = collect_resources(items)
+    item_media = [m for m in rc.media if (1 if int(getattr(rc.by_ref.get(m.get("ref", "")), "confidential", 0)) else 0) == cval]
+    digests = [] if cval else rc.digests
     blocks: dict[str, list[mb.Block]] = {}
     counts: dict[str, int] = {}
-    blocks["overview"] = overview_blocks(rc, items, feats, len(resources))
-    counts["overview"] = len(rc.judgments)
+    blocks["overview"] = overview_blocks(rc, items, feats, len(resources), confidential=cval)
+    counts["overview"] = len([it for it in items if it.is_headline] or items[:3]) if cval else len(rc.judgments)
     blocks["articles"] = [b for it in feats for b in (it.article.get("blocks") or [])] or \
         mb.p("今日没有适合写成专题的话题。")
     counts["articles"] = len(feats)
@@ -308,12 +337,12 @@ def build_sections(rc: RunContext, items: list[Item], report_id: str) -> dict[st
     for key, fn in (("prompts", prompts_blocks), ("sops", sops_blocks), ("tools", tools_blocks), ("data", data_blocks),
                     ("risks", risks_blocks), ("quotes", quotes_blocks)):
         blocks[key], counts[key] = fn(items)
-    blocks["media"], counts["media"] = media_blocks(rc.media), len(rc.media)
-    blocks["groups"], counts["groups"] = groups_blocks(rc.digests), len(rc.digests)
+    blocks["media"], counts["media"] = media_blocks(item_media), len(item_media)
+    blocks["groups"], counts["groups"] = groups_blocks(digests), len(digests)
     blocks["briefs"], counts["briefs"] = briefs_blocks(items)
     return {"blocks": {k: blocks[k] for k in SECTION_KEYS}, "counts": {k: counts[k] for k in SECTION_KEYS},
             "articles": [article_dto(it, report_id) for it in feats if it.article], "resources": resources,
-            "media": [media_dto(m) for m in rc.media], "feats": feats}
+            "media": [media_dto(m) for m in item_media], "feats": feats}
 
 
 def section_markdown(model: dict[str, Any]) -> dict[str, str]:
@@ -325,8 +354,10 @@ def section_markdown(model: dict[str, Any]) -> dict[str, str]:
     return out
 
 
-def full_markdown(title: str, header: str, demo: bool, model: dict[str, Any]) -> str:
+def full_markdown(title: str, header: str, demo: bool, model: dict[str, Any], *, confidential: int = 0) -> str:
     parts = [f"# {title}", "", f"> {header}", ""]
+    if int(confidential):
+        parts += [f"> {CONFIDENTIAL_WATERMARK}", ""]
     if demo:
         parts += ["> 本报告由演示数据生成，群名、人物和对话均为虚构。", ""]
     for k in SECTION_KEYS:

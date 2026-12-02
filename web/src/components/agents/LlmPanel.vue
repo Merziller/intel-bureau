@@ -26,12 +26,38 @@ const result = ref<LlmTestResult | null>(null)
 const providers = computed(() => props.settings.llm_providers ?? [])
 const schema = computed(() => providers.value.find((p) => p.key === provider.value)?.config_schema ?? [])
 const consent = computed(() => readFirst(props.settings, SP.cloudConsent, false))
-const isCloud = computed(() => provider.value !== 'offline')
+function isLoopbackUrl(raw: unknown): boolean {
+  const s = String(raw ?? '').trim()
+  if (!s) return false
+  try {
+    const h = new URL(s).hostname.toLowerCase()
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
+  } catch {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(s)
+  }
+}
+const isLocalOpenAICompat = computed(() => {
+  const cfg = provider.value === 'openai_compat'
+    ? values.value
+    : readFirst<Record<string, unknown>>(props.settings, providerConfigPaths('openai_compat'), {})
+  const baseUrl = String(cfg?.base_url ?? '').trim()
+  if (baseUrl) return isLoopbackUrl(baseUrl)
+  const preset = String(cfg?.preset || 'magpie').trim().toLowerCase()
+  return preset === 'magpie' || preset === 'ollama'
+})
+const isCloud = computed(() => {
+  if (provider.value === 'offline') return false
+  if (provider.value === 'openai_compat') return !isLocalOpenAICompat.value
+  if (provider.value === 'auto') return !isLocalOpenAICompat.value
+  return true
+})
 const DESC: Record<string, string> = {
-  auto: '优先已配置密钥的 API，其次本机 Claude Code，最后离线规则',
-  openai_compat: 'DeepSeek、通义、Kimi、智谱、硅基流动、OpenRouter、本地 Ollama',
+  auto: '优先已配置密钥的 API（含本机 Magpie/Ollama），其次本机 CLI，最后离线规则',
+  openai_compat: '置顶 Magpie (:3425) 与禾杨算力，兼容 DeepSeek、通义、Kimi、智谱、硅基流动、OpenRouter、Ollama',
   anthropic: 'Anthropic Messages API（base_url 可改）',
   claude_code: '调用本机 claude CLI，提示词经 stdin 传入，禁用工具',
+  codex_cli: '调用本机 codex CLI（只读沙盒模式），提示词经 stdin 传入',
+  agy_cli: '调用本机 Antigravity / Gemini CLI（强制独立隔离沙盒，绝不污染 ~/.gemini/）',
   offline: '不调用任何模型：按关键词、线索词和链接打分，只摘录原文',
 }
 

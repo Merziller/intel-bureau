@@ -139,6 +139,11 @@ sup.ref{font-size:11px;color:var(--accent);margin-left:1px}
 .badge{display:inline-block;font-size:12px;line-height:20px;padding:0 8px;border-radius:10px;border:1px solid var(--line2);
 color:var(--text2);margin:0 6px 4px 0}
 .badge.risk{color:var(--warn);border-color:#6b5520}.badge.illegal{color:var(--red);border-color:#7a2f35}
+.badge.arb{color:var(--green);border-color:#1f6e3f;background:rgba(74,222,128,.08)}
+.badge.comp{color:var(--warn);border-color:#6b5520;background:rgba(251,191,36,.08)}
+.badge.comp.comp-high{color:var(--red);border-color:#7a2f35;background:rgba(248,113,113,.12)}
+.nda-banner{display:block;margin:10px 0 0;padding:8px 12px;border:1px solid #ef4444;background:rgba(239,68,68,.14);color:#fca5a5;border-radius:6px;font-weight:600;font-size:13px}
+body.nda-watermark:after{content:"🔒 涉密签约群内参 · 严禁外传 · NDA CONFIDENTIAL";position:fixed;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;font:700 32px/1.4 "Microsoft YaHei UI",sans-serif;color:rgba(248,113,113,.10);transform:rotate(-24deg);z-index:999}
 details.art{background:var(--panel);border:1px solid var(--line);border-radius:8px;margin:12px 0;scroll-margin-top:16px}
 details.art>summary{display:block;padding:14px 16px;color:var(--text)}
 details.art>summary:before{content:none}

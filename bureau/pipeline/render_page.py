@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from bureau.core.constants import SECTION_KEYS, SECTION_TITLES
+from bureau.core.constants import CONFIDENTIAL_WATERMARK, SECTION_KEYS, SECTION_TITLES
 from bureau.pipeline import mdblocks as mb
 from bureau.pipeline.mdblocks import e
 from bureau.pipeline.render_css import CSS_V2, nav_css
@@ -33,6 +33,12 @@ LEADS = {
 
 def _badges(a: dict[str, Any]) -> str:
     out = [f'<span class="badge">{e(a["category"])}</span>']
+    if a.get("arbitrage_score") is not None or a.get("compliance_risk_score") is not None:
+        arb = float(a.get("arbitrage_score") or 0.0)
+        comp = float(a.get("compliance_risk_score") or 0.0)
+        comp_cls = "comp comp-high" if comp >= 60.0 else "comp"
+        out.append(f'<span class="badge arb">商业热度 {arb:g}</span>')
+        out.append(f'<span class="badge {comp_cls}">合规风险 {comp:g}</span>')
     for f in a["risk_flags"]:
         out.append(f'<span class="badge {"illegal" if f == "违法高危" else "risk"}">{e(f)}</span>')
     return "".join(out)
@@ -62,11 +68,14 @@ def render_page(ctx: dict[str, Any], model: dict[str, Any]) -> str:
         panes.append(f'<section class="pane" id="{k}"><h2>{e(SECTION_TITLES[k])}<span class="n">{counts[k]}</span></h2>'
                      f'<p class="lead">{e(LEADS[k])}</p>{body}</section>')
     demo = '<span class="demo">本报告由演示数据生成，群名、人物和对话均为虚构。</span>' if ctx["demo"] else ""
-    top = (f'<header class="top"><h1>{e(ctx["title"])}</h1><p class="meta">{e(ctx["header"])}</p>{demo}</header>')
+    is_conf = bool(ctx.get("confidential"))
+    nda = f'<div class="nda-banner">{e(CONFIDENTIAL_WATERMARK)}</div>' if is_conf else ""
+    body_cls = ' class="nda-watermark"' if is_conf else ""
+    top = (f'<header class="top"><h1>{e(ctx["title"])}</h1><p class="meta">{e(ctx["header"])}</p>{nda}{demo}</header>')
     footer = (f"<footer>情报局工作台 · 报告编号 {e(ctx['report_id'])} · 本文件可离线打开（图片在同目录的 "
               f"{e(ctx['report_id'])}_assets 文件夹）</footer>")
     return (f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width,initial-scale=1"><title>{e(ctx["title"])}</title>'
-            f"<style>{CSS_V2}{nav_css(SECTION_KEYS)}</style></head><body><div class=\"layout\">"
+            f"<style>{CSS_V2}{nav_css(SECTION_KEYS)}</style></head><body{body_cls}><div class=\"layout\">"
             f'<nav class="tabs"><div class="brand">INTEL BUREAU<b>{e(ctx["date_label"])}</b></div>{nav}</nav>'
             f'<main>{top}<div class="panes">{"".join(panes)}</div>{footer}</main></div></body></html>')

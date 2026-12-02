@@ -35,6 +35,21 @@ sources:
     lark_cli:
       identity: user
     file_import: {}
+  dingtalk:
+    enabled: false
+    adapter: dingtalk.dws_cli
+    dws_cli:
+      cli_path: ""
+      profile: ""
+      timeout_sec: 60
+    file_import: {}
+  wecom:
+    enabled: false
+    adapter: wecom.archive_import
+    archive_import:
+      archive_dir: ""
+      corp_id: ""
+    file_import: {}
   demo:
     synthetic:
       scale: 1.0
@@ -45,7 +60,7 @@ sources:
     per_group_limit: 5000
 
 llm:
-  provider: auto           # auto / claude_code / openai_compat / anthropic / offline
+  provider: auto           # auto / claude_code / codex_cli / agy_cli / openai_compat / anthropic / offline
   temperature: 0.2
   max_tokens: 8192
   concurrency: 3
@@ -61,8 +76,19 @@ llm:
     timeout_sec: 180
     concurrency: 2
     use_json_schema: true
+  codex_cli:
+    command: codex         # 可写绝对路径
+    model: ""              # 留空用 CLI 默认模型
+    timeout_sec: 180
+    concurrency: 2
+  agy_cli:
+    command: agy           # 可写绝对路径（独立隔离沙盒配置目录，绝不污染 ~/.gemini/）
+    model: ""
+    sandbox_dir: ""        # 留空自动使用 data/tmp 下的独立沙盒目录，严禁指向 ~/.gemini
+    timeout_sec: 180
+    concurrency: 2
   openai_compat:
-    preset: deepseek       # deepseek / dashscope / moonshot / zhipu / siliconflow / openrouter / ollama / custom
+    preset: magpie         # magpie / heyang / deepseek / dashscope / moonshot / zhipu / siliconflow / openrouter / ollama / custom
     base_url: ""           # 留空用预设地址
     model: ""              # 留空用预设模型
     json_mode: true
@@ -78,7 +104,9 @@ llm:
 
 pipeline:
   top_n: 5
-  max_features: 12         # v2：每天的专题文章篇数（8~15）
+  max_features: 0          # v2：每天的专题文章篇数（0~200；0 表示不硬限篇数，按话题质量密度自动独立成篇）
+  max_tokens_per_run: 500000  # 单轮运行 token 预算护栏（0 表示不限），防止长尾话题失控
+  max_duration_sec: 1800      # 单轮运行最长耗时护栏秒（0 表示不限）
   group_digest_min_msgs: 30   # 分群摘要：消息数达到这个数的群才写卡片
   group_digest_max: 12        # 分群摘要最多写几个群
   segment_gap_minutes: 20
@@ -119,11 +147,13 @@ interests:
     "06 模型与平台动态": 0.9
     "07 需求与机会": 1.0
     "08 风险与避坑": 0.8
+    "10 网盘拉新与副业实操": 1.3
+    "11 轻纺面料与垂直电商": 1.3
     "99 其他": 0.6
 
 research:                  # v2：联网扩展（需要 privacy.cloud_llm_consent=true，否则跳过）
   enabled: true
-  provider: deepseek       # deepseek / none
+  provider: follow_llm     # follow_llm（自动跟随当前模型） / magpie / deepseek / none
   max_searches: 30         # 每次运行最多检索次数
   max_fetches: 30          # 每次运行最多读取网页数
   per_article_queries: 2   # 每篇专题的检索词个数（2~3）

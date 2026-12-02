@@ -30,8 +30,10 @@ export const SP = {
   /** label（v2 默认）/ flag / drop，见 V2_KNOWLEDGE.md §2 */
   riskPolicy: [['pipeline', 'risk_policy']],
   topN: [['pipeline', 'top_n']],
-  /** v2：每天专题文章篇数，默认 12，范围 8~15 */
+  /** v2：每天专题文章篇数，默认 0（不限，按质量密度自动成篇），范围 0~200 */
   maxFeatures: [['pipeline', 'max_features']],
+  maxTokensPerRun: [['pipeline', 'max_tokens_per_run']],
+  maxDurationSec: [['pipeline', 'max_duration_sec']],
 } as const satisfies Record<string, readonly Path[]>
 
 // ───────── v2：联网研究、图片与文档（V2_KNOWLEDGE.md §6） ─────────
@@ -43,11 +45,12 @@ export function readRiskPolicy(s: SettingsDTO | null | undefined): RiskPolicy {
   const v = readFirst<string>(s, SP.riskPolicy, RISK_POLICY_DEFAULT)
   return v === 'flag' || v === 'drop' ? v : 'label'
 }
-export const MAX_FEATURES = { def: 12, min: 8, max: 15 } as const
+export const MAX_FEATURES = { def: 0, min: 0, max: 200 } as const
+export const RUN_GUARDRAILS = { max_tokens_per_run: 500000, max_duration_sec: 1800 } as const
 
 /** research.* 非密钥字段及默认值（与 settings.example.yaml 一致） */
 export const RESEARCH_DEFAULTS = {
-  enabled: true, provider: 'deepseek', max_searches: 30, max_fetches: 30, per_article_queries: 2, github_enrich: true, x_enrich: true,
+  enabled: true, provider: 'follow_llm', max_searches: 30, max_fetches: 30, per_article_queries: 2, github_enrich: true, x_enrich: true,
 } as const
 /** media.* 字段及默认值 */
 export const MEDIA_DEFAULTS = { enabled: true, ocr: 'windows', max_images: 40, max_files: 15, max_file_mb: 20 } as const

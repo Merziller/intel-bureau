@@ -115,9 +115,13 @@ def test_settings_research_media_and_secrets(env):
     c.put("/api/settings", json={"research": {"github_token": None}})                   # null = 删除
     assert app.config.secret("research.github_token") is None
     assert app.config.get("media.max_images") == 10 and app.config.get("pipeline.max_features") == 10
-    for bad in ({"pipeline": {"risk_policy": "hide"}}, {"pipeline": {"max_features": 30}}, {"media": {"ocr": "cloud"}},
-                {"research": {"per_article_queries": 9}}, {"research": {"provider": "google"}}, {"weird": {}}):
+    for bad in ({"pipeline": {"risk_policy": "hide"}}, {"pipeline": {"max_features": 201}}, {"pipeline": {"max_features": -1}},
+                {"media": {"ocr": "cloud"}}, {"research": {"per_article_queries": 9}}, {"research": {"provider": "google"}},
+                {"weird": {}}):
         assert c.put("/api/settings", json=bad).status_code == 400, bad
+    assert c.put("/api/settings", json={"pipeline": {"max_features": 0, "max_tokens_per_run": 500000, "max_duration_sec": 1800}}).status_code == 200
+    assert c.put("/api/settings", json={"pipeline": {"max_features": 30}}).status_code == 200
+    assert c.put("/api/settings", json={"research": {"provider": "follow_llm"}}).status_code == 200
     for p in ("flag", "drop", "label"):
         assert c.put("/api/settings", json={"pipeline": {"risk_policy": p}}).status_code == 200
     names = [p["name"] for p in c.get("/api/prompts").json()]

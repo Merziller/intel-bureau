@@ -14,6 +14,7 @@ def _decode_msg(row: dict[str, Any]) -> dict[str, Any]:
     row["mentions"] = jload(row.get("mentions"), [])
     row["attachments"] = jload(row.get("attachments"), [])
     row["is_self"] = bool(row.get("is_self"))
+    row["confidential"] = int(row.get("confidential") or 0)
     return row
 
 
@@ -23,13 +24,14 @@ class MessageMixin:
     tz: str
 
     def insert_messages(self, msgs: Iterable[RawMessage], *, source: str = "collect") -> tuple[int, int]:
-        """批量入库，返回 (新增数, 重复跳过数)。缺失的群会先建一条占位记录。"""
+        """批量入库，返回 (新增数, 重复跳过数)。缺失的群会先建一条占位记录；自动继承所属群的 confidential 密级。"""
         msgs = list(msgs)
         if not msgs:
             return 0, 0
         ts_now = self.now_iso()
         inserted = 0
         touched: set[str] = set()
+        group_conf: dict[str, int] = {}
         with self.db.tx():
             for m in msgs:
                 key = m.group_key
@@ -38,15 +40,18 @@ class MessageMixin:
                         "INSERT OR IGNORE INTO groups(key, platform, native_id, name, created_at, updated_at) "
                         "VALUES(?,?,?,?,?,?)",
                         (key, m.platform.value, m.group_native_id, m.group_name or m.group_native_id, ts_now, ts_now))
+                    cval = int(self.db.scalar("SELECT confidential FROM groups WHERE key=?", (key,), 0) or 0)
+                    group_conf[key] = cval
                     touched.add(key)
                 sent = ensure_aware(m.sent_at, self.tz)
+                conf = group_conf.get(key, 0)
                 cur = self.db.execute(
                     "INSERT OR IGNORE INTO messages(group_key, platform, native_id, sender_id, sender_name, sent_at, ts, "
-                    "kind, text, reply_to, quote_text, mentions, attachments, is_self, source, created_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "kind, text, reply_to, quote_text, mentions, attachments, is_self, source, confidential, created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (key, m.platform.value, m.native_id, m.sender_id, m.sender_name or "", iso(sent, self.tz),
                      epoch(sent), m.kind.value, m.text or "", m.reply_to, m.quote_text, jdump(m.mentions),
-                     jdump([a.model_dump(mode="json") for a in m.attachments]), int(m.is_self), source, ts_now))
+                     jdump([a.model_dump(mode="json") for a in m.attachments]), int(m.is_self), source, conf, ts_now))
                 if cur.rowcount > 0:
                     inserted += cur.rowcount
                 elif any((a.extra or {}).get("fetch") for a in m.attachments):
@@ -61,61 +66,101 @@ class MessageMixin:
                     self.db.execute("UPDATE groups SET last_message_at=? WHERE key=?", (last["sent_at"], key))
         return inserted, len(msgs) - inserted
 
-    def messages_in_window(self, keys: list[str], start: datetime, end: datetime) -> list[dict[str, Any]]:
-        """[start, end) 内的消息，附带群名、按时间升序。"""
+    def messages_in_window(self, keys: list[str], start: datetime, end: datetime, *,
+                           confidential: int | None = None) -> list[dict[str, Any]]:
+        """[start, end) 内的消息，附带群名与密级、按时间升序。"""
         if not keys:
             return []
         out: list[dict[str, Any]] = []
         s, e = epoch(start), epoch(end)
+        conf_sql = ""
+        conf_params: list[Any] = []
+        if confidential is not None:
+            conf_sql = " AND m.confidential=? AND g.confidential=?"
+            conf_params = [int(confidential), int(confidential)]
         for part in chunked(list(keys)):
             rows = self.db.query(
-                "SELECT m.*, COALESCE(NULLIF(g.alias, ''), g.name) AS group_name, g.weight AS group_weight "
+                "SELECT m.*, COALESCE(NULLIF(g.alias, ''), g.name) AS group_name, g.weight AS group_weight, "
+                "MAX(m.confidential, g.confidential) AS confidential "
                 f"FROM messages m JOIN groups g ON g.key=m.group_key WHERE m.group_key IN ({placeholders(len(part))}) "
-                "AND m.ts>=? AND m.ts<? ORDER BY m.ts, m.id", [*part, s, e])
+                f"AND m.ts>=? AND m.ts<?{conf_sql} ORDER BY m.ts, m.id", [*part, s, e, *conf_params])
             out.extend(_decode_msg(r) for r in rows)
         out.sort(key=lambda r: (r["ts"], r["id"]))
         return out
 
-    def count_messages(self, keys: list[str], start: datetime, end: datetime) -> int:
+    def count_messages(self, keys: list[str], start: datetime, end: datetime, *,
+                       confidential: int | None = None) -> int:
         if not keys:
             return 0
         total = 0
+        conf_sql = " AND m.confidential=? AND g.confidential=?" if confidential is not None else ""
+        conf_params = [int(confidential), int(confidential)] if confidential is not None else []
         for part in chunked(list(keys)):
             total += int(self.db.scalar(
-                f"SELECT COUNT(*) FROM messages WHERE group_key IN ({placeholders(len(part))}) AND ts>=? AND ts<?",
-                [*part, epoch(start), epoch(end)], 0))
+                f"SELECT COUNT(*) FROM messages m JOIN groups g ON g.key=m.group_key "
+                f"WHERE m.group_key IN ({placeholders(len(part))}) AND m.ts>=? AND m.ts<?{conf_sql}",
+                [*part, epoch(start), epoch(end), *conf_params], 0))
         return total
 
     def message_by_id(self, msg_id: int) -> dict[str, Any] | None:
         row = self.db.query_one(
-            "SELECT m.*, COALESCE(NULLIF(g.alias, ''), g.name) AS group_name FROM messages m "
+            "SELECT m.*, COALESCE(NULLIF(g.alias, ''), g.name) AS group_name, "
+            "MAX(m.confidential, g.confidential) AS confidential FROM messages m "
             "JOIN groups g ON g.key=m.group_key WHERE m.id=?", (msg_id,))
         return _decode_msg(row) if row else None
 
-    def message_context(self, msg_id: int, n: int = 5) -> dict[str, list[dict[str, Any]]]:
-        row = self.db.query_one("SELECT group_key, ts, id FROM messages WHERE id=?", (msg_id,))
+    def message_context(self, msg_id: int, n: int = 5, *,
+                        confidential: int | None = None) -> dict[str, list[dict[str, Any]]]:
+        row = self.db.query_one(
+            "SELECT m.group_key, m.ts, m.id, MAX(m.confidential, g.confidential) AS conf "
+            "FROM messages m JOIN groups g ON g.key=m.group_key WHERE m.id=?", (msg_id,))
         if not row:
             return {"before": [], "after": []}
-        cols = "id, group_key, platform, native_id, sender_name, sent_at, kind, text, reply_to"
+        if confidential is not None and int(row["conf"] or 0) != int(confidential):
+            return {"before": [], "after": []}
+        cols = "m.id, m.group_key, m.platform, m.native_id, m.sender_name, m.sent_at, m.kind, m.text, m.reply_to"
+        conf_sql = " AND m.confidential=? AND g.confidential=?" if confidential is not None else ""
+        conf_p = [int(confidential), int(confidential)] if confidential is not None else []
         before = self.db.query(
-            f"SELECT {cols} FROM messages WHERE group_key=? AND (ts<? OR (ts=? AND id<?)) ORDER BY ts DESC, id DESC LIMIT ?",
-            (row["group_key"], row["ts"], row["ts"], row["id"], n))
+            f"SELECT {cols} FROM messages m JOIN groups g ON g.key=m.group_key "
+            f"WHERE m.group_key=? AND (m.ts<? OR (m.ts=? AND m.id<?)){conf_sql} ORDER BY m.ts DESC, m.id DESC LIMIT ?",
+            (row["group_key"], row["ts"], row["ts"], row["id"], *conf_p, n))
         after = self.db.query(
-            f"SELECT {cols} FROM messages WHERE group_key=? AND (ts>? OR (ts=? AND id>?)) ORDER BY ts, id LIMIT ?",
-            (row["group_key"], row["ts"], row["ts"], row["id"], n))
+            f"SELECT {cols} FROM messages m JOIN groups g ON g.key=m.group_key "
+            f"WHERE m.group_key=? AND (m.ts>? OR (m.ts=? AND m.id>?)){conf_sql} ORDER BY m.ts, m.id LIMIT ?",
+            (row["group_key"], row["ts"], row["ts"], row["id"], *conf_p, n))
         return {"before": list(reversed(before)), "after": after}
 
-    def search_messages(self, q: str, limit: int = 50) -> list[dict[str, Any]]:
+    def search_messages(self, q: str, limit: int = 50, *,
+                        confidential: int = 0, is_demo: int | None = None,
+                        whitelisted_only: bool = False) -> list[dict[str, Any]]:
+        """FTS5 全文检索消息。默认强制 WHERE confidential = 0（涉密四闸隔离闸 3）。"""
         q = (q or "").strip()
         if not q:
             return []
+        cval = 1 if int(confidential) == 1 else 0
+        extra_conds: list[str] = []
+        extra_params: list[Any] = []
+        if is_demo is not None:
+            extra_conds.append("g.is_demo=?")
+            extra_params.append(1 if int(is_demo) else 0)
+        if whitelisted_only:
+            extra_conds.append("g.whitelisted=1")
+        extra_sql = (" AND " + " AND ".join(extra_conds)) if extra_conds else ""
         if getattr(self.db, "fts_enabled", False) and (self.db.fts_tokenizer != "trigram" or len(q) >= 3):
             phrase = '"' + q.replace('"', '""') + '"'
             return self.db.query(
-                "SELECT m.id, m.group_key, m.sender_name, m.sent_at, m.text FROM messages_fts f "
-                "JOIN messages m ON m.id=f.rowid WHERE messages_fts MATCH ? ORDER BY m.ts DESC LIMIT ?", (phrase, limit))
-        return self.db.query("SELECT id, group_key, sender_name, sent_at, text FROM messages WHERE text LIKE ? "
-                             "ORDER BY ts DESC LIMIT ?", (f"%{q}%", limit))
+                "SELECT m.id, m.group_key, COALESCE(NULLIF(g.alias, ''), g.name) AS group_name, "
+                "m.platform, m.sender_name, m.sent_at, m.text, m.confidential "
+                "FROM messages_fts f JOIN messages m ON m.id=f.rowid JOIN groups g ON g.key=m.group_key "
+                f"WHERE messages_fts MATCH ? AND m.confidential=? AND g.confidential=?{extra_sql} "
+                "ORDER BY m.ts DESC LIMIT ?", (phrase, cval, cval, *extra_params, limit))
+        return self.db.query(
+            "SELECT m.id, m.group_key, COALESCE(NULLIF(g.alias, ''), g.name) AS group_name, "
+            "m.platform, m.sender_name, m.sent_at, m.text, m.confidential "
+            "FROM messages m JOIN groups g ON g.key=m.group_key "
+            f"WHERE m.text LIKE ? AND m.confidential=? AND g.confidential=?{extra_sql} "
+            "ORDER BY m.ts DESC LIMIT ?", (f"%{q}%", cval, cval, *extra_params, limit))
 
     def purge_messages_before(self, cutoff: datetime) -> int:
         """按保留期删除原始消息（演示群不删）。"""

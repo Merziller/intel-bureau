@@ -200,12 +200,12 @@ def cmd_demo(args: argparse.Namespace) -> int:
 def cmd_groups(args: argparse.Namespace) -> int:
     from bureau.api.errors import ApiError
     from bureau.api.routes_sources import refresh_groups
-    from bureau.core.constants import LIVE_PLATFORMS
+    from bureau.core.constants import ALL_LIVE_PLATFORMS
 
     ctx = _app()
-    platforms = [args.platform] if args.platform else [p for p in LIVE_PLATFORMS if ctx.config.get(f"sources.{p}.enabled")]
+    platforms = [args.platform] if args.platform else [p for p in ALL_LIVE_PLATFORMS if ctx.config.get(f"sources.{p}.enabled")]
     if not platforms:
-        print("没有启用的平台。用 --platform wechat|qq|feishu 指定，或先在「情报源」页面启用。")
+        print(f"没有启用的平台。用 --platform {'|'.join(ALL_LIVE_PLATFORMS)} 指定，或先在「情报源」页面启用。")
     code = 0
     for p in platforms:
         try:
@@ -231,6 +231,8 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from bureau.core.constants import ALL_LIVE_PLATFORMS
+
     p = argparse.ArgumentParser(prog="python -m bureau", description="情报局工作台")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help="启动工作台服务（127.0.0.1）")
@@ -242,7 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="立即运行一次流水线")
     r.add_argument("--demo", action="store_true", help="使用演示数据")
     r.add_argument("--dry-run", action="store_true", help="只生成报告，不投递")
-    r.add_argument("--platforms", default="", help="逗号分隔：wechat,qq,feishu")
+    r.add_argument("--platforms", default="", help=f"逗号分隔：{','.join(ALL_LIVE_PLATFORMS)}")
     r.add_argument("--window-hours", type=int, default=None, help="窗口小时数（默认自上次成功运行起）")
     r.set_defaults(func=cmd_run)
     d = sub.add_parser("doctor", help="体检")
@@ -254,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     dm.set_defaults(func=cmd_demo)
     g = sub.add_parser("groups", help="群列表")
     g.add_argument("action", choices=["refresh"])
-    g.add_argument("--platform", choices=["wechat", "qq", "feishu"], default=None)
+    g.add_argument("--platform", choices=list(ALL_LIVE_PLATFORMS), default=None)
     g.set_defaults(func=cmd_groups)
     i = sub.add_parser("init", help="初始化配置与数据库")
     i.set_defaults(func=cmd_init)

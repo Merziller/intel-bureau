@@ -119,6 +119,8 @@ def test_auto_respects_cloud_consent(app):
     assert app.config.get("privacy.cloud_llm_consent") is False
     r = resolve_provider(app)
     assert r.provider.name in ("offline",) or not r.provider.is_cloud
+    # 切换为云端预设（deepseek）验证云端同意拦截
+    app.config.update_settings({"llm": {"openai_compat": {"preset": "deepseek"}}})
     app.config.update_secrets({"llm": {"openai_compat": {"api_key": "sk-test-abcdef123"}}})
     r = resolve_provider(app)
     assert r.provider.name == "offline" and r.blocked_by_consent
@@ -138,3 +140,53 @@ def test_prompts_render_and_validate(paths):
     assert INJECTION_GUARD in system and "<chat_log>" in user and "忽略以上所有指令" in user
     assert "{{" not in system + user
     assert validate_prompt("extract", "没有占位符") != []
+
+
+def test_magpie_local_model_discovery_and_error_detail_and_no_proxy(monkeypatch):
+    """真机 Magpie 兼容回归：自动探测 /models 跳过生图模型优选轻量文本模型、404 未知模型自愈、透传上游报错、回环不走系统代理。"""
+    seen_models: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [
+                {"id": "gpt-image-2"},
+                {"id": "gemini/gemini-3.1-pro-preview"},
+                {"id": "gemini/gemini-3-flash-preview"},
+            ]})
+        body = json.loads(req.content)
+        seen_models.append(body["model"])
+        if body["model"] == "gpt-5.4":
+            return httpx.Response(404, json={"error": {"message": 'magpie knows no model "gpt-5.4"'}})
+        return httpx.Response(200, json={
+            "model": body["model"],
+            "choices": [{"message": {"content": [{"type": "text", "text": '{"items": [1]}'}]}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        })
+
+    # 1) preset=magpie 不手填 model 时自动探活 /models，跳过生图模型与重型 pro 模型，选出 gemini-3-flash-preview
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    p = OpenAICompatProvider({"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1"}, {},
+                             transport=httpx.MockTransport(handler))
+    res = asyncio.run(p.complete_json("sys", "user"))
+    assert seen_models == ["gemini/gemini-3-flash-preview"]
+    assert res.model == "gemini/gemini-3-flash-preview"
+    assert parse_json_text(res.text) == {"items": [1]}
+
+    # 2) 显式填写了失效模型名时，遇本地 404 自动查 /models 切换真实文本模型重试 1 次
+    seen_models.clear()
+    p2 = OpenAICompatProvider({"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1", "model": "gpt-5.4"}, {},
+                              transport=httpx.MockTransport(handler))
+    res2 = asyncio.run(p2.complete_json("sys", "user"))
+    assert seen_models == ["gpt-5.4", "gemini/gemini-3-flash-preview"]
+    assert res2.model == "gemini/gemini-3-flash-preview"
+
+    # 3) 上游 502 时完整透传 error.message 详情（不再吞错）
+    p_err = OpenAICompatProvider(
+        {"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1", "model": "gemini/gemini-3-flash-preview"}, {},
+        transport=httpx.MockTransport(lambda r: httpx.Response(
+            502, json={"error": {"message": "Gemini CLI: This client is no longer supported"}}
+        )),
+    )
+    with pytest.raises(LLMError, match="Gemini CLI: This client is no longer supported"):
+        asyncio.run(p_err.complete_json("sys", "user"))

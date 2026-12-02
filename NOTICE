@@ -1,0 +1,10 @@
+Intel Bureau（禾杨情报局）
+Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室 (Heyang Zhihui Software Studio) & Merziller.
+
+本项目自有源码采用 MIT 许可证发布，完整条款见仓库根目录 LICENSE 文件。
+
+合规与洁净室声明：
+1. 本仓库仅包含自有开源代码与预编译前端产物（web/dist），不包含也不分发任何第三方闭源工具二进制、真实聊天数据库、个人隐私信息或访问密钥。
+2. 所有第三方只读接入工具（如 WeChatDataAnalysis、lark-cli、钉钉官方 dws CLI 等）均由各自作者与官方项目授权，详情见 THIRD_PARTY_NOTICES.md。
+3. 本项目严禁任何个人微信运行内存提取密钥或自动群发外挂能力，仅用于整理使用者本人合法持有、管理或已获授权的群聊与合规归档数据。
+4. 涉密签约群（confidential=1）默认执行缓存、SQLite FTS5 搜索索引、SSE 实时推送流、Word/外部导出与公开网盘进货流全链路强隔离。

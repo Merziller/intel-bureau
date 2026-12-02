@@ -28,17 +28,29 @@ def fingerprint(topic: str, title: str) -> str:
 def write_kb(rc: RunContext) -> tuple[int, int]:
     store = rc.app.store
     day = report_day(rc)
-    report_id = rc.report["id"]
-    articles = {a["item_id"]: a for a in (rc.report.get("v2_data") or {}).get("articles", [])}
-    claimed: set[str] = set()
+    pub_report_id = rc.report["id"]
+    pub_articles = {a["item_id"]: a for a in (rc.report.get("v2_data") or {}).get("articles", [])}
+    conf_report = getattr(rc, "confidential_report", None) or {}
+    conf_report_id = conf_report.get("id") or f"{pub_report_id}-nda"
+    conf_articles = {a["item_id"]: a for a in (conf_report.get("v2_data") or {}).get("articles", [])}
+    claimed_pub: set[str] = set()
+    claimed_conf: set[str] = set()
     created = merged = 0
-    for it in sorted((x for x in rc.items if x.is_feature and x.id in articles), key=lambda x: x.seq):
-        a = articles[it.id]
+    for it in sorted((x for x in rc.items if x.is_feature), key=lambda x: (int(getattr(x, "confidential", 0)), x.seq)):
+        conf = 1 if int(getattr(it, "confidential", 0)) else 0
+        a = conf_articles.get(it.id) if conf else pub_articles.get(it.id)
+        if a is None:
+            continue
         art = {"title": a["title"], "category": it.category, "tags": list(dict.fromkeys([*it.tags, *it.tools]))[:10],
                "hook": a["hook"], "risk_flags": list(it.risk_flags), "fingerprint": fingerprint(it.topic, a["title"]),
                "keywords": list(it.core)[:40], "links": [x["url"] for x in it.links], "body_md": a["body_md"],
-               "sources": a["sources"]}
-        kb_id, status = store.kb_upsert(rc.scope, art, day=day, report_id=report_id, claimed=claimed)
+               "sources": a["sources"], "confidential": conf}
+        kb_id, status = store.kb_upsert(
+            rc.scope, art, day=day,
+            report_id=conf_report_id if conf else pub_report_id,
+            claimed=claimed_conf if conf else claimed_pub,
+            confidential=conf,
+        )
         it.kb_id = kb_id
         a["kb_id"] = kb_id
         created += status == "created"
@@ -47,12 +59,15 @@ def write_kb(rc: RunContext) -> tuple[int, int]:
 
 
 def update_memory(rc: RunContext) -> tuple[int, int]:
+    """仅用公开话题（confidential=0）更新公开话题记忆，防止涉密话题外泄。"""
     store = rc.app.store
     day = report_day(rc)
     since = (rc.end - timedelta(days=int(rc.cfg("pipeline.memory_days", 14)))).strftime("%Y-%m-%d")
     recent = store.memory_recent(rc.scope, since)
     created = touched = 0
     for it in rc.items:
+        if int(getattr(it, "confidential", 0)):
+            continue
         kws = list(it.core)[:40]
         links = [norm_url(x["url"]) for x in it.links]
         heat = it.scores.get("heat", 0.0)
@@ -84,6 +99,19 @@ async def run(rc: RunContext) -> StageResult:
     report = {k: v for k, v in rc.report.items() if k != "items"}
     items = rc.report.get("items", [])
     await asyncio.to_thread(app.store.save_report, report, items)
+    conf_rep_raw = getattr(rc, "confidential_report", None) or {}
+    if conf_rep_raw and conf_rep_raw.get("id"):
+        for d in conf_rep_raw.get("items", []):
+            if d["id"] in by_item:
+                d["kb_id"] = by_item[d["id"]]
+        c_report = {k: v for k, v in conf_rep_raw.items() if k != "items"}
+        c_items = conf_rep_raw.get("items", [])
+        await asyncio.to_thread(app.store.save_report, c_report, c_items)
+        app.bus.publish(
+            "report.created",
+            report_summary_dto(app.store.get_report(c_report["id"]) or c_report, []),
+            confidential=1,
+        )
     app.store.update_run(rc.run_id, report_id=report["id"])
     metrics: dict[str, Any] = {"report_id": report["id"], "items": len(items), "kb_new": kb_new, "kb_merged": kb_merged}
     if rc.dry_run:
@@ -99,7 +127,8 @@ async def run(rc: RunContext) -> StageResult:
         purged = await asyncio.to_thread(app.store.purge_messages_before, rc.end - timedelta(days=max(1, days)))
     metrics.update({"memory_new": created, "memory_updated": touched, "purged": purged})
     app.bus.publish("report.created", report_summary_dto(app.store.get_report(report["id"]) or report,
-                                                         app.store.deliveries_for(report["id"])))
+                                                         app.store.deliveries_for(report["id"])),
+                    confidential=0)
     app.bus.publish("overview.dirty", {})
     app.overview_cache.clear()
     rc.log.info("COURIER", f"已归档报告 {report['id']}；知识库 新建 {kb_new} · 合并更新 {kb_merged}；"

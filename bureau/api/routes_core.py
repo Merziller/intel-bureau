@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
 from bureau import __version__
-from bureau.api.deps import get_ctx
+from bureau.api.deps import assert_public_only, get_ctx
 from bureau.api.overview import overview
 from bureau.core.app import AppContext
 from bureau.core.logging import recent_logs
@@ -31,7 +31,8 @@ def health() -> dict[str, Any]:
 
 
 @router.get("/overview")
-async def get_overview(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+async def get_overview(confidential: str | None = None, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    assert_public_only(confidential)
     return await overview(ctx)
 
 
@@ -41,8 +42,11 @@ def sse_format(event: str, data: Any) -> str:
 
 
 @router.get("/events")
-async def events(request: Request, ctx: AppContext = Depends(get_ctx)) -> StreamingResponse:
-    sub = ctx.bus.subscribe()
+async def events(request: Request, confidential: str | None = None,
+                 ctx: AppContext = Depends(get_ctx)) -> StreamingResponse:
+    assert_public_only(confidential, "公开 SSE 推送流严禁订阅涉密事件，请改用 /api/v2/confidential/events")
+    # 涉密四闸隔离闸 3：公开 SSE 推送流硬锁 allow_confidential=False，绝不推送任何涉密事件
+    sub = ctx.bus.subscribe(allow_confidential=False)
     heartbeat = float(getattr(request.app.state, "heartbeat_sec", HEARTBEAT_SEC))
     presence = getattr(ctx, "presence", None)
 
@@ -58,7 +62,7 @@ async def events(request: Request, ctx: AppContext = Depends(get_ctx)) -> Stream
                     break
                 if ev is None:
                     yield sse_format("heartbeat", {"server_time": iso(ctx.now(), ctx.tz)})
-                else:
+                elif not getattr(ev, "confidential", 0):
                     yield sse_format(ev.type, ev.data)
         except asyncio.CancelledError:
             pass

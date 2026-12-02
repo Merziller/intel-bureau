@@ -20,7 +20,7 @@ from bureau.core.textutil import URL_RE, desensitize, norm_url, truncate
 from bureau.llm.base import parse_json_text
 from bureau.llm.prompts import render_prompt
 from bureau.llm.schemas import QUERIES_SCHEMA, QueriesOut
-from bureau.pipeline.b2 import research_api, scoped_secrets
+from bureau.pipeline.b2 import research_api, research_secret_sections, scoped_secrets
 from bureau.pipeline.models import Item, RunContext
 from bureau.pipeline.risk import is_illegal
 
@@ -66,12 +66,19 @@ def consent_ok(rc: RunContext) -> bool:
     return bool(rc.cfg("privacy.cloud_llm_consent", False))
 
 
-def make_ctx(rc: RunContext, mod: Any) -> Any:
-    secrets = scoped_secrets(rc.app.config.secrets_tree(), "research", "llm.openai_compat")
-    return mod.ResearchContext(settings=rc.settings, secrets=secrets, data_dir=rc.app.paths.data,
-                               max_searches=int(rc.cfg("research.max_searches", 30) or 0),
-                               max_fetches=int(rc.cfg("research.max_fetches", 30) or 0),
-                               logger=logging.getLogger("bureau.research"))
+def make_ctx(rc: RunContext, mod: Any, provider: Any = None) -> Any:
+    secrets = scoped_secrets(rc.app.config.secrets_tree(), *research_secret_sections(rc.settings))
+    ctx = mod.ResearchContext(settings=rc.settings, secrets=secrets, data_dir=rc.app.paths.data,
+                              max_searches=int(rc.cfg("research.max_searches", 30) or 0),
+                              max_fetches=int(rc.cfg("research.max_fetches", 30) or 0),
+                              logger=logging.getLogger("bureau.research"))
+    if provider is not None and hasattr(ctx, "llm_provider"):
+        ctx.llm_provider = provider
+    if hasattr(ctx, "usage_callback"):
+        ctx.usage_callback = rc.add_usage
+    if hasattr(ctx, "budget_check"):
+        ctx.budget_check = lambda: rc.budget_exhausted()[0]
+    return ctx
 
 
 def charge(rc: RunContext, ctx: Any, last_usd: list[float]) -> None:
@@ -98,7 +105,7 @@ async def llm_queries(rc: RunContext, provider: Any, feats: list[Item], n: int) 
 
 def research_gate(rc: RunContext, provider: Any) -> tuple[Any, str]:
     """返回 (research 模块, 跳过原因)。模块为 None 时调用方跳过研究。"""
-    if not rc.cfg("research.enabled", True) or str(rc.cfg("research.provider", "deepseek")) == "none":
+    if not rc.cfg("research.enabled", True) or str(rc.cfg("research.provider", "follow_llm")) == "none":
         return None, "设置里关闭了联网研究"
     if not consent_ok(rc):
         return None, "未同意使用云端服务（联网搜索要求 privacy.cloud_llm_consent=true）"
@@ -111,7 +118,8 @@ def research_gate(rc: RunContext, provider: Any) -> tuple[Any, str]:
 
 
 async def run_research(rc: RunContext, provider: Any, ctx_holder: dict[str, Any]) -> dict[str, Any]:
-    feats = [it for it in rc.items if it.is_feature and not is_illegal(it)]
+    # 涉密四闸隔离：涉密签约群（confidential=1）话题严禁外发检索词或写入公开研究缓存
+    feats = [it for it in rc.items if it.is_feature and not is_illegal(it) and not int(getattr(it, "confidential", 0))]
     stats = {"queries": 0, "searches": 0, "fetches": 0, "hits": 0, "skipped": ""}
     mod, why = research_gate(rc, provider)
     if mod is None:
@@ -120,7 +128,7 @@ async def run_research(rc: RunContext, provider: Any, ctx_holder: dict[str, Any]
         return stats
     n = max(1, min(3, int(rc.cfg("research.per_article_queries", 2) or 2)))
     try:
-        ctx = ctx_holder.setdefault("ctx", make_ctx(rc, mod))
+        ctx = ctx_holder.setdefault("ctx", make_ctx(rc, mod, provider))
     except Exception as exc:                                         # noqa: BLE001
         stats["skipped"] = f"研究上下文创建失败：{exc}"
         rc.log.warn("WRITER", f"跳过扩展研究：{stats['skipped']}", "compose")
@@ -177,8 +185,9 @@ async def run_research(rc: RunContext, provider: Any, ctx_holder: dict[str, Any]
     return stats
 
 
-async def run_enrich(rc: RunContext, ctx_holder: dict[str, Any]) -> dict[str, Any]:
-    links = [x for it in rc.items if not is_illegal(it) for x in it.links]
+async def run_enrich(rc: RunContext, ctx_holder: dict[str, Any], provider: Any = None) -> dict[str, Any]:
+    # 涉密四闸隔离：涉密签约群（confidential=1）链接严禁外发增强或混入公开缓存
+    links = [x for it in rc.items if not is_illegal(it) and not int(getattr(it, "confidential", 0)) for x in it.links]
     stats = {"links": len(links), "enriched": 0, "skipped": ""}
     if not links:
         return stats
@@ -194,7 +203,9 @@ async def run_enrich(rc: RunContext, ctx_holder: dict[str, Any]) -> dict[str, An
         rc.log.info("WRITER", f"跳过链接增强（{stats['skipped']}）：{len(links)} 个链接只按规则分类", "compose")
         return stats
     try:
-        ctx = ctx_holder.setdefault("ctx", make_ctx(rc, mod))
+        ctx = ctx_holder.setdefault("ctx", make_ctx(rc, mod, provider))
+        if provider is not None and hasattr(ctx, "llm_provider") and getattr(ctx, "llm_provider", None) is None:
+            ctx.llm_provider = provider
     except Exception as exc:                                         # noqa: BLE001
         rc.log.warn("WRITER", f"跳过链接增强：研究上下文创建失败：{exc}", "compose")
         return stats

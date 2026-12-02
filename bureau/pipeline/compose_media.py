@@ -34,20 +34,24 @@ def key_lines(text: str, n: int = 5, width: int = 60) -> list[str]:
 
 
 def collect_refs(rc: RunContext) -> list[dict[str, Any]]:
-    """被引用的媒体（按话题排名），每条消息只处理一次。"""
+    """被引用的媒体（按话题排名），每条消息只处理一次，严格携带 confidential 密级标签。"""
     seen: set[str] = set()
     out: list[dict[str, Any]] = []
     for it in sorted(rc.items, key=lambda x: x.rank):
         if is_illegal(it):
             continue
+        it_conf = 1 if int(getattr(it, "confidential", 0)) else 0
         for r in it.media_refs:
             if r["msg"] in seen:
                 continue
             seen.add(r["msg"])
+            msg_conf = 1 if int(getattr(rc.by_ref.get(r["msg"]), "confidential", 0)) else 0
+            cval = 1 if (it_conf or msg_conf) else 0
             out.append({"ref": r["msg"], "kind": r["kind"], "name": r.get("name") or "", "why": r.get("why") or "",
                         "sender": r["sender"], "group_name": r["group_name"], "group_key": r["group_key"],
                         "platform": r["platform"], "sent_at": r["sent_at"], "message_id": r["message_id"],
                         "attachment": r.get("attachment") or {}, "item_id": it.id, "article_seq": it.seq or None,
+                        "confidential": cval,
                         "ok": False, "path": None, "ocr_text": "", "summary": "", "points": [], "note": ""})
     return out
 
@@ -117,16 +121,26 @@ async def run_media(rc: RunContext) -> dict[str, Any]:
     for e in entries:
         if e not in images and e not in files:
             e["note"] = "未取回（超过本次运行的数量上限）"
-    dest = rc.app.paths.media_cache / report_day(rc)
-    dest.mkdir(parents=True, exist_ok=True)
+    day = report_day(rc)
+    pub_dest = rc.app.paths.media_cache / day
+    conf_dest = rc.app.paths.media_cache / "confidential" / day
+    selected = images + files
+    if any(not int(e.get("confidential") or 0) for e in selected):
+        pub_dest.mkdir(parents=True, exist_ok=True)
+    if any(int(e.get("confidential") or 0) for e in selected):
+        conf_dest.mkdir(parents=True, exist_ok=True)
     app_cfg = rc.settings
     secrets = scoped_secrets(rc.app.config.secrets_tree(), "sources", "llm", "media")
     sem = asyncio.Semaphore(3)
 
     async def one(e: dict[str, Any]) -> None:
+        is_conf = bool(int(e.get("confidential") or 0))
+        target_dest = conf_dest if is_conf else pub_dest
+        # 涉密四闸隔离：涉密媒体严禁外发云端视觉模型 OCR（硬禁 ocr_mode="llm"）
+        item_ocr_mode = "off" if (is_conf and ocr_mode == "llm") else ocr_mode
         async with sem:
             try:
-                res = await asyncio.wait_for(mod.fetch_media(app_cfg, secrets, e["platform"], e["attachment"], dest),
+                res = await asyncio.wait_for(mod.fetch_media(app_cfg, secrets, e["platform"], e["attachment"], target_dest),
                                              FETCH_TIMEOUT)
             except Exception as exc:                                 # noqa: BLE001
                 e["note"] = f"取回失败：{exc or '超时'}"
@@ -144,8 +158,11 @@ async def run_media(rc: RunContext) -> dict[str, Any]:
                      name=e["name"] or res.filename or Path(str(res.path)).name)
             stats["fetched"] += 1
             try:
-                if e["kind"] == "image" and ocr_mode != "off":
-                    text = await asyncio.wait_for(mod.ocr_image(Path(res.path), mode=ocr_mode, settings=app_cfg,
+                if e["kind"] == "image" and is_conf and ocr_mode == "llm":
+                    e["note"] = "涉密媒体严禁外发云端视觉模型 OCR，已强制跳过"
+                    rc.log.warn("WRITER", f"涉密图片 {e['ref']} 已阻断云端视觉模型 OCR", "compose", confidential=1)
+                elif e["kind"] == "image" and item_ocr_mode != "off":
+                    text = await asyncio.wait_for(mod.ocr_image(Path(res.path), mode=item_ocr_mode, settings=app_cfg,
                                                                 secrets=secrets), FETCH_TIMEOUT)
                     e["ocr_text"] = (text or "").strip()[:4000]
                     e["points"] = key_lines(e["ocr_text"], 4)
@@ -161,7 +178,7 @@ async def run_media(rc: RunContext) -> dict[str, Any]:
             except Exception as exc:                                 # noqa: BLE001
                 e["note"] = f"解析失败：{exc or '超时'}"
 
-    await asyncio.gather(*(one(e) for e in images + files))
+    await asyncio.gather(*(one(e) for e in selected))
     rc.log.info("WRITER", f"媒体：被引用 {stats['refs']} 个，取回 {stats['fetched']} 个，OCR {stats['ocr']} 张，"
                           f"解析文档 {stats['docs']} 个，失败 {stats['failed']} 个", "compose")
     return stats

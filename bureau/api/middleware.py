@@ -20,10 +20,10 @@ SECURITY_HEADERS = [
 
 
 def _query_token_allowed(path: str, method: str) -> bool:
-    """SSE 用 ?token=；报告导出和报告图片（<img src> 无法带请求头）也允许。"""
+    """SSE 用 ?token=；报告导出、报告图片、公开 Word 导出和二维码（<img src>/下载无法带请求头）也允许。"""
     if method not in ("GET", "HEAD"):
         return False
-    if path == "/api/events":
+    if path in ("/api/events", "/api/v2/export-docx", "/api/v2/auth/qr", "/api/v2/cli/qrcode"):
         return True
     parts = path.split("/")
     # /api/reports/{id}/export  ·  /api/reports/{id}/assets/{name}
@@ -52,9 +52,14 @@ class SecurityMiddleware:
             if not provided and _query_token_allowed(path, scope.get("method", "GET")):
                 qs = parse_qs(scope.get("query_string", b"").decode("latin-1"))
                 provided = (qs.get("token") or [None])[0]
-            if not token_ok(provided, self.ctx.config.token):
+            accepted = (
+                self.ctx.config.accepted_tokens()
+                if hasattr(self.ctx.config, "accepted_tokens")
+                else [self.ctx.config.token]
+            )
+            if not any(token_ok(provided, expected) for expected in accepted):
                 await self._reject(send, 401, "unauthorized", "缺少或错误的访问令牌",
-                                   "先请求 GET /api/session 获取 token，再在请求头 X-Bureau-Token 里带上")
+                                   "先请求 GET /api/session 获取 token，或配置 INTEL_BUREAU_TOKEN 环境变量并在请求头 X-Bureau-Token 里带上")
                 return
 
         async def send_wrapper(message: dict[str, Any]) -> None:

@@ -55,10 +55,11 @@ def clean_rows(rows: list[dict[str, Any]], cfg: dict[str, Any], privacy: dict[st
     dedupe_min = int(cfg.get("dedupe_min_chars", 12))
     kinds = (privacy.get("desensitize") or []) if cfg.get("desensitize", True) else []
     drops: Counter[str] = Counter()
-    seen: dict[str, CleanMsg] = {}
+    seen: dict[tuple[int, str], CleanMsg] = {}
     out: list[CleanMsg] = []
     masked = 0
     for r in rows:
+        conf = 1 if int(r.get("confidential") or 0) else 0
         raw_text = (r.get("text") or "").strip()
         text = raw_text
         if r.get("kind") in drop_kinds:
@@ -79,8 +80,9 @@ def clean_rows(rows: list[dict[str, Any]], cfg: dict[str, Any], privacy: dict[st
             drops["short"] += 1
             continue
         key = media["dedupe"] if media else norm_for_dedupe(text)
-        if (media is not None or len(key) >= dedupe_min) and key and key in seen:
-            first = seen[key]
+        dedupe_key = (conf, key)
+        if (media is not None or len(key) >= dedupe_min) and key and dedupe_key in seen:
+            first = seen[dedupe_key]
             first.dup_count += 1
             if r["group_key"] != first.group_key:
                 if r["group_key"] not in first.spread_groups:
@@ -101,9 +103,9 @@ def clean_rows(rows: list[dict[str, Any]], cfg: dict[str, Any], privacy: dict[st
                      platform=r["platform"], native_id=r["native_id"], sender=r.get("sender_name") or "匿名",
                      sent_at=r["sent_at"], ts=int(r["ts"]), kind=r.get("kind") or "text", text=text, urls=urls,
                      reply_to=r.get("reply_to"), group_weight=float(r.get("group_weight") or 1.0),
-                     raw_text=raw_text, media=media)
+                     raw_text=raw_text, media=media, confidential=conf)
         if key and (media is not None or len(key) >= dedupe_min):
-            seen[key] = m
+            seen[dedupe_key] = m
         out.append(m)
     by_native: dict[tuple[str, str], CleanMsg] = {}
     for i, m in enumerate(out, start=1):

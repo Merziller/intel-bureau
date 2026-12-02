@@ -51,7 +51,7 @@ def media_api() -> tuple[ModuleType | None, str]:
 
 
 def scoped_secrets(secrets: dict[str, Any], *sections: str) -> dict[str, Any]:
-    """只把需要的密钥段交给 B2（最小权限）：例如 research 段，以及复用的 llm.openai_compat。"""
+    """只把需要的密钥段交给 B2（最小权限）：支持 research、github_token 以及当前激活模型所需密钥段，不再死绑 DeepSeek。"""
     out: dict[str, Any] = {}
     for s in sections:
         head, _, rest = s.partition(".")
@@ -63,3 +63,14 @@ def scoped_secrets(secrets: dict[str, Any], *sections: str) -> dict[str, Any]:
         elif val is not None:
             out[head] = val
     return out
+
+
+def research_secret_sections(settings: dict[str, Any] | None = None) -> tuple[str, ...]:
+    """按当前配置返回研究与 GitHub 补全所需的最小密钥段，跟随当前激活模型而非死绑 DeepSeek。"""
+    s = settings or {}
+    llm = s.get("llm") if isinstance(s.get("llm"), dict) else {}
+    prov = str(llm.get("provider") or "auto").strip().lower()
+    sections = ["research", "llm.openai_compat"]
+    if prov in ("anthropic", "auto"):
+        sections.append("llm.anthropic")
+    return tuple(dict.fromkeys(sections))

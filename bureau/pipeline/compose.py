@@ -42,7 +42,8 @@ async def write_articles(rc: RunContext, provider: Any, research_note: str) -> d
             try:
                 art = await llm_article(rc, provider, it, cache, sem, note)
             except Exception as exc:                                 # noqa: BLE001
-                rc.log.warn("WRITER", f"专题 {it.seq:02d}「{it.title}」改用离线模板：{exc}", "compose")
+                rc.log.warn("WRITER", f"专题 {it.seq:02d}「{it.title}」改用离线模板：{exc}", "compose",
+                            confidential=bool(int(getattr(it, "confidential", 0))))
         if art is None:
             art = offline_article(it, note or "本次未做联网扩展。")
             stats["offline"] += 1
@@ -60,12 +61,13 @@ async def run(rc: RunContext) -> StageResult:
     resolved = resolve_provider(rc.app)
     provider = resolved.provider if resolved.provider.name != "offline" else None
     if provider is not None and rc.budget_exhausted()[0]:
-        rc.log.warn("WRITER", f"本次模型费用已达上限 ¥{rc.cfg('llm.max_cost_cny', 0)}：专题和总览改用离线模板", "compose")
+        why = rc.budget_reason() or f"费用已达上限 ¥{rc.cfg('llm.max_cost_cny', 0)}"
+        rc.log.warn("WRITER", f"触发单轮预算护栏（{why}）：专题和总览改用离线模板", "compose")
         provider = None
     metrics: dict[str, Any] = {}
     holder: dict[str, Any] = {}
     steps = (("media", lambda: run_media(rc)), ("research", lambda: run_research(rc, provider, holder)),
-             ("enrich", lambda: run_enrich(rc, holder)))
+             ("enrich", lambda: run_enrich(rc, holder, provider)))
     for name, fn in steps:
         try:
             res = await fn()

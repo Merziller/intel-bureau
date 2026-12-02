@@ -6,9 +6,11 @@ export const PLATFORM: Record<Platform, { label: string; color: string; short: s
   wechat: { label: '微信', color: '#2bd96b', short: 'WX' },
   qq: { label: 'QQ', color: '#2aa8ff', short: 'QQ' },
   feishu: { label: '飞书', color: '#4f7cff', short: 'FS' },
+  dingtalk: { label: '钉钉', color: '#1d9bf0', short: 'DT' },
+  wecom: { label: '企业微信', color: '#18b770', short: 'WC' },
   demo: { label: '演示', color: '#b48cff', short: 'DM' },
 }
-export const REAL_PLATFORMS: Platform[] = ['wechat', 'qq', 'feishu']
+export const REAL_PLATFORMS: Platform[] = ['wechat', 'qq', 'feishu', 'dingtalk', 'wecom']
 export const platformColor = (p?: Platform | string): string => PLATFORM[p as Platform]?.color ?? '#6c86a3'
 export const platformLabel = (p?: Platform | string): string => PLATFORM[p as Platform]?.label ?? String(p ?? '')
 
@@ -67,11 +69,12 @@ export const TREND: Record<Trend, { label: string; cls: string }> = {
 /** 默认分类（ARCHITECTURE §9）的配色。用户自定义分类按名字哈希到同一色板。 */
 const CAT_COLORS: Record<string, string> = {
   '01': '#22e4ff', '02': '#8b5cff', '03': '#ff3db8', '04': '#ffb020', '05': '#2bff9a',
-  '06': '#4f9dff', '07': '#ff8a4c', '08': '#ff4d5e', '99': '#6c86a3',
+  '06': '#4f9dff', '07': '#ff8a4c', '08': '#ff4d5e', '10': '#f59e0b', '11': '#ec4899', '99': '#6c86a3',
 }
 const CAT_NAMES: Record<string, string> = {
   工具: '01', 资源: '01', 提示词: '02', 工作流: '02', 创作: '03', 流量: '04', 变现: '04', 编程: '05',
-  自动化: '05', 模型: '06', 平台: '06', 需求: '07', 机会: '07', 风险: '08', 避坑: '08', 其他: '99',
+  自动化: '05', 模型: '06', 平台: '06', 需求: '07', 机会: '07', 风险: '08', 避坑: '08',
+  网盘: '10', 副业: '10', 轻纺: '11', 面料: '11', 其他: '99',
 }
 const PALETTE = Object.values(CAT_COLORS).slice(0, 8)
 export function categoryColor(cat?: string | null): string {

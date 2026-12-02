@@ -73,7 +73,8 @@ def to_candidates(out: ExtractOutV2, chunk: Chunk, tax: Taxonomy, provider: str)
             prompts=[] if illegal else _in_chunk(it.prompts, refs_in_chunk),
             data_points=[] if illegal else _in_chunk(it.data_points, refs_in_chunk),
             quotes=_in_chunk(it.quotes, refs_in_chunk), tool_notes=[] if illegal else _in_chunk(it.tool_notes, refs_in_chunk),
-            media_refs=[] if illegal else media_refs, privacy=privacy))
+            media_refs=[] if illegal else media_refs, privacy=privacy,
+            confidential=1 if int(getattr(chunk, "confidential", 0)) else 0))
     return res
 
 
@@ -90,8 +91,10 @@ async def extract_chunk(rc: RunContext, chunk: Chunk, provider: LLMProvider, off
             "platform": PLATFORM_LABELS.get(Platform(chunk.platform), chunk.platform),
             "window": window_label(rc.start, rc.end, rc.tz), "taxonomy": "、".join(tax.labels),
             "kinds": "、".join(tax.kinds), "risk_flags": "、".join(tax.risk_flags)})
-        key = cache_key("extract_v2", provider.name, provider.model, system, user)
-        hit = cache.get(key)
+        conf_flag = 1 if int(getattr(chunk, "confidential", 0)) else 0
+        key = cache_key("extract_v2", f"conf:{conf_flag}", provider.name, provider.model, system, user)
+        active_cache = LLMCache(cache.dir / "confidential", enabled=cache.enabled) if conf_flag else cache
+        hit = active_cache.get(key)
         if hit is not None:
             try:
                 return ExtractOutV2.model_validate(hit["parsed"]), provider.name, True
@@ -104,7 +107,8 @@ async def extract_chunk(rc: RunContext, chunk: Chunk, provider: LLMProvider, off
                 if exhausted:
                     rc.budget_capped += 1
                     if first:
-                        rc.log.warn("DECODER", f"本次模型费用已达上限 ¥{rc.cfg('llm.max_cost_cny', 0)}，"
+                        why = rc.budget_reason() or f"费用已达上限 ¥{rc.cfg('llm.max_cost_cny', 0)}"
+                        rc.log.warn("DECODER", f"触发单轮预算护栏（{why}），"
                                                "剩余的块改用离线规则提取（可在「智能体」页调整上限）", "extract")
                     break
                 try:
@@ -114,16 +118,19 @@ async def extract_chunk(rc: RunContext, chunk: Chunk, provider: LLMProvider, off
                     rc.add_usage(res.usage.get("input_tokens", 0), res.usage.get("output_tokens", 0), res.cost)
                     data = res.parsed if res.parsed is not None else parse_json_text(res.text)
                     out = ExtractOutV2.model_validate(data)
-                    cache.put(key, {"parsed": out.model_dump(), "provider": provider.name, "model": res.model})
+                    active_cache.put(key, {"parsed": out.model_dump(), "provider": provider.name, "model": res.model,
+                                           "confidential": conf_flag})
                     return out, provider.name, False
                 except (ValidationError, ValueError, TypeError) as exc:
                     if attempt == 0:
                         prompt = (user + f"\n\n你上一次的输出没有通过校验：{str(exc)[:300]}\n"
                                   "请严格按照要求的 JSON 结构重新输出，只输出 JSON。")
                         continue
-                    rc.log.warn("DECODER", f"群「{chunk.group_name}」块 {chunk.id} 两次输出都不合格，改用离线规则提取", "extract")
+                    rc.log.warn("DECODER", f"群「{chunk.group_name}」块 {chunk.id} 两次输出都不合格，改用离线规则提取",
+                                "extract", confidential=conf_flag)
                 except LLMError as exc:
-                    rc.log.warn("DECODER", f"模型调用失败：{exc}；块 {chunk.id} 改用离线规则提取", "extract")
+                    rc.log.warn("DECODER", f"模型调用失败：{exc}；块 {chunk.id} 改用离线规则提取",
+                                "extract", confidential=conf_flag)
                     break
     res = await offline.complete_json("", "", task="extract_v2", context=offline_context(chunk))
     return ExtractOutV2.model_validate(res.parsed), "offline", False
@@ -155,7 +162,9 @@ async def run(rc: RunContext) -> StageResult:
         counters["cache_hits"] += int(cached)
         counters["llm_chunks"] += int(used != "offline")
         counters["fallbacks"] += int(p.name != "offline" and used == "offline")
-        rc.log.info("DECODER", f"解析 群「{chunk.group_name}」块 {counters['done']}/{total} → 候选 {len(cands)} 条", "extract")
+        is_conf = bool(int(getattr(chunk, "confidential", 0)))
+        rc.log.info("DECODER", f"解析 群「{chunk.group_name}」块 {counters['done']}/{total} → 候选 {len(cands)} 条",
+                    "extract", confidential=is_conf)
         rc.progress("extract", {"chunks_done": counters["done"], "chunks": total, "candidates": counters["candidates"],
                                 "tokens_in": rc.totals.get("tokens_in", 0), "tokens_out": rc.totals.get("tokens_out", 0)},
                     f"{counters['done']}/{total}")

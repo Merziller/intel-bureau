@@ -36,6 +36,7 @@ def group_dto(g: dict[str, Any], activity: dict[str, int] | None = None) -> dict
         "whitelisted": bool(g.get("whitelisted")), "weight": float(g.get("weight") or 1.0), "tags": list(g.get("tags") or []),
         "messages_24h": int(act.get("m24", 0)), "messages_7d": int(act.get("m7d", 0)),
         "is_demo": bool(g.get("is_demo")),
+        "confidential": bool(g.get("confidential")),
     }
     return _opt(d, alias=g.get("alias"), member_count=g.get("member_count"),
                 last_message_at=g.get("last_message_at"), last_collect_at=g.get("last_collect_at"))
@@ -75,6 +76,7 @@ def report_summary_dto(report: dict[str, Any], deliveries: list[dict[str, Any]] 
         "created_at": report["created_at"], "items_total": int(report.get("items_total") or 0),
         "headlines": heads, "deliveries": delivery_brief(deliveries or []),
         "is_demo": bool(report.get("is_demo")), "dry_run": bool(report.get("dry_run")),
+        "confidential": bool(report.get("confidential")),
     }
 
 
@@ -113,6 +115,7 @@ def kb_summary_dto(row: dict[str, Any]) -> dict[str, Any]:
         "hook": row.get("hook") or "", "risk_flags": list(row.get("risk_flags") or []),
         "updated_at": row["updated_at"], "created_at": row["created_at"],
         "versions": int(row.get("n_versions") or 0), "sources": len(row.get("sources") or []),
+        "confidential": bool(row.get("confidential")),
     }
 
 

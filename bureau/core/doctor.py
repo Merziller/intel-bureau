@@ -13,7 +13,7 @@ from typing import Any
 from bureau.channels import CHANNEL_REGISTRY
 from bureau.contracts import PLATFORM_LABELS, Platform
 from bureau.core.channel_service import kind_info
-from bureau.core.constants import LIVE_PLATFORMS
+from bureau.core.constants import ALL_LIVE_PLATFORMS, LIVE_PLATFORMS
 from bureau.core.platforms import adapter_info, adapter_keys, check_health
 
 
@@ -29,7 +29,8 @@ def _env_checks(app: Any) -> list[dict[str, Any]]:
     v = sys.version_info
     out.append(_c("python", "Python", "ok" if v >= (3, 12) else "degraded", f"{v.major}.{v.minor}.{v.micro}（{sys.executable}）",
                   None if v >= (3, 12) else "建议使用 Python 3.12"))
-    missing = [m for m in ("fastapi", "uvicorn", "pydantic", "httpx", "yaml", "apscheduler", "dateutil", "jieba", "tzdata")
+    missing = [m for m in ("fastapi", "uvicorn", "pydantic", "httpx", "yaml", "apscheduler", "dateutil", "jieba",
+                           "tzdata", "qrcode", "docx", "PIL")
                if importlib.util.find_spec(m) is None]
     out.append(_c("deps", "Python 依赖", "down" if missing else "ok",
                   f"缺少：{'、'.join(missing)}" if missing else "requirements.txt 中的依赖已安装",
@@ -63,7 +64,7 @@ def _env_checks(app: Any) -> list[dict[str, Any]]:
 
 async def _platform_checks(app: Any) -> list[dict[str, Any]]:
     out = []
-    for p in LIVE_PLATFORMS:
+    for p in ALL_LIVE_PLATFORMS:
         label = PLATFORM_LABELS[Platform(p)]
         infos = [adapter_info(k) for k in adapter_keys(p)]
         impl = [i["key"] for i in infos if i["available"]]
@@ -94,7 +95,9 @@ async def _platform_checks(app: Any) -> list[dict[str, Any]]:
 
 
 def _llm_checks(app: Any) -> list[dict[str, Any]]:
+    from bureau.llm.agy_cli import AgyCliProvider, find_agy
     from bureau.llm.claude_code import find_claude
+    from bureau.llm.codex_cli import find_codex
     from bureau.llm.factory import llm_status
 
     st = llm_status(app)
@@ -104,12 +107,31 @@ def _llm_checks(app: Any) -> list[dict[str, Any]]:
     if st["blocked_by_consent"]:
         hint = "在「智能体」页面打开「允许使用云端模型」后，才会把群聊内容发给云端模型"
     elif st["offline_mode"]:
-        hint = "在「智能体」页面配置模型（DeepSeek / 通义 / Kimi / 智谱 / 硅基流动 / OpenRouter / Ollama 或 Claude Code）"
+        hint = "在「智能体」页面配置模型（Magpie / 禾杨算力 / DeepSeek / 通义 / Kimi / 智谱 / Ollama 或本机 CLI）"
     out = [_c("llm", "大模型", status, f"当前使用 {st['provider']}{('（' + st['model'] + '）') if st['model'] else ''}：{st['reason']}"
               f"；云端同意：{'已同意' if consent else '未同意'}", hint)]
     exe = find_claude(str(app.config.get("llm.claude_code.command") or "claude"))
     out.append(_c("llm.claude_code", "Claude Code CLI", "ok" if exe else "unconfigured", f"已找到 {exe}" if exe else "没有找到 claude 命令",
                   None if exe else "需要时安装 Claude Code 并登录"))
+    codex_exe = find_codex(str(app.config.get("llm.codex_cli.command") or "codex"))
+    out.append(_c("llm.codex_cli", "Codex CLI", "ok" if codex_exe else "unconfigured",
+                  f"已找到 {codex_exe}" if codex_exe else "没有找到 codex 命令",
+                  None if codex_exe else "需要时安装 Codex CLI（npm i -g @openai/codex）并登录"))
+    agy_cfg = dict(app.config.get("llm.agy_cli", {}) or {})
+    agy_provider = AgyCliProvider(agy_cfg, {}, tmp_dir=app.paths.tmp)
+    agy_exe = find_agy(str(agy_cfg.get("command") or "agy"))
+    try:
+        agy_sandbox = agy_provider.resolve_sandbox_dir()
+        if agy_exe:
+            out.append(_c("llm.agy_cli", "Antigravity CLI（agy）", "ok",
+                          f"已找到 {agy_exe}（独立沙盒：{agy_sandbox}）"))
+        else:
+            out.append(_c("llm.agy_cli", "Antigravity CLI（agy）", "unconfigured",
+                          f"没有找到 agy 命令（独立沙盒配置就绪：{agy_sandbox}）",
+                          "需要时安装 agy CLI 并在独立沙盒内完成登录，严禁指向 ~/.gemini/"))
+    except Exception as exc:  # noqa: BLE001
+        out.append(_c("llm.agy_cli", "Antigravity CLI（agy）", "down", str(exc),
+                      "请将 llm.agy_cli.sandbox_dir 留空或指向独立沙盒目录，严禁指向 ~/.gemini/"))
     return out
 
 

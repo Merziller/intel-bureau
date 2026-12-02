@@ -7,7 +7,7 @@
 
 // ───────────────────────── 第一部分：API.md 类型块 ─────────────────────────
 
-export type Platform = 'wechat' | 'qq' | 'feishu' | 'demo'
+export type Platform = 'wechat' | 'qq' | 'feishu' | 'dingtalk' | 'wecom' | 'demo'
 export type Health = 'ok' | 'degraded' | 'down' | 'disabled' | 'unconfigured'
 export type RunStatus = 'queued' | 'running' | 'success' | 'partial' | 'failed' | 'cancelled'
 export type StageName = 'collect'|'clean'|'stats'|'segment'|'extract'|'merge'|'score'|'verify'|'compose'|'render'|'deliver'|'archive'
@@ -26,7 +26,7 @@ export interface PlatformDTO { platform: Platform; label: string; enabled: boole
   config?: Record<string, unknown> }
 
 export interface GroupDTO { key: string; platform: Platform; native_id: string; name: string; alias?: string;
-  member_count?: number; whitelisted: boolean; weight: number; tags: string[];
+  member_count?: number; whitelisted: boolean; confidential?: boolean; weight: number; tags: string[];
   messages_24h: number; messages_7d: number; last_message_at?: string; last_collect_at?: string }
 
 export interface StageDTO { name: StageName; agent: AgentCode; status: StageStatus; started_at?: string; finished_at?: string;
@@ -44,6 +44,7 @@ export interface Evidence { message_id: string; group_key: string; group_name: s
 
 export interface IntelItemDTO { id: string; report_id: string; rank: number; title: string; hook: string; summary: string;
   category: string; kind: string; score: number;
+  arbitrage_score?: number; compliance_risk_score?: number; confidential?: number;
   scores: { novelty: number; actionability: number; credibility: number; heat: number; relevance: number };
   trend: Trend; risk_flags: string[]; tags: string[]; steps: string[]; tools: string[];
   links: { url: string; title?: string }[]; evidence: Evidence[];
@@ -78,6 +79,7 @@ export interface ArticleSource { group_name: string; platform: Platform; sender:
 
 export interface ArticleDTO { id: string; seq: number; title: string; hook: string; category: string; body_md: string;
   risk_flags: string[]; risk_note?: string; sources: ArticleSource[];
+  arbitrage_score?: number; compliance_risk_score?: number; confidential?: number;
   images: string[]; kb_id?: string; research_refs: {n: number; title: string; url: string}[] }
 
 export interface ResourceDTO { kind: ResourceKind; title: string; url: string;
@@ -162,8 +164,8 @@ export interface HealthDTO { ok: boolean; version: string }
 
 export interface PlatformUpdate { enabled?: boolean; adapter?: string; config?: Record<string, unknown> }
 export interface RefreshGroupsResult { added: number; updated: number; total: number }
-export interface GroupQuery { platform?: Platform; whitelisted?: boolean; q?: string; limit?: number; offset?: number }
-export interface GroupPatch { whitelisted?: boolean; weight?: number; alias?: string; tags?: string[] }
+export interface GroupQuery { platform?: Platform; whitelisted?: boolean; confidential?: boolean; q?: string; limit?: number; offset?: number }
+export interface GroupPatch { whitelisted?: boolean; confidential?: boolean; weight?: number; alias?: string; tags?: string[] }
 export interface GroupBulk { keys: string[]; whitelisted: boolean }
 export interface GroupBulkResult { updated: number }
 export interface ImportResult { group: GroupDTO; imported: number; skipped: number; format: string; warnings: string[] }

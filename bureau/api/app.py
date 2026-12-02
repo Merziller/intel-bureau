@@ -14,7 +14,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from bureau import __version__
-from bureau.api import routes_config, routes_core, routes_kb, routes_reports, routes_runs, routes_sources
+from bureau.api import (routes_config, routes_core, routes_kb, routes_reports, routes_runs, routes_sources,
+                        routes_v2)
 from bureau.api.errors import ApiError, install_error_handlers
 from bureau.api.middleware import SecurityMiddleware
 from bureau.core.app import AppContext
@@ -77,7 +78,7 @@ def create_app(ctx: AppContext | None = None, *, background: bool = True) -> Fas
                   lifespan=lifespan)
     app.state.ctx = ctx
     install_error_handlers(app)
-    for r in (routes_core, routes_sources, routes_runs, routes_reports, routes_config, routes_kb):
+    for r in (routes_core, routes_sources, routes_runs, routes_reports, routes_config, routes_kb, routes_v2):
         app.include_router(r.router)
     app.add_middleware(SecurityMiddleware, ctx=ctx)
     mount_spa(app, ctx.paths.web_dist)

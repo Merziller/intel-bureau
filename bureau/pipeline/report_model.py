@@ -22,7 +22,7 @@ ACTIONS = {
     "风险预警": "不要照做，提醒身边的人注意",
     "问答精华": "遇到同样问题时按这个思路排查",
 }
-PLATFORM_ORDER = ("wechat", "qq", "feishu", "demo")
+PLATFORM_ORDER = ("wechat", "qq", "feishu", "dingtalk", "wecom", "demo")
 
 
 def suggest_action(it: Item, policy: str = "flag") -> str:
@@ -43,6 +43,9 @@ def item_dto(it: Item, report_id: str, policy: str = "flag") -> dict[str, Any]:
     d: dict[str, Any] = {
         "id": it.id, "report_id": report_id, "rank": it.rank, "title": it.title, "hook": it.hook,
         "summary": it.summary, "category": it.category, "kind": it.kind, "score": it.score,
+        "arbitrage_score": float(getattr(it, "arbitrage_score", 0.0)),
+        "compliance_risk_score": float(getattr(it, "compliance_risk_score", 0.0)),
+        "confidential": 1 if int(getattr(it, "confidential", 0)) else 0,
         "scores": {k: it.scores.get(k, 0.0) for k in ("novelty", "actionability", "credibility", "heat", "relevance")},
         "trend": it.trend, "risk_flags": list(it.risk_flags), "tags": list(it.tags), "steps": list(it.steps),
         "tools": list(it.tools), "links": [{"url": x["url"], **({"title": x["title"]} if x.get("title") else {})}
@@ -82,9 +85,58 @@ def source_line(it: Item) -> str:
     return f"{groups}｜{ev['sender']} · {ev['sent_at'][5:16].replace('T', ' ')}"
 
 
-def build_context(rc: RunContext) -> dict[str, Any]:
-    items = sorted(rc.items, key=lambda i: i.rank)
-    st = rc.stats
+def confidential_stats_of(rc: RunContext, items: list[Item]) -> dict[str, Any]:
+    """获取涉密签约群独立统计：优先使用 rc.confidential_stats，缺失时仅从涉密消息/涉密条目即时统计，绝不读取公开 rc.stats。"""
+    existing = getattr(rc, "confidential_stats", None)
+    if isinstance(existing, dict) and (existing.get("messages_raw") or existing.get("top_groups")):
+        return existing
+    conf_raw = [r for r in getattr(rc, "raw", []) if int(r.get("confidential") or 0)]
+    conf_clean = [m for m in getattr(rc, "clean", []) if int(getattr(m, "confidential", 0))]
+    by_p: dict[str, dict[str, Any]] = {}
+    group_map: dict[str, dict[str, Any]] = {}
+    for r in conf_raw:
+        p = str(r.get("platform") or "")
+        gk = str(r.get("group_key") or "")
+        d = by_p.setdefault(p, {"platform": p, "messages": 0, "groups": set()})
+        d["messages"] += 1
+        if gk:
+            d["groups"].add(gk)
+            g = group_map.setdefault(gk, {"group_key": gk, "name": r.get("group_name") or gk, "platform": p, "messages": 0})
+            g["messages"] += 1
+    if not group_map:
+        for it in items:
+            for s in it.sources:
+                gk = str(s.get("group_key") or "")
+                p = str(s.get("platform") or "")
+                if not gk:
+                    continue
+                d = by_p.setdefault(p, {"platform": p, "messages": 0, "groups": set()})
+                d["groups"].add(gk)
+                d["messages"] += int(s.get("count") or 0)
+                g = group_map.setdefault(gk, {"group_key": gk, "name": s.get("group_name") or gk, "platform": p, "messages": 0})
+                g["messages"] += int(s.get("count") or 0)
+    raw_n = len(conf_raw)
+    clean_n = len(conf_clean)
+    return {
+        "messages_raw": raw_n,
+        "messages_clean": clean_n,
+        "snr": round(clean_n / raw_n, 4) if raw_n else 0.0,
+        "by_platform": [
+            {"platform": d["platform"], "messages": d["messages"], "groups": len(d["groups"])}
+            for d in sorted(by_p.values(), key=lambda x: -x["messages"]) if d["platform"]
+        ],
+        "top_groups": list(group_map.values()),
+    }
+
+
+def build_context(rc: RunContext, *, items_override: list[Item] | None = None,
+                  confidential: int = 0, report_id_override: str | None = None) -> dict[str, Any]:
+    cval = 1 if int(confidential) else 0
+    src_items = items_override if items_override is not None else [
+        i for i in rc.items if (1 if int(getattr(i, "confidential", 0)) else 0) == cval
+    ]
+    items = sorted(src_items, key=lambda i: i.rank)
+    st = confidential_stats_of(rc, items) if cval else rc.stats
     trends = Counter(i.trend for i in items)
     plat_groups = {p["platform"]: p["groups"] for p in st.get("by_platform", [])}
     plat_part = " · ".join(f"{PLATFORM_LABELS[Platform(p)]} {plat_groups[p]} 群" for p in PLATFORM_ORDER if plat_groups.get(p))
@@ -109,13 +161,15 @@ def build_context(rc: RunContext) -> dict[str, Any]:
             seen.add(k)
             resources.setdefault(it.category, []).append({"url": link["url"], "title": link.get("title") or it.title,
                                                           "item": it.title})
+    rid = report_id_override or rc.report.get("id", rc.run_id)
+    title = f"🔒 情报局 · 涉密签约群内参（严禁外传） | {dlabel}" if cval else f"情报局 · 每日风向标 | {dlabel}"
     return {
-        "title": f"情报局 · 每日风向标 | {dlabel}", "date_label": dlabel, "window_label": win, "header": header,
+        "title": title, "date_label": dlabel, "window_label": win, "header": header,
         "items": items, "heads": heads, "feats": feats, "risks": risks, "tracking": tracking, "others": others,
-        "resources": dict(sorted(resources.items())), "judgments": rc.judgments, "stats": st, "trends": dict(trends),
-        "demo": rc.demo, "dry_run": rc.dry_run, "provider": rc.llm_provider, "top_n": rc.top_n,
-        "report_id": rc.report.get("id", rc.run_id),
-        "dashboard_url": f"{rc.app.dashboard_url()}/reports?id={rc.report.get('id', rc.run_id)}",
+        "resources": dict(sorted(resources.items())), "judgments": [] if cval else rc.judgments, "stats": st,
+        "trends": dict(trends), "demo": rc.demo, "dry_run": rc.dry_run, "provider": rc.llm_provider, "top_n": rc.top_n,
+        "report_id": rid, "confidential": cval,
+        "dashboard_url": f"{rc.app.dashboard_url()}/reports?id={rid}",
         "weights": rc.cfg("pipeline.weights", {}) or {}, "rising_z": rc.cfg("pipeline.rising_z", 2.0),
         "rising_min": rc.cfg("pipeline.rising_min_count", 5),
     }

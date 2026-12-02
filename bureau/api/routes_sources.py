@@ -14,24 +14,25 @@ from bureau.api.multipart import parse_multipart
 from bureau.collectors import CollectorUnavailable
 from bureau.contracts import Platform
 from bureau.core.app import AppContext
-from bureau.core.constants import LIVE_PLATFORMS
+from bureau.core.constants import ALL_LIVE_PLATFORMS
 from bureau.core.dto import group_dto
 from bureau.core.platforms import check_health, create_collector, platform_dto, save_platform_config
 from bureau.core.security import is_loopback
+from bureau.pipeline.stats import clear_base_cache
 
 router = APIRouter(prefix="/api")
 MAX_IMPORT_BYTES = 50 * 1024 * 1024
 
 
 def _platform(p: str) -> str:
-    if p not in LIVE_PLATFORMS:
-        raise ApiError(404, "unknown_platform", f"不支持的平台：{p}", "可选 wechat / qq / feishu")
+    if p not in ALL_LIVE_PLATFORMS:
+        raise ApiError(404, "unknown_platform", f"不支持的平台：{p}", "可选 wechat / qq / feishu / dingtalk / wecom")
     return p
 
 
 @router.get("/platforms")
 def platforms(ctx: AppContext = Depends(get_ctx)) -> list[dict[str, Any]]:
-    return [platform_dto(ctx, p) for p in LIVE_PLATFORMS]
+    return [platform_dto(ctx, p) for p in ALL_LIVE_PLATFORMS]
 
 
 @router.put("/platforms/{platform}")
@@ -96,11 +97,12 @@ def _group_out(ctx: AppContext, rows: list[dict[str, Any]]) -> list[dict[str, An
 
 
 @router.get("/groups")
-def list_groups(platform: str | None = None, whitelisted: str | None = None, q: str | None = None,
-                limit: int | None = None, offset: int | None = None, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+def list_groups(platform: str | None = None, whitelisted: str | None = None, confidential: str | None = None,
+                q: str | None = None, limit: int | None = None, offset: int | None = None,
+                ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
     lim, off = page(limit, offset, default=200, cap=1000)
-    rows, total = ctx.store.list_groups(platform=platform or None, whitelisted=as_bool(whitelisted), q=q or None,
-                                        limit=lim, offset=off)
+    rows, total = ctx.store.list_groups(platform=platform or None, whitelisted=as_bool(whitelisted),
+                                        confidential=as_bool(confidential), q=q or None, limit=lim, offset=off)
     return {"items": _group_out(ctx, rows), "total": total}
 
 
@@ -112,10 +114,11 @@ async def patch_group(key: str, request: Request, ctx: AppContext = Depends(get_
     if "tags" in body and not isinstance(body["tags"], list):
         raise ApiError(400, "invalid_tags", "tags 必须是字符串数组")
     try:
-        g = ctx.store.update_group(key, **{k: body.get(k) for k in ("whitelisted", "weight", "alias", "tags")})
+        g = ctx.store.update_group(key, **{k: body.get(k) for k in ("whitelisted", "weight", "alias", "tags", "confidential")})
     except (TypeError, ValueError):
         raise ApiError(400, "invalid_group", "字段格式不正确") from None
     ctx.overview_cache.clear()
+    clear_base_cache()
     ctx.bus.publish("overview.dirty", {})
     return _group_out(ctx, [g])[0]  # type: ignore[list-item]
 
@@ -157,8 +160,8 @@ async def import_chat(request: Request, ctx: AppContext = Depends(get_ctx)) -> d
             raise ApiError(400, "invalid_request", "请用 multipart/form-data 上传文件，或提交 JSON {platform, group_name, text}") from None
         content = str(fields.get("text") or "").encode("utf-8")
     platform = str(fields.get("platform") or "")
-    if platform not in LIVE_PLATFORMS:
-        raise ApiError(400, "invalid_platform", "platform 必须是 wechat / qq / feishu")
+    if platform not in ALL_LIVE_PLATFORMS:
+        raise ApiError(400, "invalid_platform", "platform 必须是 wechat / qq / feishu / dingtalk / wecom")
     if not content.strip():
         raise ApiError(400, "empty", "没有收到文件或文本")
     try:
@@ -171,10 +174,17 @@ async def import_chat(request: Request, ctx: AppContext = Depends(get_ctx)) -> d
                                          group_name=(fields.get("group_name") or None), tz=ctx.tz)
     except ValueError as exc:
         raise ApiError(400, "parse_failed", f"无法识别的聊天记录格式：{exc}") from None
-    g, _ = ctx.store.upsert_group(parsed.group, whitelisted=True)
+    conf_opt = as_bool(str(fields.get("confidential"))) if fields.get("confidential") is not None else None
+    g, _ = ctx.store.upsert_group(parsed.group, whitelisted=True, confidential=conf_opt)
     imported, skipped = await asyncio.to_thread(ctx.store.insert_messages, parsed.messages, source="import")
     ctx.overview_cache.clear()
-    ctx.bus.publish("ingest.message", {"platform": platform, "group_name": g["name"], "count": imported})
+    clear_base_cache()
+    is_conf = 1 if g.get("confidential") else 0
+    ctx.bus.publish(
+        "ingest.message",
+        {"platform": platform, "group_name": g["name"], "count": imported, "confidential": is_conf},
+        confidential=is_conf,
+    )
     ctx.bus.publish("overview.dirty", {})
     return {"group": _group_out(ctx, [g])[0], "imported": imported, "skipped": skipped, "format": parsed.format,
             "warnings": list(parsed.warnings)}
@@ -222,8 +232,10 @@ async def ingest_onebot(request: Request, ctx: AppContext = Depends(get_ctx)) ->
         return Response(status_code=204)
     inserted, _ = ctx.store.insert_messages([msg], source="realtime")
     if inserted:
-        data: dict[str, Any] = {"platform": msg.platform.value, "group_name": g.get("alias") or g["name"], "count": inserted}
-        if ctx.config.get("privacy.live_preview", False):
+        is_conf = 1 if g.get("confidential") else 0
+        data: dict[str, Any] = {"platform": msg.platform.value, "group_name": g.get("alias") or g["name"],
+                                "count": inserted, "confidential": is_conf}
+        if not is_conf and ctx.config.get("privacy.live_preview", False):
             data.update(sender=msg.sender_name, preview=(msg.text or "")[:30])
-        ctx.bus.publish("ingest.message", data)
+        ctx.bus.publish("ingest.message", data, confidential=is_conf)
     return Response(status_code=204)

@@ -69,8 +69,11 @@ RESOURCE_GROUPS: list[tuple[str, str, tuple[str, ...]]] = [
 
 DEFAULT_CATEGORIES: list[str] = [
     "01 工具与资源", "02 提示词与工作流", "03 AI 创作实战", "04 流量与变现",
-    "05 编程与自动化", "06 模型与平台动态", "07 需求与机会", "08 风险与避坑", "99 其他",
+    "05 编程与自动化", "06 模型与平台动态", "07 需求与机会", "08 风险与避坑",
+    "10 网盘拉新与副业实操", "11 轻纺面料与垂直电商", "99 其他",
 ]
+
+CONFIDENTIAL_WATERMARK = "🔒 涉密签约群内参 · 严禁外传（NDA CONFIDENTIAL）"
 
 MSG_KIND_LABELS: dict[str, str] = {
     "text": "文本", "image": "图片", "link": "链接", "file": "文件", "video": "视频",
@@ -81,6 +84,8 @@ MSG_KIND_LABELS: dict[str, str] = {
 TREND_LABELS: dict[str, str] = {"new": "新出现", "developing": "持续发酵", "repeat": "重复"}
 
 LIVE_PLATFORMS: list[str] = ["wechat", "qq", "feishu"]
+OPTIONAL_PLATFORMS: list[str] = ["dingtalk", "wecom"]
+ALL_LIVE_PLATFORMS: list[str] = [*LIVE_PLATFORMS, *OPTIONAL_PLATFORMS]
 
 # 采集器缺失时的中文名（注册表里的模块可能尚未交付）
 ADAPTER_FALLBACK_LABELS: dict[str, str] = {
@@ -91,6 +96,10 @@ ADAPTER_FALLBACK_LABELS: dict[str, str] = {
     "qq.file_import": "导入聊天记录文件",
     "feishu.lark_cli": "飞书官方 lark-cli",
     "feishu.file_import": "导入聊天记录文件",
+    "dingtalk.dws_cli": "钉钉官方 dws CLI（只读）",
+    "dingtalk.file_import": "导入聊天记录文件",
+    "wecom.archive_import": "企业微信合规归档导入",
+    "wecom.file_import": "导入聊天记录文件",
     "demo.synthetic": "演示数据（合成）",
 }
 

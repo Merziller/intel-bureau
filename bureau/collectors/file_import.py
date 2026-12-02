@@ -64,7 +64,7 @@ class FileImportCollector(Collector):
 
     key = "wechat.file_import"
     label = "导入聊天记录文件"
-    platforms = (Platform.WECHAT, Platform.QQ, Platform.FEISHU)
+    platforms = (Platform.WECHAT, Platform.QQ, Platform.FEISHU, Platform.DINGTALK, Platform.WECOM)
     supports_realtime = False
 
     def __init__(self, ctx: CollectorContext) -> None:

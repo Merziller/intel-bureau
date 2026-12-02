@@ -6,7 +6,7 @@ import Icon from '../Icon.vue'
 import type { IconName } from '../icons'
 
 const props = withDefaults(defineProps<{ platform: Platform | string; size?: number }>(), { size: 28 })
-const icon = computed<IconName>(() => (['wechat', 'qq', 'feishu'].includes(props.platform) ? (props.platform as IconName) : 'demo'))
+const icon = computed<IconName>(() => (['wechat', 'qq', 'feishu', 'dingtalk', 'wecom'].includes(props.platform) ? (props.platform as IconName) : 'demo'))
 </script>
 
 <template>

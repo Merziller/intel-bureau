@@ -284,6 +284,19 @@ CREATE TRIGGER IF NOT EXISTS kb_au AFTER UPDATE OF title, body_md, tags ON kb_ar
 END;
 """
 
+# v3：涉密四闸隔离 —— groups / messages / kb_articles / reports / intel_items 增加 confidential 列
+SCHEMA_V3 = """
+ALTER TABLE groups ADD COLUMN confidential INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN confidential INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE kb_articles ADD COLUMN confidential INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE reports ADD COLUMN confidential INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE intel_items ADD COLUMN confidential INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS ix_groups_confidential ON groups(confidential, whitelisted);
+CREATE INDEX IF NOT EXISTS ix_messages_confidential_ts ON messages(confidential, ts);
+CREATE INDEX IF NOT EXISTS ix_kb_confidential ON kb_articles(scope, confidential, updated_at);
+CREATE INDEX IF NOT EXISTS ix_reports_confidential ON reports(confidential, created_at);
+"""
+
 # 迁移列表：下标 i 对应 user_version 从 i 升到 i+1
-MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2]
+MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3]
 LATEST_VERSION = len(MIGRATIONS)

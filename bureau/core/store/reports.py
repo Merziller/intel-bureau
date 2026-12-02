@@ -7,7 +7,7 @@ from typing import Any
 from bureau.core.store.base import jdump, jload
 
 _SUMMARY_COLS = ("id, run_id, title, date_label, window_label, window_start, window_end, is_demo, dry_run, "
-                 "items_total, headlines, files, created_at")
+                 "items_total, headlines, files, confidential, created_at")
 
 
 def _decode_report(row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -18,6 +18,7 @@ def _decode_report(row: dict[str, Any] | None) -> dict[str, Any] | None:
             row[k] = jload(row.get(k), d)
     row["is_demo"] = bool(row.get("is_demo"))
     row["dry_run"] = bool(row.get("dry_run"))
+    row["confidential"] = int(row.get("confidential") or 0)
     return row
 
 
@@ -28,23 +29,27 @@ class ReportMixin:
     def save_report(self, report: dict[str, Any], items: list[dict[str, Any]]) -> None:
         """保存报告及条目（同 id 覆盖）。report 需含 id/run_id/title/... 字段；items 是 IntelItemDTO 字典。"""
         ts = report.get("created_at") or self.now_iso()
+        conf = 1 if int(report.get("confidential") or 0) else 0
         with self.db.tx():
             self.db.execute("DELETE FROM intel_items WHERE report_id=?", (report["id"],))
             self.db.execute("DELETE FROM reports WHERE id=?", (report["id"],))
             self.db.execute(
                 "INSERT INTO reports(id, run_id, title, date_label, window_label, window_start, window_end, is_demo, "
-                "dry_run, items_total, headlines, judgments, stats, full_md, summary_md, summary_text, files, created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "dry_run, items_total, headlines, judgments, stats, full_md, summary_md, summary_text, files, "
+                "confidential, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (report["id"], report["run_id"], report["title"], report["date_label"], report["window_label"],
                  report["window_start"], report["window_end"], int(bool(report.get("is_demo"))),
                  int(bool(report.get("dry_run"))), len(items), jdump(report.get("headlines", [])),
                  jdump(report.get("judgments", [])), jdump(report.get("stats", {})), report.get("full_md", ""),
-                 report.get("summary_md", ""), report.get("summary_text", ""), jdump(report.get("files", {})), ts))
+                 report.get("summary_md", ""), report.get("summary_text", ""), jdump(report.get("files", {})),
+                 conf, ts))
             self.db.executemany(
                 "INSERT INTO intel_items(id, report_id, rank, title, category, kind, score, trend, is_headline, "
-                "is_feature, data, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "is_feature, confidential, data, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [(it["id"], report["id"], it["rank"], it["title"], it["category"], it["kind"], it["score"], it["trend"],
-                  int(it["is_headline"]), int(it["is_feature"]), jdump(it), ts) for it in items])
+                  int(it["is_headline"]), int(it["is_feature"]),
+                  1 if int(it.get("confidential") or conf) else 0, jdump(it), ts) for it in items])
             if report.get("v2_data"):           # v2：板块、专题、资源、媒体、分群摘要（见 core/dto.report_dto）
                 self.db.execute("UPDATE reports SET v2_data=? WHERE id=?", (jdump(report["v2_data"]), report["id"]))
 
@@ -65,8 +70,9 @@ class ReportMixin:
         return _decode_report(self.db.query_one("SELECT * FROM reports WHERE id=?", (report_id,)))
 
     def list_reports(self, limit: int = 20, offset: int = 0, q: str | None = None,
-                     is_demo: bool | None = None) -> tuple[list[dict[str, Any]], int]:
-        where, params = ["1=1"], []
+                     is_demo: bool | None = None, confidential: int = 0) -> tuple[list[dict[str, Any]], int]:
+        cval = 1 if int(confidential) else 0
+        where, params = ["confidential=?"], [cval]
         if q:
             where.append("(title LIKE ? OR full_md LIKE ?)")
             params += [f"%{q}%", f"%{q}%"]
@@ -79,17 +85,36 @@ class ReportMixin:
                              "LIMIT ? OFFSET ?", [*params, int(limit), int(offset)])
         return [_decode_report(r) for r in rows], total  # type: ignore[misc]
 
-    def latest_report(self, *, is_demo: bool | None = None, offset: int = 0) -> dict[str, Any] | None:
-        rows, _ = self.list_reports(limit=1, offset=offset, is_demo=is_demo)
+    def latest_report(self, *, is_demo: bool | None = None, offset: int = 0,
+                      confidential: int = 0) -> dict[str, Any] | None:
+        rows, _ = self.list_reports(limit=1, offset=offset, is_demo=is_demo, confidential=confidential)
         return rows[0] if rows else None
 
-    def report_items(self, report_id: str) -> list[dict[str, Any]]:
-        rows = self.db.query("SELECT data FROM intel_items WHERE report_id=? ORDER BY rank", (report_id,))
+    def report_items(self, report_id: str, *, confidential: int | None = None) -> list[dict[str, Any]]:
+        if confidential is not None:
+            rows = self.db.query(
+                "SELECT data FROM intel_items WHERE report_id=? AND confidential=? ORDER BY rank",
+                (report_id, 1 if int(confidential) else 0),
+            )
+        else:
+            rows = self.db.query("SELECT data FROM intel_items WHERE report_id=? ORDER BY rank", (report_id,))
         return [jload(r["data"], {}) for r in rows]
 
-    def get_item(self, item_id: str) -> dict[str, Any] | None:
-        row = self.db.query_one("SELECT data FROM intel_items WHERE id=?", (item_id,))
-        return jload(row["data"], {}) if row else None
+    def get_item(self, item_id: str, *, confidential: int | None = None) -> dict[str, Any] | None:
+        if confidential is not None:
+            row = self.db.query_one(
+                "SELECT data, report_id, confidential FROM intel_items WHERE id=? AND confidential=?",
+                (item_id, 1 if int(confidential) else 0),
+            )
+        else:
+            row = self.db.query_one("SELECT data, report_id, confidential FROM intel_items WHERE id=?", (item_id,))
+        if not row:
+            return None
+        d = jload(row["data"], {})
+        if isinstance(d, dict):
+            d.setdefault("report_id", row["report_id"])
+            d.setdefault("confidential", int(row.get("confidential") or 0))
+        return d
 
     def update_report_files(self, report_id: str, files: dict[str, str]) -> None:
         self.db.execute("UPDATE reports SET files=? WHERE id=?", (jdump(files), report_id))

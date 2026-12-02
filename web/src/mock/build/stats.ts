@@ -38,13 +38,14 @@ export function buildStats(seed: number, scale = 1): StatsDTO {
   const perGroup = WHITELIST.map((g) => ({ g, n: Math.round(g.m24 * scale * between(r, 0.86, 1.12)), sp: Math.round(g.speakers * between(r, 0.85, 1.1)) }))
   const raw = perGroup.reduce((a, x) => a + x.n, 0)
   const snr = Math.round(between(r, 0.39, 0.44) * 1000) / 1000
-  const plats: Platform[] = ['wechat', 'qq', 'feishu']
-  const byPlat = plats.map((p) => ({ platform: p, messages: perGroup.filter((x) => x.g.platform === p).reduce((a, x) => a + x.n, 0), groups: perGroup.filter((x) => x.g.platform === p).length }))
+  const plats: ('wechat' | 'qq' | 'feishu')[] = ['wechat', 'qq', 'feishu']
+  const byPlat = plats.map((p) => ({ platform: p as Platform, messages: perGroup.filter((x) => x.g.platform === p).reduce((a, x) => a + x.n, 0), groups: perGroup.filter((x) => x.g.platform === p).length }))
   const hourly = HOUR_CURVE.map((c, hour) => {
     const row = { hour, wechat: 0, qq: 0, feishu: 0, demo: 0 }
     for (const b of byPlat) {
       const bias = b.platform === 'feishu' ? (hour >= 9 && hour <= 18 ? 1.8 : 0.35) : 1
-      row[b.platform] = Math.max(0, Math.round((b.messages * c * bias) / CURVE_SUM * between(r, 0.8, 1.2)))
+      const key = b.platform as 'wechat' | 'qq' | 'feishu' | 'demo'
+      row[key] = Math.max(0, Math.round((b.messages * c * bias) / CURVE_SUM * between(r, 0.8, 1.2)))
     }
     return row
   })

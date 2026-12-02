@@ -6,18 +6,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import socket
 from typing import Any
+from urllib.parse import urlparse
 
 from bureau.contracts import ConfigField
 from bureau.core.taxonomy import load_taxonomy
+from bureau.llm.agy_cli import AgyCliProvider
 from bureau.llm.anthropic_api import AnthropicProvider
 from bureau.llm.base import LLMProvider
 from bureau.llm.claude_code import ClaudeCodeProvider
+from bureau.llm.codex_cli import CodexCliProvider
 from bureau.llm.offline import OfflineProvider
 from bureau.llm.openai_compat import PRESETS, OpenAICompatProvider
 
 PROVIDERS: dict[str, type[LLMProvider]] = {
     "claude_code": ClaudeCodeProvider,
+    "codex_cli": CodexCliProvider,
+    "agy_cli": AgyCliProvider,
     "openai_compat": OpenAICompatProvider,
     "anthropic": AnthropicProvider,
     "offline": OfflineProvider,
@@ -32,6 +38,18 @@ class Resolved:
     requested: str
     reason: str
     blocked_by_consent: bool = False
+
+
+def _local_endpoint_alive(base_url: str, *, timeout: float = 0.15) -> bool:
+    """对本机号池/本地模型（如 Magpie :3425、Ollama :11434）做轻量 TCP 端口探活，避免 auto 盲选未启动端口。"""
+    parsed = urlparse(str(base_url or "").strip())
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def build_provider(app: Any, name: str, **kw: Any) -> LLMProvider:
@@ -59,9 +77,12 @@ def resolve_provider(app: Any, override: str | None = None) -> Resolved:
     blocked = False
     for name in ("openai_compat", "anthropic"):
         p = build_provider(app, name)
-        has_key = bool(p.secrets.get("api_key")) or (name == "openai_compat" and not p.is_cloud
-                                                      and str(app.config.get("llm.openai_compat.preset")) == "ollama")
+        preset_name = str(app.config.get("llm.openai_compat.preset") or "magpie")
+        is_local_compat = name == "openai_compat" and not p.is_cloud
+        has_key = bool(p.secrets.get("api_key")) or (is_local_compat and preset_name in ("ollama", "magpie"))
         if not has_key:
+            continue
+        if is_local_compat and not _local_endpoint_alive(getattr(p, "base_url", "")):
             continue
         if p.is_cloud and not consent:
             blocked = True
@@ -69,11 +90,12 @@ def resolve_provider(app: Any, override: str | None = None) -> Resolved:
         ok, why = p.ready()
         if ok:
             return Resolved(p, "auto", why)
-    cc = build_provider(app, "claude_code")
-    if cc.ready()[0]:
-        if consent:
-            return Resolved(cc, "auto", cc.ready()[1])
-        blocked = True
+    for cli_name in ("claude_code", "codex_cli", "agy_cli"):
+        cli_p = build_provider(app, cli_name)
+        if cli_p.ready()[0]:
+            if consent:
+                return Resolved(cli_p, "auto", cli_p.ready()[1])
+            blocked = True
     reason = "未同意使用云端模型，使用离线规则提取" if blocked else "没有可用的模型，使用离线规则提取"
     return Resolved(build_provider(app, "offline"), "auto", reason, blocked_by_consent=blocked)
 
@@ -100,11 +122,23 @@ def provider_schemas() -> list[dict[str, Any]]:
             f(key="timeout_sec", label="超时（秒）", type="number", default=180),
             f(key="concurrency", label="并发上限", type="number", default=2),
             f(key="use_json_schema", label="使用 --json-schema 约束输出", type="bool", default=True)]},
+        {"key": "codex_cli", "label": CodexCliProvider.label, "config_schema": [
+            f(key="command", label="codex 命令", default="codex", help="不在 PATH 上时填绝对路径"),
+            f(key="model", label="模型", placeholder="留空用 CLI 默认模型"),
+            f(key="timeout_sec", label="超时（秒）", type="number", default=180),
+            f(key="concurrency", label="并发上限", type="number", default=2)]},
+        {"key": "agy_cli", "label": AgyCliProvider.label, "config_schema": [
+            f(key="command", label="agy 命令", default="agy", help="不在 PATH 上时填绝对路径"),
+            f(key="model", label="模型", placeholder="留空用 CLI 默认模型"),
+            f(key="sandbox_dir", label="独立沙盒配置目录", placeholder="留空自动隔离在 data/tmp/agy_cli_sandbox",
+              help="强制使用独立沙盒目录，严禁指向全局 ~/.gemini/"),
+            f(key="timeout_sec", label="超时（秒）", type="number", default=180),
+            f(key="concurrency", label="并发上限", type="number", default=2)]},
         {"key": "openai_compat", "label": OpenAICompatProvider.label, "config_schema": [
-            f(key="preset", label="预设", type="select", options=preset_opts, default="deepseek"),
+            f(key="preset", label="预设", type="select", options=preset_opts, default="magpie"),
             f(key="base_url", label="接口地址", type="url", placeholder="留空用预设地址"),
             f(key="model", label="模型", placeholder="留空用预设模型"),
-            f(key="api_key", label="API Key", type="secret", help="本地 Ollama 可不填"),
+            f(key="api_key", label="API Key", type="secret", help="本机 Magpie / Ollama 可不填"),
             f(key="json_mode", label="JSON 模式", type="bool", default=True),
             f(key="thinking", label="思考模式（仅 DeepSeek）", type="select", default="disabled",
               options=[{"value": "disabled", "label": "关闭（推荐：结构化提取更快、更省，输出不会被推理挤掉）"},

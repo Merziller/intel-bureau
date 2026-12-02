@@ -52,7 +52,13 @@ class Database:
                 self.conn.execute("BEGIN IMMEDIATE")
                 try:
                     for stmt in _split_sql(MIGRATIONS[idx]):
-                        self.conn.execute(stmt)
+                        try:
+                            self.conn.execute(stmt)
+                        except sqlite3.OperationalError as exc:
+                            # 老库平滑迁移：若列已预先添加，忽略 duplicate column name
+                            if "duplicate column name" in str(exc).lower() and stmt.upper().startswith("ALTER TABLE"):
+                                continue
+                            raise
                     self.conn.execute(f"PRAGMA user_version={idx + 1}")
                     self.conn.execute("COMMIT")
                 except Exception:

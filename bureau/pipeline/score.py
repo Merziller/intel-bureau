@@ -14,9 +14,61 @@ from bureau.pipeline.models import Item, RunContext, StageResult
 from bureau.pipeline.risk import blocks_feature, dropped_by_policy, has_risk, is_illegal, penalty_of, policy_of, \
     sanitize_illegal
 
-FEATURES_MIN, FEATURES_MAX = 8, 15
+FEATURES_MIN, FEATURES_MAX = 0, 200
+FEATURES_AUTO_FLOOR = 8
 
 DIMS = ("novelty", "actionability", "credibility", "heat", "relevance")
+
+# 商业价值套利/变现信号词（项 7：与合规风险分离打分，释放商业机会同时保留合规风险雷达）
+ARBITRAGE_CUES: tuple[str, ...] = (
+    "网盘拉新", "夸克网盘", "百度网盘", "迅雷网盘", "副业", "搞钱", "变现", "拉新",
+    "中转 api", "中转站", "号池", "防封", "养号", "矩阵号", "进群", "扫码",
+    "返佣", "邀请码", "优惠码", "虚拟资料", "流量主", "起号", "涨粉", "接单", "客单价",
+    "轻纺", "面料", "纺织", "柯桥", "胚布", "针织", "梭织", "印花", "样布", "垂直电商", "货盘", "测款",
+)
+
+COMPLIANCE_RISK_WEIGHTS: dict[str, float] = {
+    "违法高危": 95.0,
+    "合规风险": 35.0,
+    "金钱风险": 35.0,
+    "账号风险": 30.0,
+    "平台规则": 25.0,
+    "版权风险": 25.0,
+    "广告引流": 20.0,
+    "未核实": 15.0,
+}
+
+
+def calc_arbitrage_score(it: Item, rc: Any) -> float:
+    """商业价值热度（0~100）：独立于合规风险计算，绝不因风险标签归零。"""
+    text = f"{it.title} {it.hook} {it.summary} {' '.join(it.tags)} {' '.join(it.tools)}".lower()
+    cat = it.category or ""
+    cat_bonus = 0.0
+    if cat.startswith(("10", "11")):
+        cat_bonus = 28.0
+    elif cat.startswith(("04", "07")):
+        cat_bonus = 20.0
+    elif cat.startswith(("01", "02", "03", "05")):
+        cat_bonus = 10.0
+    cue_hits = sum(1 for kw in ARBITRAGE_CUES if kw in text)
+    cue_pts = min(32.0, cue_hits * 8.0)
+    action_pts = min(18.0, float(it.scores.get("actionability", 0.0)) * 3.6)
+    heat_pts = min(14.0, float(it.scores.get("heat", 0.0)) * 2.8)
+    asset_pts = min(8.0, 2.5 * len(it.links) + 2.0 * len(it.data_points) + (2.0 if it.steps or it.sop_steps else 0.0))
+    return round(max(0.0, min(100.0, cat_bonus + cue_pts + action_pts + heat_pts + asset_pts)), 1)
+
+
+def calc_compliance_risk_score(it: Item) -> float:
+    """合规风险雷达分（0~100）：保留全部风险信号，不盲目归零。"""
+    flags = list(it.risk_flags or [])
+    if not flags:
+        return 0.0
+    if "违法高危" in flags:
+        return 95.0
+    base = sum(COMPLIANCE_RISK_WEIGHTS.get(f, 15.0) for f in dict.fromkeys(flags))
+    if it.unverified:
+        base += min(15.0, 5.0 * len(it.unverified))
+    return round(max(0.0, min(100.0, base)), 1)
 
 
 def report_day(rc: RunContext) -> str:
@@ -129,10 +181,14 @@ def select(items: list[Item], top_n: int, max_features: int) -> None:
 
 
 def max_features_of(rc: RunContext) -> int:
+    """读取每日专题上限（0~200，默认 0 表示不硬限篇数，按话题质量密度自动独立成篇）。"""
+    raw = rc.cfg("pipeline.max_features", 0)
+    if raw is None or raw == "":
+        return 0
     try:
-        n = int(rc.cfg("pipeline.max_features", 12) or 12)
+        n = int(raw)
     except (TypeError, ValueError):
-        n = 12
+        n = 0
     return max(FEATURES_MIN, min(FEATURES_MAX, n))
 
 
@@ -142,6 +198,8 @@ def is_rich(it: Item) -> bool:
 
 def select_v2(items: list[Item], top_n: int, max_features: int, policy: str) -> None:
     """v2 选择：排序、定序号、选头条与专题、给专题编号。序号与计数都由代码决定。
+    max_features == 0：不硬限篇数，按话题质量密度自动独立成篇（上限 200）；
+    max_features > 0：最多取 max_features 篇。
     label 策略下风险条目照常参与；违法高危永远不进头条和专题；重复话题不当专题。"""
     items.sort(key=lambda it: (-it.score, it.title))
     for i, it in enumerate(items, start=1):
@@ -155,9 +213,17 @@ def select_v2(items: list[Item], top_n: int, max_features: int, policy: str) -> 
         heads += [it for it in eligible if it not in heads][:top_n - len(heads)]
     for it in heads:
         it.is_headline = True
-    feats = [it for it in pool if is_rich(it)][:max_features]
-    if len(feats) < min(FEATURES_MIN, max_features):            # 素材不够丰富时，用其余话题补足下限
-        feats += [it for it in pool if it not in feats][:min(FEATURES_MIN, max_features) - len(feats)]
+    if max_features <= 0:
+        # 0 = 不硬限篇数，按话题质量密度自动独立成篇（上限 FEATURES_MAX=200）
+        feats = [it for it in pool if is_rich(it)][:FEATURES_MAX]
+        if len(feats) < min(FEATURES_AUTO_FLOOR, len(pool)):
+            feats += [it for it in pool if it not in feats][:min(FEATURES_AUTO_FLOOR, len(pool)) - len(feats)]
+    else:
+        cap = min(FEATURES_MAX, max_features)
+        feats = [it for it in pool if is_rich(it)][:cap]
+        floor = min(FEATURES_AUTO_FLOOR, cap)
+        if len(feats) < floor:            # 素材不够丰富时，用其余话题补足下限
+            feats += [it for it in pool if it not in feats][:floor - len(feats)]
     for n, it in enumerate(sorted(feats, key=lambda x: x.rank), start=1):
         it.is_feature = True
         it.seq = n
@@ -192,9 +258,18 @@ async def run(rc: RunContext) -> StageResult:
         it.scores = dimension_scores(it, rc, 5.0 * (1 - min(1.0, sim)), policy)
         it.score = total_score(it.scores, weights, it.risk_flags, it.trend, penalty,
                                float(rc.cfg("pipeline.repeat_penalty", 1.2)))
+        it.arbitrage_score = calc_arbitrage_score(it, rc)
+        it.compliance_risk_score = calc_compliance_risk_score(it)
         kept.append(it)
     rc.items = kept
-    select_v2(rc.items, rc.top_n, max_features_of(rc), policy)
+    public_items = [it for it in kept if not int(getattr(it, "confidential", 0))]
+    conf_items = [it for it in kept if int(getattr(it, "confidential", 0))]
+    mf = max_features_of(rc)
+    if public_items:
+        select_v2(public_items, rc.top_n, mf, policy)
+    if conf_items:
+        select_v2(conf_items, rc.top_n, mf, policy)
+    rc.items = public_items + conf_items
     trends = {t: sum(1 for it in kept if it.trend == t) for t in ("new", "developing", "repeat")}
     risky = sum(1 for it in kept if has_risk(it.risk_flags))
     illegal = sum(1 for it in kept if is_illegal(it))

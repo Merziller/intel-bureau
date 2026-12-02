@@ -25,17 +25,21 @@ def msg_words(text: str) -> set[str]:
 
 
 def baseline_counts(app: Any, keys: list[str], end: datetime, scope: str, cfg: dict[str, Any],
-                    privacy: dict[str, Any]) -> list[Counter[str] | None]:
+                    privacy: dict[str, Any], *, confidential: int = 0) -> list[Counter[str] | None]:
     """过去 7 天每天（以 end 为准往前 24 小时为一天）每个词出现在多少条有效消息里；没有数据的日子为 None。"""
+    cval = 1 if int(confidential) else 0
     out: list[Counter[str] | None] = []
     days = [(end - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7, 0, -1)]
-    stored = app.store.keyword_daily_days(scope, days)
+    stored = app.store.keyword_daily_days(scope, days) if cval == 0 else {}
     for i in range(7, 0, -1):
         s, e = end - timedelta(days=i + 1), end - timedelta(days=i)
         q = ",".join("?" * len(keys)) or "''"
-        sig = app.db.query_one(f"SELECT COUNT(*) AS n, MAX(id) AS mx FROM messages WHERE group_key IN ({q}) "
-                               "AND ts>=? AND ts<?", [*keys, epoch(s), epoch(e)]) or {"n": 0, "mx": 0}
-        ck = (str(app.db.path), scope, epoch(e), int(sig["n"] or 0), int(sig["mx"] or 0), hash(tuple(sorted(keys))))
+        sig = app.db.query_one(
+            f"SELECT COUNT(*) AS n, MAX(m.id) AS mx FROM messages m JOIN groups g ON g.key=m.group_key "
+            f"WHERE m.group_key IN ({q}) AND m.confidential=? AND g.confidential=? AND m.ts>=? AND m.ts<?",
+            [*keys, cval, cval, epoch(s), epoch(e)],
+        ) or {"n": 0, "mx": 0}
+        ck = (str(app.db.path), scope, cval, epoch(e), int(sig["n"] or 0), int(sig["mx"] or 0), hash(tuple(sorted(keys))))
         with _BASE_LOCK:
             hit = _BASE_CACHE.get(ck, "miss")
         if hit != "miss":
@@ -43,7 +47,7 @@ def baseline_counts(app: Any, keys: list[str], end: datetime, scope: str, cfg: d
             continue
         counter: Counter[str] | None = None
         if sig["n"]:
-            rows = app.store.messages_in_window(keys, s, e)
+            rows = app.store.messages_in_window(keys, s, e, confidential=cval)
             clean, _ = clean_rows(rows, cfg, privacy)
             counter = Counter()
             for m in clean:
@@ -58,6 +62,12 @@ def baseline_counts(app: Any, keys: list[str], end: datetime, scope: str, cfg: d
             _BASE_CACHE[ck] = counter
         out.append(counter)
     return out
+
+
+def clear_base_cache() -> None:
+    """清空 7 日基线统计缓存（切换群涉密状态时调用）。"""
+    with _BASE_LOCK:
+        _BASE_CACHE.clear()
 
 
 def compute_stats(raw: list[dict[str, Any]], clean: list[CleanMsg], *, end: datetime, tz: str,
@@ -151,27 +161,50 @@ def compute_stats(raw: list[dict[str, Any]], clean: list[CleanMsg], *, end: date
     return st, internal
 
 
-def week_timestamps(app: Any, keys: list[str], end: datetime) -> list[tuple[int, str]]:
+def week_timestamps(app: Any, keys: list[str], end: datetime, *, confidential: int = 0) -> list[tuple[int, str]]:
     if not keys:
         return []
+    cval = 1 if int(confidential) else 0
     q = ",".join("?" * len(keys))
-    rows = app.db.query(f"SELECT ts, platform FROM messages WHERE group_key IN ({q}) AND ts>=? AND ts<?",
-                        [*keys, epoch(end - timedelta(days=7)), epoch(end)])
+    rows = app.db.query(
+        f"SELECT m.ts, m.platform FROM messages m JOIN groups g ON g.key=m.group_key "
+        f"WHERE m.group_key IN ({q}) AND m.confidential=? AND g.confidential=? AND m.ts>=? AND m.ts<?",
+        [*keys, cval, cval, epoch(end - timedelta(days=7)), epoch(end)],
+    )
     return [(int(r["ts"]), r["platform"]) for r in rows]
 
 
 def stats_for(app: Any, keys: list[str], raw: list[dict[str, Any]], clean: list[CleanMsg], end: datetime,
-              scope: str, settings: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+              scope: str, settings: dict[str, Any], *, confidential: int = 0) -> tuple[dict[str, Any], dict[str, Any]]:
     pipe = settings.get("pipeline", {}) or {}
-    base = baseline_counts(app, keys, end, scope, pipe.get("clean", {}) or {}, settings.get("privacy", {}) or {})
-    return compute_stats(raw, clean, end=end, tz=app.tz, week_ts=week_timestamps(app, keys, end), baseline=base,
-                         rising_z=float(pipe.get("rising_z", 2.0)), rising_min=int(pipe.get("rising_min_count", 5)))
+    cval = 1 if int(confidential) else 0
+    base = baseline_counts(app, keys, end, scope, pipe.get("clean", {}) or {}, settings.get("privacy", {}) or {},
+                           confidential=cval)
+    return compute_stats(raw, clean, end=end, tz=app.tz, week_ts=week_timestamps(app, keys, end, confidential=cval),
+                         baseline=base, rising_z=float(pipe.get("rising_z", 2.0)),
+                         rising_min=int(pipe.get("rising_min_count", 5)))
 
 
 async def run(rc: RunContext) -> StageResult:
-    keys = [g["key"] for g in rc.groups]
-    rc.stats, rc.stats_internal = await asyncio.to_thread(stats_for, rc.app, keys, rc.raw, rc.clean, rc.end, rc.scope,
-                                                          rc.settings)
+    # 闸 3/4：公开统计与公开热词只聚合 confidential = 0 的群与消息，绝不混入涉密签约群内容
+    pub_groups = [g for g in rc.groups if not int(g.get("confidential") or 0)]
+    pub_keys = [g["key"] for g in pub_groups]
+    pub_raw = [r for r in rc.raw if not int(r.get("confidential") or 0)]
+    pub_clean = [m for m in rc.clean if not int(getattr(m, "confidential", 0))]
+    rc.stats, rc.stats_internal = await asyncio.to_thread(
+        stats_for, rc.app, pub_keys, pub_raw, pub_clean, rc.end, rc.scope, rc.settings, confidential=0
+    )
+    # 涉密签约群独立统计：纯内存计算，绝不写入公开 keyword_daily / 公开基线缓存 / 公开日志
+    conf_raw = [r for r in rc.raw if int(r.get("confidential") or 0)]
+    conf_clean = [m for m in rc.clean if int(getattr(m, "confidential", 0))]
+    if conf_raw or conf_clean:
+        pipe = rc.settings.get("pipeline", {}) or {}
+        rc.confidential_stats, _ = await asyncio.to_thread(
+            compute_stats, conf_raw, conf_clean, end=rc.end, tz=rc.tz, week_ts=[], baseline=[],
+            rising_z=float(pipe.get("rising_z", 2.0)), rising_min=int(pipe.get("rising_min_count", 5)),
+        )
+    else:
+        rc.confidential_stats = empty_stats()
     st = rc.stats
     top_g = st["top_groups"][0]["name"] if st["top_groups"] else "—"
     rising = "、".join(r["word"] for r in st["rising"][:4]) or "无"

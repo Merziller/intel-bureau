@@ -17,6 +17,7 @@ def _decode_group(row: dict[str, Any] | None) -> dict[str, Any] | None:
     row["extra"] = jload(row.get("extra"), {})
     row["whitelisted"] = bool(row.get("whitelisted"))
     row["is_demo"] = bool(row.get("is_demo"))
+    row["confidential"] = bool(row.get("confidential"))
     return row
 
 
@@ -25,17 +26,20 @@ class GroupMixin:
     now_iso: Any
 
     def upsert_group(self, g: GroupInfo, *, is_demo: bool = False,
-                     whitelisted: bool | None = None) -> tuple[dict[str, Any], bool]:
-        """插入或更新群信息；不会改动已有的白名单、权重、别名、标签。返回 (群, 是否新建)。"""
+                     whitelisted: bool | None = None,
+                     confidential: bool | None = None) -> tuple[dict[str, Any], bool]:
+        """插入或更新群信息；不会改动已有的白名单、涉密标记、权重、别名、标签。返回 (群, 是否新建)。"""
         key, ts = g.key, self.now_iso()
         with self.db.tx():
             existing = self.db.query_one("SELECT key, extra FROM groups WHERE key=?", (key,))
             if existing is None:
                 self.db.execute(
                     "INSERT INTO groups(key, platform, native_id, name, member_count, avatar_url, whitelisted, "
-                    "weight, tags, is_demo, extra, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "weight, tags, is_demo, confidential, extra, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (key, g.platform.value, g.native_id, g.name or g.native_id, g.member_count, g.avatar_url,
-                     int(bool(whitelisted)), 1.0, "[]", int(is_demo), jdump(g.extra or {}), ts, ts),
+                     int(bool(whitelisted)), 1.0, "[]", int(is_demo), int(bool(confidential)),
+                     jdump(g.extra or {}), ts, ts),
                 )
                 created = True
             else:
@@ -48,6 +52,10 @@ class GroupMixin:
                 )
                 if whitelisted is not None:
                     self.db.execute("UPDATE groups SET whitelisted=? WHERE key=?", (int(whitelisted), key))
+                if confidential is not None:
+                    cval = int(bool(confidential))
+                    self.db.execute("UPDATE groups SET confidential=? WHERE key=?", (cval, key))
+                    self.db.execute("UPDATE messages SET confidential=? WHERE group_key=?", (cval, key))
                 created = False
         return self.get_group(key), created  # type: ignore[return-value]
 
@@ -55,8 +63,8 @@ class GroupMixin:
         return _decode_group(self.db.query_one("SELECT * FROM groups WHERE key=?", (key,)))
 
     def list_groups(self, *, platform: str | None = None, whitelisted: bool | None = None, q: str | None = None,
-                    is_demo: bool | None = None, limit: int | None = None,
-                    offset: int = 0) -> tuple[list[dict[str, Any]], int]:
+                    is_demo: bool | None = None, confidential: bool | None = None,
+                    limit: int | None = None, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
         where, params = ["1=1"], []
         if platform:
             where.append("platform=?")
@@ -67,6 +75,9 @@ class GroupMixin:
         if is_demo is not None:
             where.append("is_demo=?")
             params.append(int(is_demo))
+        if confidential is not None:
+            where.append("confidential=?")
+            params.append(int(bool(confidential)))
         if q:
             where.append("(name LIKE ? OR alias LIKE ? OR native_id LIKE ?)")
             like = f"%{q}%"
@@ -81,11 +92,15 @@ class GroupMixin:
 
     def update_group(self, key: str, **fields: Any) -> dict[str, Any] | None:
         sets, params = [], []
-        for k in ("whitelisted", "weight", "alias", "tags"):
+        new_conf: int | None = None
+        for k in ("whitelisted", "weight", "alias", "tags", "confidential"):
             if k in fields and fields[k] is not None:
                 v = fields[k]
                 if k == "whitelisted":
                     v = int(bool(v))
+                elif k == "confidential":
+                    v = int(bool(v))
+                    new_conf = v
                 elif k == "tags":
                     v = jdump([str(t) for t in v])
                 elif k == "weight":
@@ -95,7 +110,11 @@ class GroupMixin:
         if sets:
             sets.append("updated_at=?")
             params += [self.now_iso(), key]
-            self.db.execute(f"UPDATE groups SET {', '.join(sets)} WHERE key=?", params)
+            with self.db.tx():
+                self.db.execute(f"UPDATE groups SET {', '.join(sets)} WHERE key=?", params)
+                # 涉密四闸级联：切换群密级时同步刷新该群全部历史消息密级，防止旧消息漏入公开检索
+                if new_conf is not None:
+                    self.db.execute("UPDATE messages SET confidential=? WHERE group_key=?", (new_conf, key))
         return self.get_group(key)
 
     def bulk_whitelist(self, keys: list[str], whitelisted: bool) -> int:
@@ -108,8 +127,8 @@ class GroupMixin:
         return n
 
     def whitelisted_groups(self, *, platforms: list[str] | None = None, keys: list[str] | None = None,
-                           is_demo: bool | None = None) -> list[dict[str, Any]]:
-        rows, _ = self.list_groups(whitelisted=True, is_demo=is_demo)
+                           is_demo: bool | None = None, confidential: bool | None = None) -> list[dict[str, Any]]:
+        rows, _ = self.list_groups(whitelisted=True, is_demo=is_demo, confidential=confidential)
         if platforms:
             rows = [r for r in rows if r["platform"] in platforms]
         if keys:

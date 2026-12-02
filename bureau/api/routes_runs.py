@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from bureau.api.deps import get_ctx, json_body, page
 from bureau.api.errors import ApiError
 from bureau.core.app import AppContext
-from bureau.core.constants import LIVE_PLATFORMS
+from bureau.core.constants import ALL_LIVE_PLATFORMS, LIVE_PLATFORMS
 from bureau.core.dto import run_dto, schedule_dto
 from bureau.pipeline.runner import RunBusyError, RunRequest
 from bureau.scheduler import make_trigger, next_fire
@@ -41,7 +41,7 @@ async def start_run(ctx: AppContext, req: RunRequest) -> JSONResponse:
 async def create_run(request: Request, ctx: AppContext = Depends(get_ctx)) -> JSONResponse:
     body = await json_body(request)
     platforms = _str_list(body.get("platforms"), "platforms")
-    bad = [p for p in platforms if p not in LIVE_PLATFORMS]
+    bad = [p for p in platforms if p not in ALL_LIVE_PLATFORMS]
     if bad:
         raise ApiError(400, "invalid_platform", f"不支持的平台：{'、'.join(bad)}")
     hours = body.get("window_hours")
@@ -132,8 +132,8 @@ def _validate_schedule(ctx: AppContext, body: dict[str, Any], *, partial: bool) 
         out["window_hours"] = int(h)
     if "platforms" in body:
         ps = _str_list(body["platforms"], "platforms")
-        if [p for p in ps if p not in LIVE_PLATFORMS]:
-            raise ApiError(400, "invalid_platform", "platforms 只能包含 wechat / qq / feishu")
+        if [p for p in ps if p not in ALL_LIVE_PLATFORMS]:
+            raise ApiError(400, "invalid_platform", "platforms 只能包含 wechat / qq / feishu / dingtalk / wecom")
         out["platforms"] = ps
     if "group_keys" in body:
         out["group_keys"] = _str_list(body["group_keys"], "group_keys")

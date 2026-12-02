@@ -38,6 +38,22 @@ export const ADAPTERS: Record<Exclude<Platform, 'demo'>, PlatformDTO['adapters']
     ] },
     fileImport('feishu'),
   ],
+  dingtalk: [
+    { key: 'dingtalk.dws_cli', label: '钉钉官方 dws CLI（只读）', config_schema: [
+      f('cli_path', 'dws 命令路径', 'text', { placeholder: '留空自动从 PATH 查找' }),
+      f('profile', '组织 Profile', 'text', { placeholder: '留空使用默认组织' }),
+      f('timeout_sec', '单次命令超时（秒）', 'number', { default: 60 }),
+    ] },
+    fileImport('dingtalk'),
+  ],
+  wecom: [
+    { key: 'wecom.archive_import', label: '企业微信合规归档导入', config_schema: [
+      f('archive_dir', '企微合规归档目录', 'text', { placeholder: '留空默认读取 data/inbox/wecom/' }),
+      f('corp_id', '企业 ID（可选）', 'text'),
+      f('archive_token', '归档校验 Token（可选）', 'secret'),
+    ] },
+    fileImport('wecom'),
+  ],
 }
 
 export interface PlatformState { enabled: boolean; adapter: string; health: Health; detail: string; hint?: string; checkedMinAgo: number; collectedMinAgo: number }
@@ -50,6 +66,8 @@ export const PLATFORM_STATE: Record<Exclude<Platform, 'demo'>, PlatformState> = 
     detail: '机器人身份可用；用户身份令牌已于 2026-10-13 过期，只能读取机器人所在的群',
     hint: '在终端执行 lark-cli auth login 重新登录用户身份', checkedMinAgo: 4, collectedMinAgo: 186,
   },
+  dingtalk: { enabled: false, adapter: 'dingtalk.dws_cli', health: 'disabled', detail: '钉钉采集未启用（可选只读数据源）', checkedMinAgo: 10, collectedMinAgo: 0 },
+  wecom: { enabled: false, adapter: 'wecom.archive_import', health: 'disabled', detail: '企业微信采集未启用（可选合规归档源）', checkedMinAgo: 10, collectedMinAgo: 0 },
 }
 
-export const PLATFORM_LABEL: Record<Platform, string> = { wechat: '微信', qq: 'QQ', feishu: '飞书', demo: '演示' }
+export const PLATFORM_LABEL: Record<Platform, string> = { wechat: '微信', qq: 'QQ', feishu: '飞书', dingtalk: '钉钉', wecom: '企业微信', demo: '演示' }

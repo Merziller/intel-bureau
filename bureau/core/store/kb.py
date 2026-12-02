@@ -19,7 +19,7 @@ _JSON_COLS = (("tags", []), ("risk_flags", []), ("keywords", []), ("links", []),
 _UPDATE_RE = re.compile(r"^## (\d{4}-\d{2}-\d{2}) 更新[ \t]*$", re.M)
 MATCH_THRESHOLD = 0.5
 _SUMMARY_COLS = ("a.rid, a.id, a.scope, a.title, a.category, a.tags, a.hook, a.risk_flags, a.sources, a.first_day, "
-                 "a.last_day, a.created_at, a.updated_at, "
+                 "a.last_day, a.created_at, a.updated_at, a.confidential, "
                  "(SELECT COUNT(*) FROM kb_versions v WHERE v.kb_id=a.id) AS n_versions")
 
 
@@ -29,6 +29,8 @@ def _decode(row: dict[str, Any] | None) -> dict[str, Any] | None:
     for k, d in _JSON_COLS:
         if k in row:
             row[k] = jload(row.get(k), d)
+    if "confidential" in row:
+        row["confidential"] = int(row.get("confidential") or 0)
     return row
 
 
@@ -115,8 +117,12 @@ class KbMixin:
 
     # ---------------- 写入 ----------------
     def kb_match(self, scope: str, fingerprint: str, keywords: list[str], links: list[str],
-                 exclude: set[str] | None = None) -> tuple[dict[str, Any] | None, float]:
-        rows = self.db.query("SELECT id, fingerprint, keywords, links, first_day FROM kb_articles WHERE scope=?", (scope,))
+                 exclude: set[str] | None = None, *, confidential: int = 0) -> tuple[dict[str, Any] | None, float]:
+        """按密级强隔离匹配已有知识库条目：严禁跨密级合并。"""
+        cval = 1 if int(confidential) else 0
+        rows = self.db.query(
+            "SELECT id, fingerprint, keywords, links, first_day, confidential FROM kb_articles "
+            "WHERE scope=? AND confidential=?", (scope, cval))
         best, best_sim = None, 0.0
         for r in rows:
             if exclude and r["id"] in exclude:
@@ -128,13 +134,13 @@ class KbMixin:
         return (best, best_sim) if best_sim >= MATCH_THRESHOLD else (None, best_sim)
 
     def kb_upsert(self, scope: str, art: dict[str, Any], *, day: str, report_id: str,
-                  claimed: set[str] | None = None) -> tuple[str, str]:
-        """写入一篇专题。art：title / category / tags / hook / risk_flags / fingerprint / keywords / links / body_md /
-        sources。claimed 是本次运行已经合并过的条目（同一次运行里两篇不并进同一条）。返回 (kb_id, created|merged)。"""
+                  claimed: set[str] | None = None, confidential: int | None = None) -> tuple[str, str]:
+        """写入一篇专题。严格按 confidential 隔离，绝不跨密级合并。返回 (kb_id, created|merged)。"""
         now = self.now_iso()
+        cval = 1 if int(art.get("confidential", 0) if confidential is None else confidential) else 0
         kws = [str(k).lower() for k in art.get("keywords") or []][:60]
         links = [str(u) for u in art.get("links") or []][:40]
-        target, _sim = self.kb_match(scope, str(art.get("fingerprint") or ""), kws, links, claimed)
+        target, _sim = self.kb_match(scope, str(art.get("fingerprint") or ""), kws, links, claimed, confidential=cval)
         with self.db.tx():
             if target is None:
                 kb_id = f"kb-{day.replace('-', '')}-{secrets.token_hex(3)}"
@@ -142,11 +148,11 @@ class KbMixin:
                 sources = merge_sources([], art.get("sources") or [])
                 self.db.execute(
                     "INSERT INTO kb_articles(id, scope, title, category, tags, hook, risk_flags, fingerprint, keywords, "
-                    "links, body_md, sources, first_day, last_day, created_at, updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "links, body_md, sources, first_day, last_day, confidential, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (kb_id, scope, art.get("title") or "未命名", art.get("category") or "", jdump(art.get("tags") or []),
                      art.get("hook") or "", jdump(art.get("risk_flags") or []), art.get("fingerprint") or "",
-                     jdump(kws), jdump(links), body, jdump(sources), day, day, now, now))
+                     jdump(kws), jdump(links), body, jdump(sources), day, day, cval, now, now))
                 note, status, title = _note(True, False, day, report_id, len(sources)), "created", art.get("title") or ""
             else:
                 kb_id = target["id"]
@@ -182,8 +188,10 @@ class KbMixin:
         return self.db.query("SELECT id, kb_id, report_id, day, note, title, created_at FROM kb_versions "
                              "WHERE kb_id=? ORDER BY id", (kb_id,))
 
-    def _kb_rows(self, scope: str, q: str | None, category: str | None) -> list[dict[str, Any]]:
-        where, params = ["a.scope=?"], [scope]
+    def _kb_rows(self, scope: str, q: str | None, category: str | None, *,
+                 confidential: int = 0) -> list[dict[str, Any]]:
+        cval = 1 if int(confidential) else 0
+        where, params = ["a.scope=?", "a.confidential=?"], [scope, cval]
         q = (q or "").strip()
         join = ""
         if q:
@@ -202,26 +210,28 @@ class KbMixin:
         return [_decode(r) for r in rows]  # type: ignore[misc]
 
     def kb_list(self, scope: str, *, q: str | None = None, category: str | None = None, tag: str | None = None,
-                limit: int = 20, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
-        rows = self._kb_rows(scope, q, category)
+                limit: int = 20, offset: int = 0, confidential: int = 0) -> tuple[list[dict[str, Any]], int]:
+        rows = self._kb_rows(scope, q, category, confidential=confidential)
         if tag:
             rows = [r for r in rows if tag in (r.get("tags") or [])]
         return rows[offset:offset + limit], len(rows)
 
-    def kb_facets(self, scope: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        rows = self.db.query("SELECT category, tags FROM kb_articles WHERE scope=?", (scope,))
+    def kb_facets(self, scope: str, *, confidential: int = 0) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        cval = 1 if int(confidential) else 0
+        rows = self.db.query("SELECT category, tags FROM kb_articles WHERE scope=? AND confidential=?", (scope, cval))
         cats: Counter[str] = Counter(r["category"] for r in rows if r["category"])
         tags: Counter[str] = Counter(t for r in rows for t in jload(r["tags"], []) if t)
         return ([{"name": k, "count": v} for k, v in sorted(cats.items(), key=lambda kv: (-kv[1], kv[0]))],
                 [{"name": k, "count": v} for k, v in sorted(tags.items(), key=lambda kv: (-kv[1], kv[0]))[:60]])
 
-    def kb_counts(self, scope: str, today: str) -> dict[str, int]:
+    def kb_counts(self, scope: str, today: str, *, confidential: int = 0) -> dict[str, int]:
         """today 是 YYYY-MM-DD（本地日期）。updated_today 不含当天新建的条目。"""
-        total = int(self.db.scalar("SELECT COUNT(*) FROM kb_articles WHERE scope=?", (scope,), 0))
-        new = int(self.db.scalar("SELECT COUNT(*) FROM kb_articles WHERE scope=? AND substr(created_at,1,10)=?",
-                                 (scope, today), 0))
-        upd = int(self.db.scalar("SELECT COUNT(*) FROM kb_articles WHERE scope=? AND substr(updated_at,1,10)=? "
-                                 "AND substr(created_at,1,10)<>?", (scope, today, today), 0))
+        cval = 1 if int(confidential) else 0
+        total = int(self.db.scalar("SELECT COUNT(*) FROM kb_articles WHERE scope=? AND confidential=?", (scope, cval), 0))
+        new = int(self.db.scalar("SELECT COUNT(*) FROM kb_articles WHERE scope=? AND confidential=? AND substr(created_at,1,10)=?",
+                                 (scope, cval, today), 0))
+        upd = int(self.db.scalar("SELECT COUNT(*) FROM kb_articles WHERE scope=? AND confidential=? AND substr(updated_at,1,10)=? "
+                                 "AND substr(created_at,1,10)<>?", (scope, cval, today, today), 0))
         return {"total": total, "updated_today": upd, "new_today": new}
 
     def kb_related(self, kb_id: str, limit: int = 5) -> list[dict[str, str]]:
@@ -230,8 +240,10 @@ class KbMixin:
             return []
         mine = {k.lower() for k in me.get("keywords") or []} | {t.lower() for t in me.get("tags") or []}
         scored = []
-        for r in self.db.query("SELECT id, title, category, keywords, tags FROM kb_articles WHERE scope=? AND id<>?",
-                               (me["scope"], kb_id)):
+        for r in self.db.query(
+            "SELECT id, title, category, keywords, tags FROM kb_articles WHERE scope=? AND confidential=? AND id<>?",
+            (me["scope"], int(me.get("confidential") or 0), kb_id),
+        ):
             other = {k.lower() for k in jload(r["keywords"], [])} | {t.lower() for t in jload(r["tags"], [])}
             s = len(mine & other) + (1 if r["category"] == me.get("category") else 0)
             if s >= 2:

@@ -12,7 +12,7 @@ import SegPicker from '../ui/SegPicker.vue'
 import Icon from '../Icon.vue'
 
 const CATS: [string, string][] = [['01', '工具与资源'], ['02', '提示词与工作流'], ['03', 'AI 创作实战'], ['04', '流量与变现'], ['05', '编程与自动化'],
-  ['06', '模型与平台动态'], ['07', '需求与机会'], ['08', '风险与避坑'], ['99', '其他']]
+  ['06', '模型与平台动态'], ['07', '需求与机会'], ['08', '风险与避坑'], ['10', '网盘拉新与副业实操'], ['11', '轻纺面料与垂直电商'], ['99', '其他']]
 /** 后端按完整分类名取权重（与 config/taxonomy.yaml 一致），如 "01 工具与资源" */
 const catLabel = (code: string, name: string) => `${code} ${name}`
 const props = defineProps<{ settings: SettingsDTO }>()

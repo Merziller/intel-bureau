@@ -41,3 +41,15 @@ def as_bool(v: Any) -> bool | None:
 def page(limit: int | None, offset: int | None, default: int = 20, cap: int = 500) -> tuple[int, int]:
     lim = default if limit is None else max(1, min(int(limit), cap))
     return lim, max(0, int(offset or 0))
+
+
+def assert_public_only(val: Any, detail: str = "公开接口严禁访问涉密签约群数据（confidential=1）") -> None:
+    """强安全闸：公开接口显式传入非 0 的 confidential（如 1 / true / all）时直接返回 403。"""
+    if val is None or val == "":
+        return
+    if isinstance(val, bool):
+        if val:
+            raise ApiError(403, "CONFIDENTIAL_BLOCKED", detail)
+        return
+    if str(val).strip().lower() not in ("0", "false", "no"):
+        raise ApiError(403, "CONFIDENTIAL_BLOCKED", detail)

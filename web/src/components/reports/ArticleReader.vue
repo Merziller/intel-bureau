@@ -76,6 +76,10 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
             <RouterLink v-if="article.kb_id" class="kb" :to="{ path: '/kb', query: { id: article.kb_id } }"><Icon name="database" :size="13" />知识库条目</RouterLink>
           </div>
           <h1>{{ article.title }}</h1>
+          <div v-if="article.arbitrage_score != null || article.compliance_risk_score != null" class="dual">
+            <span class="db arb">商业热度 <b class="num">{{ (article.arbitrage_score ?? 0).toFixed(1) }}</b></span>
+            <span class="db comp" :class="{ high: (article.compliance_risk_score ?? 0) >= 60 }">合规风险 <b class="num">{{ (article.compliance_risk_score ?? 0).toFixed(1) }}</b></span>
+          </div>
           <div v-if="sources.length" class="srcs">
             <span class="lbl">来源</span>
             <span v-for="(s, i) in sources" :key="i" class="chip"><i class="pdot" :style="{ background: platformColor(s.platform) }" />{{ s.group }}<template v-if="s.sender"> · {{ s.sender }}</template><template v-if="s.at"> · <span class="num">{{ fmtAt(s.at) }}</span></template></span>
@@ -124,6 +128,12 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
 .kb { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text-1); border: 1px solid var(--line); padding: 2px 8px; border-radius: 3px; }
 .kb:hover { color: var(--cyan); border-color: var(--line-strong); text-decoration: none; }
 .hd h1 { margin: 10px 0 12px; font-size: 26px; line-height: 1.45; color: var(--text-0); font-weight: 700; }
+.dual { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.db { display: inline-flex; align-items: center; gap: 5px; padding: 2px 10px; font-size: 12.5px; border-radius: 3px; border: 1px solid var(--line); }
+.db.arb { color: var(--green); border-color: rgba(43, 255, 154, 0.45); background: rgba(43, 255, 154, 0.08); }
+.db.comp { color: var(--amber); border-color: rgba(255, 176, 32, 0.45); background: rgba(255, 176, 32, 0.08); }
+.db.comp.high { color: var(--red); border-color: rgba(255, 77, 94, 0.55); background: rgba(255, 77, 94, 0.12); }
+.db b { font-weight: 700; }
 .srcs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .srcs .lbl { font-size: 12px; color: var(--text-2); margin-right: 2px; }
 .srcs .chip { height: 22px; font-size: 12px; }

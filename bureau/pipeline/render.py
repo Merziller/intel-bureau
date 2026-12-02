@@ -35,13 +35,18 @@ def _allowed_roots(rc: RunContext) -> list[Path]:
 
 
 def copy_assets(rc: RunContext, assets: Path) -> int:
-    """把取回的图片复制到报告的 assets 目录，给媒体条目补上 asset（相对路径）与 url（工作台接口）。"""
+    """把取回的公开图片复制到报告的 assets 目录，给媒体条目补上 asset（相对路径）与 url（工作台接口）。严禁复制涉密媒体。"""
     roots = _allowed_roots(rc)
+    conf_root = (rc.app.paths.media_cache / "confidential").resolve()
     n = 0
     for m in rc.media:
+        if int(m.get("confidential") or 0) or int(getattr(rc.by_ref.get(m.get("ref", "")), "confidential", 0)):
+            continue
         if not m.get("ok") or not m.get("path"):
             continue
         src = Path(m["path"]).resolve()
+        if src == conf_root or conf_root in src.parents:
+            continue
         allowed = IMG_EXT if m["kind"] == "image" else DOC_EXT
         if src.suffix.lower() not in allowed or not src.is_file() or not any(r in src.parents for r in roots):
             continue
@@ -78,21 +83,25 @@ def build_payload(rc: RunContext, ctx: dict[str, Any], v2: dict[str, Any], asset
 
 
 async def run(rc: RunContext) -> StageResult:
-    ctx = build_context(rc)
+    # 闸 2：公开风向标（confidential=0）与红锁水印涉密内参（confidential=1）彻底分拆渲染
+    pub_items = [it for it in rc.items if not int(getattr(it, "confidential", 0))]
+    conf_items = [it for it in rc.items if int(getattr(it, "confidential", 0))]
+    ctx = build_context(rc, items_override=pub_items, confidential=0)
     report_id = ctx["report_id"]
     rc.report["id"] = report_id
     day = report_day(rc)
     assets = assets_dir_for(rc.app.paths.reports / day / f"{report_id}.html", report_id)
     copied = await asyncio.to_thread(copy_assets, rc, assets)
-    model = build_sections(rc, ctx["items"], report_id)
+    model = build_sections(rc, ctx["items"], report_id, confidential=0)
     sections = section_markdown(model)
-    full_md = full_markdown(ctx["title"], ctx["header"], rc.demo, model)
+    full_md = full_markdown(ctx["title"], ctx["header"], rc.demo, model, confidential=0)
     html_text = render_page(ctx, model)
     policy = policy_of(rc)
     items = [item_dto(it, report_id, policy) for it in ctx["items"]]
     risky = sum(1 for it in ctx["items"] if has_risk(it.risk_flags))
-    groups = [g.get("alias") or g["name"] for g in rc.groups if any(s["group_key"] == g["key"] for it in ctx["items"]
-                                                                  for s in it.sources)] or [g["name"] for g in rc.stats.get("top_groups", [])]
+    groups = [g.get("alias") or g["name"] for g in rc.groups
+              if not int(g.get("confidential") or 0) and any(s["group_key"] == g["key"] for it in ctx["items"]
+                                                             for s in it.sources)] or [g["name"] for g in rc.stats.get("top_groups", [])]
     meta = summary_meta(groups=groups, date_label=ctx["date_label"], titles=[a["title"] for a in model["articles"]],
                         resources=model["resources"], risky=risky, dashboard_url=ctx["dashboard_url"],
                         dashboard_base=rc.app.dashboard_url(), demo=rc.demo)
@@ -101,11 +110,11 @@ async def run(rc: RunContext) -> StageResult:
           "resources": model["resources"], "media": model["media"], "groups": rc.digests,
           "summary": rc.v2.get("summary", ""), "summary_meta": meta, "doc_links": {},
           "risk_policy": policy, "privacy_dropped": int(rc.v2.get("privacy_dropped") or 0),
-          "assets": copied}
+          "assets": copied, "confidential": 0}
     rc.report.update({
         "id": report_id, "run_id": rc.run_id, "title": ctx["title"], "date_label": ctx["date_label"],
         "window_label": ctx["window_label"], "window_start": iso(rc.start, rc.tz), "window_end": iso(rc.end, rc.tz),
-        "is_demo": rc.demo, "dry_run": rc.dry_run, "created_at": rc.app.store.now_iso(),
+        "is_demo": rc.demo, "dry_run": rc.dry_run, "confidential": 0, "created_at": rc.app.store.now_iso(),
         "headlines": [{"title": it.title, "category": it.category, "score": it.score} for it in ctx["heads"]],
         "judgments": [{"text": j["text"], "basis": j.get("basis", ""), "item_ids": j.get("item_ids", [])}
                       for j in rc.judgments],
@@ -118,11 +127,45 @@ async def run(rc: RunContext) -> StageResult:
                                     md=full_md, html_text=html_text, json_obj=json_obj)
     rc.report["files"] = files
     rc.payload = build_payload(rc, ctx, v2, assets if copied else None)
+
+    # 涉密签约群（confidential=1）独立输出红锁水印涉密内参，绝不混入公开风向标与公开外发通道
+    if conf_items:
+        nda_id = f"{report_id}-nda"
+        c_ctx = build_context(rc, items_override=conf_items, confidential=1, report_id_override=nda_id)
+        c_model = build_sections(rc, c_ctx["items"], nda_id, confidential=1)
+        c_sections = section_markdown(c_model)
+        c_full_md = full_markdown(c_ctx["title"], c_ctx["header"], rc.demo, c_model, confidential=1)
+        c_html = render_page(c_ctx, c_model)
+        c_items = [item_dto(it, nda_id, policy) for it in c_ctx["items"]]
+        c_v2 = {"version": 2, "sections": c_sections, "section_counts": c_model["counts"],
+                "articles": c_model["articles"], "resources": c_model["resources"], "media": c_model["media"],
+                "groups": [], "summary": "涉密签约群内参，严禁外传。", "doc_links": {},
+                "risk_policy": policy, "confidential": 1, "watermark": True}
+        rc.confidential_report = {
+            "id": nda_id, "run_id": rc.run_id, "title": c_ctx["title"], "date_label": c_ctx["date_label"],
+            "window_label": c_ctx["window_label"], "window_start": iso(rc.start, rc.tz), "window_end": iso(rc.end, rc.tz),
+            "is_demo": rc.demo, "dry_run": rc.dry_run, "confidential": 1, "created_at": rc.app.store.now_iso(),
+            "headlines": [{"title": it.title, "category": it.category, "score": it.score} for it in c_ctx["heads"]],
+            "judgments": [], "stats": c_ctx["stats"], "full_md": c_full_md,
+            "summary_md": f"🔒 涉密签约群内参（{len(c_items)} 条，仅限本地查阅）",
+            "summary_text": f"涉密签约群内参（{len(c_items)} 条，仅限本地查阅）",
+            "items": c_items, "v2_data": c_v2,
+        }
+        c_json = {k: v for k, v in rc.confidential_report.items() if k != "files"}
+        c_json["header"] = c_ctx["header"]
+        rc.confidential_report["files"] = await asyncio.to_thread(
+            write_report_files, rc.app.paths.reports, day, nda_id,
+            md=c_full_md, html_text=c_html, json_obj=c_json,
+        )
+        rc.log.info("WRITER", f"涉密签约群内参已独立生成红锁水印报告：{nda_id}（{len(c_items)} 条）", "render",
+                    confidential=1)
+
     c = model["counts"]
     rc.log.info("WRITER", f"报告已排版：12 个板块，专题 {c['articles']} 篇、资源 {c['resources']} 条、提示词 {c['prompts']} 段、"
                           f"风险 {c['risks']} 条、图片与文档 {c['media']} 个（复制图片 {copied} 张）；推送版 {len(summary_md)} 字",
                 "render")
-    return StageResult(metrics={"items": len(items), "headlines": len(ctx["heads"]), "features": c["articles"],
+    return StageResult(metrics={"items": len(items), "confidential_items": len(conf_items),
+                                "headlines": len(ctx["heads"]), "features": c["articles"],
                                 "resources": c["resources"], "prompts": c["prompts"], "risks": c["risks"],
                                 "media": c["media"], "assets": copied, "full_md_chars": len(full_md),
                                 "summary_chars": len(summary_md), "html_kb": round(len(html_text.encode("utf-8")) / 1024, 1)},

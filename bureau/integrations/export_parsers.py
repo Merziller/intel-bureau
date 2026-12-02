@@ -508,9 +508,34 @@ def decode_text(content: bytes) -> tuple[str, list[str]]:
     return content.decode("utf-8", errors="replace"), ["文件编码无法识别，部分字符可能显示为乱码"]
 
 
+def _try_parse_wecom_archive(content: bytes, *, filename: str | None, platform: Platform,
+                             group_name: str | None, tz: tzinfo) -> list[ParsedImport] | None:
+    """识别并解析企业微信官方会话存档 JSON / JSONL，打通前端拖拽上传（POST /api/import）。"""
+    from bureau.collectors.wecom_archive import parse_wecom_archive_bytes
+
+    parsed = parse_wecom_archive_bytes(content, filename=filename or "wecom_archive.json", tz=tz)
+    if not parsed:
+        return None
+    out: list[ParsedImport] = []
+    for item in parsed:
+        g = item.group
+        new_name = (group_name.strip() if (group_name and group_name.strip() and len(parsed) == 1) else g.name)
+        new_group = GroupInfo(
+            platform=platform, native_id=g.native_id, name=new_name,
+            member_count=g.member_count, extra=dict(g.extra),
+        )
+        new_msgs = [
+            m.model_copy(update={"platform": platform, "group_name": new_name})
+            if (m.platform != platform or m.group_name != new_name) else m
+            for m in item.messages
+        ]
+        out.append(ParsedImport(group=new_group, messages=new_msgs, format=item.format, warnings=list(item.warnings)))
+    return out
+
+
 def parse_export_all(content: bytes, *, filename: str | None, platform: Platform | str,
                      group_name: str | None, tz: str = DEFAULT_TZ) -> list[ParsedImport]:
-    """解析一份导出内容，返回其中的每个群（CSV / WDA zip 可能包含多个群）。"""
+    """解析一份导出内容，返回其中的每个群（CSV / WDA zip / 企微存档可能包含多个群）。"""
     plat = Platform(platform)
     zone = get_tz(tz)
     ref = datetime.now(zone).date()
@@ -525,6 +550,8 @@ def parse_export_all(content: bytes, *, filename: str | None, platform: Platform
         jdoc = _jsonl_to_chatlab(text)          # ChatLab JSONL（允许 # 开头的注释行）
         if jdoc is not None:
             results = [parse_chatlab_doc(jdoc, platform=plat, group_name=group_name, tz=zone)]
+        else:
+            results = _try_parse_wecom_archive(content, filename=filename, platform=plat, group_name=group_name, tz=zone)
     if results is None and stripped[:1] in ("{", "["):
         doc: Any = None
         try:
@@ -540,8 +567,10 @@ def parse_export_all(content: bytes, *, filename: str | None, platform: Platform
             results = [parse_weflow_doc(doc, platform=plat, group_name=group_name, tz=zone)]
         elif kind == "wda_json":
             results = [parse_wda_doc(doc, platform=plat, group_name=group_name, tz=zone)]
-        elif doc is not None and not (filename or "").lower().endswith((".txt", ".md", ".log")):
-            raise ImportFormatError("这份 JSON 不是已知的聊天导出格式。" + SUPPORTED_HINT)
+        else:
+            results = _try_parse_wecom_archive(content, filename=filename, platform=plat, group_name=group_name, tz=zone)
+            if results is None and doc is not None and not (filename or "").lower().endswith((".txt", ".md", ".log")):
+                raise ImportFormatError("这份 JSON 不是已知的聊天导出格式。" + SUPPORTED_HINT)
     if results is None and ((filename or "").lower().endswith((".csv", ".tsv")) or looks_like_csv(text)):
         results = parse_csv_rows(text, platform=plat, group_name=group_name, filename=filename, tz=zone, ref=ref)
     if results is None:

@@ -11,7 +11,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse, Response
 
-from bureau.api.deps import get_ctx, json_body, page
+from bureau.api.deps import assert_public_only, get_ctx, json_body, page
 from bureau.api.errors import ApiError
 from bureau.channels import CHANNEL_REGISTRY
 from bureau.core import channel_service as cs
@@ -27,21 +27,25 @@ def _report_or_404(ctx: AppContext, rid: str) -> dict[str, Any]:
     r = ctx.store.get_report(rid)
     if r is None:
         raise ApiError(404, "report_not_found", f"报告不存在：{rid}")
+    if int(r.get("confidential") or 0) != 0:
+        raise ApiError(403, "CONFIDENTIAL_BLOCKED", "该报告属于涉密签约群内参，请改用涉密内参接口访问")
     return r
 
 
 @router.get("/reports")
 def list_reports(limit: int | None = None, offset: int | None = None, q: str | None = None,
+                 confidential: str | None = None,
                  ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    assert_public_only(confidential, "公开报告接口严禁请求涉密签约群内参，请改用 /api/v2/confidential/briefings")
     lim, off = page(limit, offset)
-    rows, total = ctx.store.list_reports(lim, off, q=q or None)
+    rows, total = ctx.store.list_reports(lim, off, q=q or None, confidential=0)
     return {"items": [report_summary_dto(r, ctx.store.deliveries_for(r["id"])) for r in rows], "total": total}
 
 
 @router.get("/reports/{rid}")
 def get_report(rid: str, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
     r = _report_or_404(ctx, rid)
-    return report_dto(r, ctx.store.report_items(rid), ctx.store.deliveries_for(rid))
+    return report_dto(r, ctx.store.report_items(rid, confidential=0), ctx.store.deliveries_for(rid))
 
 
 @router.get("/reports/{rid}/export")
@@ -61,7 +65,7 @@ def export_report(rid: str, request: Request, format: str = "md", inline: int = 
     elif format == "html":
         content = basic_markdown_html(r["full_md"], r["title"])
     else:
-        content = json.dumps(report_dto(r, ctx.store.report_items(rid)), ensure_ascii=False, indent=2)
+        content = json.dumps(report_dto(r, ctx.store.report_items(rid, confidential=0)), ensure_ascii=False, indent=2)
     disp = "inline" if inline else "attachment"
     headers = {"Content-Disposition": f"{disp}; filename=\"{rid}.{format}\"; filename*=UTF-8''{rid}.{format}"}
     if format == "html":   # 报告 HTML 自带内联样式，不含脚本；图片只能来自本服务的 assets 接口
@@ -118,7 +122,7 @@ async def redeliver(rid: str, request: Request, ctx: AppContext = Depends(get_ct
     missing = [i for i in ids if i not in by_id]
     if missing:
         raise ApiError(400, "unknown_channel", f"通道不存在：{'、'.join(map(str, missing))}")
-    payload = payload_from_report(r, ctx.store.report_items(rid), ctx.dashboard_url())
+    payload = payload_from_report(r, ctx.store.report_items(rid, confidential=0), ctx.dashboard_url())
     meta = (r.get("v2_data") or {}).get("summary_meta")
     results = await deliver_ordered(ctx, [by_id[i] for i in ids], payload, run_id=r["run_id"],
                                     regen=lambda p: regen_summary(p, meta))
@@ -134,13 +138,15 @@ def get_item(item_id: str, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]
     it = ctx.store.get_item(item_id)
     if it is None:
         raise ApiError(404, "item_not_found", f"情报不存在：{item_id}")
+    if int(it.get("confidential") or 0) != 0:
+        raise ApiError(403, "CONFIDENTIAL_BLOCKED", "该条目属于涉密签约群内参，公开接口禁止访问")
     ctx_msgs: dict[str, Any] = {"before": [], "after": []}
     ev = (it.get("evidence") or [None])[0]
     if ev and str(ev.get("message_id", "")).isdigit():
         mid = int(ev["message_id"])
-        ctx_msgs = ctx.store.message_context(mid, 5)
+        ctx_msgs = ctx.store.message_context(mid, 5, confidential=0)
         focus = ctx.store.message_by_id(mid)
-        if focus:
+        if focus and int(focus.get("confidential") or 0) == 0:
             ctx_msgs["focus"] = {k: focus[k] for k in ("id", "group_key", "platform", "native_id", "sender_name",
                                                        "sent_at", "kind", "text", "reply_to")}
     for side in ("before", "after"):

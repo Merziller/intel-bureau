@@ -135,6 +135,18 @@ class ConfigManager:
         with self._lock:
             return str(get_path(self._secrets, "app.token", ""))
 
+    @property
+    def env_token(self) -> str:
+        return os.environ.get("INTEL_BUREAU_TOKEN", "").strip()
+
+    def accepted_tokens(self) -> list[str]:
+        """同时接受 secrets.yaml 的 app.token 与环境变量 INTEL_BUREAU_TOKEN（支持跨进程总控台免手工同步）。"""
+        tokens: list[str] = []
+        for t in (self.token, self.env_token):
+            if t and t not in tokens:
+                tokens.append(t)
+        return tokens
+
     def secret(self, dotted: str, default: Any = None) -> Any:
         with self._lock:
             return copy.deepcopy(get_path(self._secrets, dotted, default))
@@ -177,6 +189,9 @@ class ConfigManager:
 
         with self._lock:
             walk(self._secrets)
+        env_tok = self.env_token
+        if len(env_tok) >= 6 and env_tok not in out:
+            out.append(env_tok)
         return out
 
     def masked_secrets(self) -> dict[str, Any]:

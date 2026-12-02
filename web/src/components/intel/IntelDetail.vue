@@ -42,6 +42,10 @@ const msgWho = (m: ContextMsg) => m.sender ?? m.sender_name ?? '—'
     <div class="scorebox">
       <div class="big"><b class="num">{{ item.score.toFixed(1) }}</b><span>综合评分</span></div>
       <ScoreBars :scores="item.scores" :color="col" />
+      <div v-if="item.arbitrage_score != null || item.compliance_risk_score != null" class="dual-scores">
+        <span class="ds-badge arb">商业热度 <b class="num">{{ (item.arbitrage_score ?? 0).toFixed(1) }}</b></span>
+        <span class="ds-badge comp" :class="{ high: (item.compliance_risk_score ?? 0) >= 60 }">合规风险 <b class="num">{{ (item.compliance_risk_score ?? 0).toFixed(1) }}</b></span>
+      </div>
     </div>
 
     <section>
@@ -112,6 +116,12 @@ const msgWho = (m: ContextMsg) => m.sender ?? m.sender_name ?? '—'
 .big { display: flex; flex-direction: column; }
 .big b { font-size: 34px; color: var(--cc); line-height: 1; font-weight: 600; text-shadow: 0 0 16px var(--cc); }
 .big span { font-size: 11.5px; color: var(--text-2); margin-top: 4px; }
+.dual-scores { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; padding-top: 10px; border-top: 1px dashed rgba(80, 200, 255, 0.16); }
+.ds-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; font-size: 12px; border-radius: 3px; border: 1px solid var(--line); background: rgba(6, 16, 36, 0.7); }
+.ds-badge.arb { color: var(--green); border-color: rgba(43, 255, 154, 0.45); background: rgba(43, 255, 154, 0.08); }
+.ds-badge.comp { color: var(--amber); border-color: rgba(255, 176, 32, 0.45); background: rgba(255, 176, 32, 0.08); }
+.ds-badge.comp.high { color: var(--red); border-color: rgba(255, 77, 94, 0.55); background: rgba(255, 77, 94, 0.12); }
+.ds-badge b { font-size: 13.5px; font-weight: 700; }
 section .sec-title { margin-bottom: 10px; }
 .sum { margin: 0; font-size: 13.5px; line-height: 1.85; color: var(--text-1); }
 .steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }

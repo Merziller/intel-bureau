@@ -7,7 +7,7 @@ import threading
 from datetime import timedelta
 from typing import Any
 
-from bureau.core.constants import AGENTS, LIVE_PLATFORMS
+from bureau.core.constants import AGENTS, LIVE_PLATFORMS, OPTIONAL_PLATFORMS
 from bureau.core.dto import empty_stats, report_summary_dto, run_dto
 from bureau.core.platforms import platform_dto
 from bureau.core.textutil import fmt_int
@@ -19,25 +19,30 @@ from bureau.pipeline.stats import stats_for
 _LOCK = threading.Lock()
 
 
-def live_stats(app: Any, keys: list[str], end: Any, scope: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """窗口统计（带缓存：群集合 + 窗口终点 + 消息数 + 最大 id 不变就复用）。"""
+def live_stats(app: Any, keys: list[str], end: Any, scope: str,
+               confidential: int = 0) -> tuple[dict[str, Any], dict[str, Any]]:
+    """窗口统计（带密级隔离缓存：群集合 + 密级 + 窗口终点 + 消息数 + 最大 id 不变就复用）。"""
+    cval = 1 if int(confidential) else 0
     start = end - timedelta(hours=24)
     if not keys:
         return empty_stats(), {}
     q = ",".join("?" * len(keys))
-    sig = app.db.query_one(f"SELECT COUNT(*) AS n, MAX(id) AS mx FROM messages WHERE group_key IN ({q}) AND ts>=? AND ts<?",
-                           [*keys, int(start.timestamp()), int(end.timestamp())]) or {}
-    ck = ("stats", scope, iso(end), int(sig.get("n") or 0), int(sig.get("mx") or 0), tuple(sorted(keys)))
+    sig = app.db.query_one(
+        f"SELECT COUNT(*) AS n, MAX(m.id) AS mx FROM messages m JOIN groups g ON g.key=m.group_key "
+        f"WHERE m.group_key IN ({q}) AND m.confidential=? AND g.confidential=? AND m.ts>=? AND m.ts<?",
+        [*keys, cval, cval, int(start.timestamp()), int(end.timestamp())],
+    ) or {}
+    ck = ("stats", scope, cval, iso(end), int(sig.get("n") or 0), int(sig.get("mx") or 0), tuple(sorted(keys)))
     with _LOCK:
         hit = app.overview_cache.get(ck)
     if hit is not None:
         return hit
     settings = app.config.settings
-    raw = app.store.messages_in_window(keys, start, end)
+    raw = app.store.messages_in_window(keys, start, end, confidential=cval)
     clean, _ = clean_rows(raw, settings.get("pipeline", {}).get("clean", {}) or {}, settings.get("privacy", {}) or {})
-    result = stats_for(app, keys, raw, clean, end, scope, settings)
+    result = stats_for(app, keys, raw, clean, end, scope, settings, confidential=cval)
     with _LOCK:
-        for k in [k for k in app.overview_cache if isinstance(k, tuple) and k[:2] == ("stats", scope)]:
+        for k in [k for k in app.overview_cache if isinstance(k, tuple) and k[:3] == ("stats", scope, cval)]:
             app.overview_cache.pop(k, None)
         app.overview_cache[ck] = result
     return result
@@ -108,7 +113,8 @@ def _constellation(app: Any, groups: list[dict[str, Any]], st: dict[str, Any], i
     plats = sorted({g["platform"] for g in groups}, key=lambda p: LIVE_PLATFORMS.index(p) if p in LIVE_PLATFORMS else 9)
     for p in plats:
         n = sum(by_g.get(g["key"], {}).get("messages", 0) for g in groups if g["platform"] == p)
-        nodes.append({"id": f"p:{p}", "name": {"wechat": "微信", "qq": "QQ", "feishu": "飞书", "demo": "演示"}[p],
+        nodes.append({"id": f"p:{p}", "name": {"wechat": "微信", "qq": "QQ", "feishu": "飞书",
+                                              "dingtalk": "钉钉", "wecom": "企业微信", "demo": "演示"}.get(p, p),
                       "type": "platform", "platform": p, "value": n})
     for g in groups:
         tg = by_g.get(g["key"], {})
@@ -157,15 +163,16 @@ def build_overview(app: Any) -> dict[str, Any]:
     end = (app.demo_anchor() or now.replace(minute=0, second=0, microsecond=0)) if demo else \
         now.replace(minute=(now.minute // 10) * 10, second=0, microsecond=0) + timedelta(minutes=10)
     start = end - timedelta(hours=24)
-    groups = app.store.whitelisted_groups(is_demo=demo)
+    # 涉密四闸隔离：公开大屏总览严格只看 confidential=0 的公开群、公开报告与公开知识库
+    groups = app.store.whitelisted_groups(is_demo=demo, confidential=False)
     keys = [g["key"] for g in groups]
-    st, internal = live_stats(app, keys, end, "demo" if demo else "live")
-    prev_n = app.store.count_messages(keys, start - timedelta(hours=24), start)
+    st, internal = live_stats(app, keys, end, "demo" if demo else "live", confidential=0)
+    prev_n = app.store.count_messages(keys, start - timedelta(hours=24), start, confidential=0)
     activity = app.store.group_activity(keys, end)
-    report = app.store.latest_report(is_demo=demo)
-    items = app.store.report_items(report["id"]) if report else []
+    report = app.store.latest_report(is_demo=demo, confidential=0)
+    items = app.store.report_items(report["id"], confidential=0) if report else []
     heads = [i for i in items if i.get("is_headline")]
-    prev_report = app.store.latest_report(is_demo=demo, offset=1) if report else None
+    prev_report = app.store.latest_report(is_demo=demo, offset=1, confidential=0) if report else None
     fresh = bool(report and report["window_end"] >= iso(start, app.tz))
     intel_today = int(report["items_total"]) if fresh else 0
     deliveries = app.store.deliveries_for(report["id"]) if report else []
@@ -186,11 +193,17 @@ def build_overview(app: Any) -> dict[str, Any]:
     if last:
         kpis["last_run_status"] = last["status"]
     llm = llm_status(app)
-    kb = app.store.kb_counts("demo" if demo else "live", now.strftime("%Y-%m-%d"))
+    kb = app.store.kb_counts("demo" if demo else "live", now.strftime("%Y-%m-%d"), confidential=0)
+    shown_platforms = list(LIVE_PLATFORMS)
+    if not demo:
+        for opt_p in OPTIONAL_PLATFORMS:
+            if app.config.get(f"sources.{opt_p}.enabled", False) or any(g["platform"] == opt_p for g in groups):
+                shown_platforms.append(opt_p)
     out: dict[str, Any] = {
         "generated_at": iso(now, app.tz), "mode": mode, "window": {"start": iso(start, app.tz), "end": iso(end, app.tz)},
         "kpis": kpis,
-        "platforms": [platform_dto(app, p, demo_view=demo, scope_demo=demo, activity=activity, end=end) for p in LIVE_PLATFORMS],
+        "platforms": [platform_dto(app, p, demo_view=demo, scope_demo=demo, confidential=False, activity=activity, end=end)
+                      for p in shown_platforms],
         "stats": st, "constellation": _constellation(app, groups, st, internal, items), "headlines": heads,
         "agents": _agents(current or (run_dto(last) if last else None), current is not None),
         "ticker": _ticker(app, heads, st, report, deliveries, next_run),

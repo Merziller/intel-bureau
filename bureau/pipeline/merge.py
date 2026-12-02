@@ -63,9 +63,9 @@ def cluster(cands: list[Candidate], threshold: float) -> tuple[list[list[int]], 
     return list(groups.values()), unsure
 
 
-def _flag_class(c: Candidate) -> tuple[bool, bool]:
-    """违法高危、隐私的内容不与普通讨论合并（否则风险标签会污染正常话题，违法内容也会混进专题）。"""
-    return RISK_ILLEGAL in c.risk_flags, bool(getattr(c, "privacy", False))
+def _flag_class(c: Candidate) -> tuple[bool, bool, int]:
+    """违法高危、隐私及不同密级（confidential=0 与 confidential=1）严禁跨级合并。"""
+    return RISK_ILLEGAL in c.risk_flags, bool(getattr(c, "privacy", False)), 1 if int(getattr(c, "confidential", 0)) else 0
 
 
 def norm_topic(s: str) -> str:
@@ -143,17 +143,21 @@ def _uniq(seq: list[Any], key: Any = lambda x: x, limit: int = 99) -> list[Any]:
 
 
 def expand_refs(refs: set[str], by_ref: dict[str, CleanMsg], children: dict[str, list[str]]) -> set[str]:
-    """加上回复链的上游与下游消息。"""
+    """加上同密级回复链的上游与下游消息（严禁跨密级扩展）。"""
     out = set(refs)
     stack = list(refs)
     while stack:
         r = stack.pop()
         m = by_ref.get(r)
+        if m is None:
+            continue
+        m_conf = 1 if int(getattr(m, "confidential", 0)) else 0
         nxt = list(children.get(r, []))
-        if m is not None and m.reply_ref:
+        if m.reply_ref:
             nxt.append(m.reply_ref)
         for x in nxt:
-            if x not in out and x in by_ref:
+            target = by_ref.get(x)
+            if x not in out and target is not None and (1 if int(getattr(target, "confidential", 0)) else 0) == m_conf:
                 out.add(x)
                 stack.append(x)
     return out
@@ -266,6 +270,8 @@ def build_items(rc: RunContext, topics: list[list[list[int]]], cands: list[Candi
         it.tool_notes = _uniq([x for c in order for x in c.tool_notes], lambda x: (x["msg"], x["tool"]), 8)
         it.media_refs = _uniq([x for c in order for x in c.media_refs], lambda x: x["msg"], 8)
         it.privacy = any(c.privacy for c in cs)
+        it.confidential = 1 if (any(int(getattr(c, "confidential", 0)) for c in cs)
+                                or any(int(getattr(m, "confidential", 0)) for m in msgs)) else 0
         it.heat_raw = {"messages": len(msgs), "participants": len({m.sender for m in msgs}),
                        "groups": len(group_counts), "depth": chain_depth(expanded, rc.by_ref),
                        "group_weight": max((m.group_weight for m in msgs), default=1.0)}
