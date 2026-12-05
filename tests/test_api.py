@@ -58,7 +58,8 @@ def test_overview_empty_structure(client):
     assert [a["code"] for a in ov["agents"]] == ["SCOUT", "SWEEPER", "ANALYST", "DECODER", "STRATEGIST", "AUDITOR",
                                                  "WRITER", "COURIER"]
     assert [p["platform"] for p in ov["platforms"]] == ["wechat", "qq", "feishu"]
-    assert ov["llm"]["provider"] == "offline" and ov["llm"]["cloud_consent"] is False
+    # 本机若启动了回环网关（如 Magpie :3425），auto 模式会就近命中本地 openai_compat（无需云端同意），否则回退 offline
+    assert ov["llm"]["provider"] in ("offline", "openai_compat") and ov["llm"]["cloud_consent"] is False
 
 
 def test_overview_demo_is_full(app):
@@ -66,6 +67,7 @@ def test_overview_demo_is_full(app):
     from bureau.pipeline.runner import RunRequest
     import asyncio
 
+    app.config.update_settings({"llm": {"provider": "offline"}})
     seed_demo(app, scale=1.0)
     asyncio.run(app.runner.run(RunRequest(demo=True, dry_run=True)))
     with TestClient(create_app(app, background=False), base_url=BASE) as c:
@@ -137,6 +139,7 @@ def test_ingest_onebot_whitelist(client, app):
 def test_run_conflict_returns_409(client, app):
     from bureau.demo import seed_demo
 
+    app.config.update_settings({"llm": {"provider": "offline"}})
     seed_demo(app, scale=0.35)
     r1 = client.post("/api/runs", json={"demo": True, "dry_run": True})
     r2 = client.post("/api/runs", json={"demo": True, "dry_run": True})

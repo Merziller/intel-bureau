@@ -18,24 +18,14 @@ from pathlib import Path
 from typing import Any
 
 from bureau.llm.base import LLMError, LLMProvider, LLMResult, parse_json_text
+from bureau.llm.cli_detect import find_cli
 
 _SEMAPHORES: dict[int, asyncio.Semaphore] = {}
 
 
 def find_codex(command: str = "codex") -> str | None:
-    """查找本机 codex 可执行文件。"""
-    p = Path(command)
-    if p.is_absolute() and p.exists():
-        return str(p)
-    found = shutil.which(command)
-    if not found:
-        return None
-    fp = Path(found)
-    if fp.suffix.lower() in (".cmd", ".ps1", ".bat", "") and os.name == "nt":
-        cmd = fp.with_suffix(".cmd")
-        if cmd.exists():
-            return str(cmd)
-    return str(fp)
+    """查找本机 codex 可执行文件（自动兼容 PATH、Cherry Studio mise 工具链、npm 等路径）。"""
+    return find_cli("codex", command)
 
 
 class CodexCliProvider(LLMProvider):
@@ -86,7 +76,10 @@ class CodexCliProvider(LLMProvider):
                             context: dict[str, Any] | None = None) -> LLMResult:
         exe = self.exe
         if not exe:
-            raise LLMError("没有找到 codex 命令", hint="安装 Codex CLI（npm i -g @openai/codex）并完成登录后重试")
+            raise LLMError(
+                "没有找到 codex 命令",
+                hint="请安装 Codex CLI（npm i -g @openai/codex 或通过 Cherry Studio 工具链安装），或在设置里点击「自动探测」/ 填入绝对路径",
+            )
         timeout = float(self.cfg.get("timeout_sec") or 180)
         prompt = self.compose_prompt(system, user)
         async with self._sem():
@@ -132,12 +125,13 @@ class CodexCliProvider(LLMProvider):
                 continue
             if isinstance(obj, dict):
                 events.append(obj)
+        top_error = ""
         if events:
             for ev in events:
                 if ev.get("type") == "error" or ev.get("error"):
                     err = ev.get("message") or (ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict) else ev.get("error")
                     if err:
-                        raise LLMError(f"codex 返回错误：{str(err)[:200]}", hint="在终端运行 codex 检查登录状态", retryable=True)
+                        top_error = str(err)[:200]
                 usage = ev.get("usage")
                 if isinstance(usage, dict):
                     tin += int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
@@ -152,6 +146,8 @@ class CodexCliProvider(LLMProvider):
                     text = ev["result"]
                 elif isinstance(ev.get("content"), str) and ev["content"].strip():
                     text = ev["content"]
+            if not text and top_error:
+                raise LLMError(f"codex 返回错误：{top_error}", hint="在终端运行 codex 检查登录状态", retryable=True)
             if not text and len(events) == 1 and "type" not in events[0]:
                 parsed = events[0]
                 text = json.dumps(parsed, ensure_ascii=False)

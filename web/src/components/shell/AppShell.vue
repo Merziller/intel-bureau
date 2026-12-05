@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 其它页面的外壳（UI_DESIGN §5）：左侧 64px 竖向导航 + 顶部标题与面包屑 + 可滚动内容（最小 1280） */
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { NAV } from '@/router'
 import { running, progress } from '@/stores/live'
@@ -10,6 +10,8 @@ import StreamDot from './StreamDot.vue'
 
 const route = useRoute()
 const current = computed(() => NAV.find((n) => n.path === route.path))
+const contentEl = ref<HTMLElement | null>(null)
+watch(() => route.path, () => { if (contentEl.value) contentEl.value.scrollTop = 0 })
 </script>
 
 <template>
@@ -42,10 +44,13 @@ const current = computed(() => NAV.find((n) => n.path === route.path))
         <h1 class="title">{{ current?.title }}<span class="code disp">{{ current?.code }}</span></h1>
         <span class="spacer" />
         <slot name="header" />
+        <RouterLink v-if="route.path !== '/guide'" to="/guide" class="guide-pill" title="打开内置新手使用教程">
+          <Icon name="guide" :size="14" /><span>新手教程</span>
+        </RouterLink>
         <StreamDot />
         <MockBadge />
       </header>
-      <div class="content"><slot /></div>
+      <div ref="contentEl" class="content"><slot /></div>
     </div>
   </div>
 </template>
@@ -132,6 +137,21 @@ const current = computed(() => NAV.find((n) => n.path === route.path))
 .title { margin: 0 0 0 10px; padding-left: 16px; border-left: 1px solid var(--line); font-size: 18px; font-weight: 600; display: flex; align-items: baseline; gap: 10px; letter-spacing: 1px; }
 .code { font-size: 10px; letter-spacing: 3px; color: var(--text-2); font-weight: 400; }
 .spacer { flex: 1; }
+.guide-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid rgba(34, 228, 255, 0.35);
+  border-radius: 3px;
+  background: rgba(34, 228, 255, 0.08);
+  color: var(--cyan);
+  font-size: 12px;
+  text-decoration: none;
+  transition: background var(--t-fast), border-color var(--t-fast);
+}
+.guide-pill:hover { background: rgba(34, 228, 255, 0.16); border-color: var(--cyan); text-decoration: none; }
 .content { flex: 1; min-height: 0; overflow: auto; }
 .content > :deep(*) { min-width: 1216px; }
 </style>

@@ -471,6 +471,7 @@ def test_item06_confidential_four_gates_zero_leak_and_403(app, client):
 
 def test_item06_pipeline_splits_public_and_confidential_reports(app):
     """全链路流水线同时包含公开群与涉密签约群时：输出自动拆分为公开风向标与红锁水印涉密内参，互不污染。"""
+    app.config.update_settings({"llm": {"provider": "offline"}})
     now = app.now()
     pub_g = GroupInfo(platform=Platform.WECHAT, native_id="10000333333@chatroom", name="公开创作交流群")
     nda_g = GroupInfo(platform=Platform.WECHAT, native_id="10000444444@chatroom", name="NDA签约客户群")

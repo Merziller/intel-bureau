@@ -11,6 +11,7 @@ export const NAV: NavItem[] = [
   { path: '/schedules', title: '调度中心', code: 'SCHEDULER', icon: 'schedules' },
   { path: '/channels', title: '推送通道', code: 'CHANNELS', icon: 'channels' },
   { path: '/agents', title: '智能体', code: 'AGENTS', icon: 'agents' },
+  { path: '/guide', title: '新手教程', code: 'USER GUIDE', icon: 'guide' },
   { path: '/system', title: '系统', code: 'SYSTEM', icon: 'system' },
 ]
 
@@ -31,6 +32,7 @@ const routes: RouteRecordRaw[] = [
   page('/schedules', () => import('./views/SchedulesView.vue')),
   page('/channels', () => import('./views/ChannelsView.vue')),
   page('/agents', () => import('./views/AgentsView.vue')),
+  page('/guide', () => import('./views/GuideView.vue')),
   page('/system', () => import('./views/SystemView.vue')),
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]

@@ -27,7 +27,23 @@ function Get-SafeHash([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         return $null
     }
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    try {
+        # 使用 FileShare.ReadWrite 共享只读打开，避免服务运行期间 SQLite 持有写锁导致 Get-FileHash 报错
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $bytes = $sha.ComputeHash($fs)
+                return ([System.BitConverter]::ToString($bytes) -replace '-', '')
+            } finally {
+                $sha.Dispose()
+            }
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    }
 }
 
 $srcFull = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\')

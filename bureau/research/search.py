@@ -95,6 +95,9 @@ def _magpie_base_url(ctx: ResearchContext) -> str:
 def _is_magpie_configured(ctx: ResearchContext) -> bool:
     s = ctx.settings or {}
     llm = s.get("llm") if isinstance(s.get("llm"), dict) else {}
+    prov = str(llm.get("provider") or "auto").strip().lower()
+    if prov not in ("auto", "openai_compat"):
+        return False
     oc = llm.get("openai_compat") if isinstance(llm.get("openai_compat"), dict) else {}
     preset = str(oc.get("preset") or "").strip().lower()
     burl = str(oc.get("base_url") or "").strip().lower()

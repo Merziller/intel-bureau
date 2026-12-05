@@ -192,10 +192,20 @@ export interface ChannelInput { kind: string; name: string; enabled: boolean; co
 export interface TestResult { ok: boolean; detail: string }
 
 export interface LlmProviderDTO { key: string; label: string; config_schema: ConfigField[] }
+export interface LlmStatusDTO { provider: string; model?: string | null; ready: boolean; cloud_consent: boolean;
+  requested?: string; reason?: string; offline_mode?: boolean; blocked_by_consent?: boolean }
+export interface CliCandidateDTO { path: string; source: string; version?: string }
+export interface CliDetectItemDTO { provider: string; kind: string; configured: string; found: boolean;
+  best: string | null; candidates: CliCandidateDTO[] }
+export interface CliDetectResult { ok: boolean; clis: Record<string, CliDetectItemDTO> }
+export interface LlmModelItemDTO { id: string; label: string; owned_by?: string }
+export interface LlmModelsRequest { provider?: string; preset?: string; base_url?: string; api_key?: string }
+export interface LlmModelsResult { ok: boolean; base_url: string; endpoint: string; count: number;
+  models: LlmModelItemDTO[]; ids: string[]; detail?: string; hint?: string }
 /** GET /api/settings：各节内部结构由后端决定，前端按 settingsPaths.ts 读写 */
 export interface SettingsDTO { app: Record<string, unknown>; llm: Record<string, unknown>;
   pipeline: Record<string, unknown>; interests: Record<string, unknown>; privacy: Record<string, unknown>;
-  llm_providers: LlmProviderDTO[]; [section: string]: unknown }
+  llm_providers: LlmProviderDTO[]; llm_status?: LlmStatusDTO; [section: string]: unknown }
 export type SettingsPatch = Partial<Record<'app' | 'llm' | 'pipeline' | 'interests' | 'privacy' | 'sources' | 'research' | 'media',
   Record<string, unknown>>>
 export interface LlmTestResult { ok: boolean; provider: string; model: string; latency_ms: number; detail: string }

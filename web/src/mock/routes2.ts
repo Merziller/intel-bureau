@@ -119,6 +119,28 @@ export const ROUTES_B: Route[] = [
     deepMerge(S.settings as unknown as Record<string, unknown>, patch)
     return ok(clone(S.settings))
   }],
+  ['GET', /^\/config\/llm\/detect-cli$/, () => ok({
+    ok: true,
+    clis: {
+      codex_cli: { provider: 'codex_cli', kind: 'codex', configured: 'codex', found: true, best: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\codex\\0.173.0\\bin\\codex.exe',
+        candidates: [{ path: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\codex\\0.173.0\\bin\\codex.exe', source: 'Cherry Studio (mise)', version: '0.173.0' }] },
+      agy_cli: { provider: 'agy_cli', kind: 'agy', configured: 'agy', found: true, best: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\aqua-google-antigravity-antigravity-cli\\1.5.8\\agy.exe',
+        candidates: [{ path: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\aqua-google-antigravity-antigravity-cli\\1.5.8\\agy.exe', source: 'Cherry Studio (mise)', version: '1.5.8' }] },
+      claude_code: { provider: 'claude_code', kind: 'claude', configured: 'claude', found: true, best: 'C:\\Users\\demo\\AppData\\Roaming\\npm\\claude.cmd',
+        candidates: [{ path: 'C:\\Users\\demo\\AppData\\Roaming\\npm\\claude.cmd', source: 'npm 全局目录', version: '' }] },
+    },
+  })],
+  ['POST', /^\/config\/llm\/models$/, async ({ body }) => {
+    const b = (body ?? {}) as { base_url?: string; preset?: string }
+    await new Promise((res) => setTimeout(res, 350))
+    const base = b.base_url || 'http://127.0.0.1:3425/v1'
+    const models = [
+      { id: 'deepseek-chat', label: 'DeepSeek Chat', owned_by: 'deepseek' },
+      { id: 'gpt-5.4', label: 'GPT-5.4', owned_by: 'openai' },
+      { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', owned_by: 'anthropic' },
+    ]
+    return ok({ ok: true, base_url: base, endpoint: `${base.replace(/\/$/, '')}/models`, count: models.length, models, ids: models.map((m) => m.id) })
+  }],
   ['POST', /^\/llm\/test$/, async () => {
     const consent = (S.settings.privacy as { cloud_llm_consent?: boolean }).cloud_llm_consent
     const provider = String((S.settings.llm as { provider?: string }).provider ?? 'offline')

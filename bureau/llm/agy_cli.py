@@ -19,24 +19,16 @@ from pathlib import Path
 from typing import Any
 
 from bureau.llm.base import LLMError, LLMProvider, LLMResult, parse_json_text
+from bureau.llm.cli_detect import find_cli
 
 _SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+# Windows CreateProcess 命令行上限约 32767 字符，为 -p=<prompt> 预留安全余量
+_WIN_MAX_PROMPT_CHARS = 24000
 
 
 def find_agy(command: str = "agy") -> str | None:
-    """查找本机 agy（或配置的 CLI）可执行文件。"""
-    p = Path(command)
-    if p.is_absolute() and p.exists():
-        return str(p)
-    found = shutil.which(command)
-    if not found:
-        return None
-    fp = Path(found)
-    if fp.suffix.lower() in (".cmd", ".ps1", ".bat", "") and os.name == "nt":
-        cmd = fp.with_suffix(".cmd")
-        if cmd.exists():
-            return str(cmd)
-    return str(fp)
+    """查找本机 agy（Antigravity CLI）可执行文件（自动兼容 PATH、Cherry Studio 工具链等）。"""
+    return find_cli("agy", command)
 
 
 def _is_forbidden_global_gemini(target: Path) -> bool:
@@ -148,13 +140,26 @@ class AgyCliProvider(LLMProvider):
             _SEMAPHORES[loop_id] = sem
         return sem
 
-    def build_args(self, exe: str, *, schema: dict[str, Any] | None = None) -> list[str]:
-        """构造非交互无头调用参数：必填 -p 标志 + --output-format json，按需附带 --json-schema 与 --model。"""
-        args = [exe, "-p", "--output-format", "json"]
+    def build_args(self, exe: str, *, schema: dict[str, Any] | None = None,
+                   prompt: str | None = None) -> list[str]:
+        """构造非交互无头调用参数：
+        agy CLI（实测 1.5.13）的 `-p` 会直接消费其后紧跟的参数作为提示词，
+        因此 `--output-format json` 与 `--disable-slash-commands` 必须在 `-p` 之前，
+        并用 `-p=<prompt>` 形式附着提示词避免参数错位。
+        """
+        args = [exe, "--output-format", "json", "--disable-slash-commands"]
         if schema and self.cfg.get("use_json_schema", False):
             args += ["--json-schema", json.dumps(schema, ensure_ascii=False, separators=(",", ":"))]
         if self.model:
             args += ["--model", self.model]
+        if prompt is not None:
+            safe_prompt = prompt
+            if os.name == "nt" and len(safe_prompt) > _WIN_MAX_PROMPT_CHARS:
+                head = safe_prompt[: _WIN_MAX_PROMPT_CHARS - 200]
+                safe_prompt = head + "\n\n（输入过长已截断）\n请只输出合法 JSON。"
+            args.append(f"-p={safe_prompt}")
+        else:
+            args.append("-p")
         return args
 
     @staticmethod
@@ -166,25 +171,28 @@ class AgyCliProvider(LLMProvider):
                             context: dict[str, Any] | None = None) -> LLMResult:
         exe = self.exe
         if not exe:
-            raise LLMError("没有找到 agy 命令", hint=self.sandbox_login_hint())
+            raise LLMError(
+                "没有找到 agy 命令",
+                hint="请安装 Antigravity CLI（或通过 Cherry Studio 工具链安装），或在设置里点击「自动探测」/ 填入绝对路径",
+            )
         env = self.sandbox_env()
         timeout = float(self.cfg.get("timeout_sec") or 180)
         prompt = self.compose_prompt(system, user)
-        args = self.build_args(exe, schema=schema)
+        args = self.build_args(exe, schema=schema, prompt=prompt)
         async with self._sem():
             t0 = time.perf_counter()
-            proc = await asyncio.to_thread(self._run, args, prompt, env, timeout)
+            proc = await asyncio.to_thread(self._run, args, env, timeout)
             latency = time.perf_counter() - t0
         return self.parse_output(proc.stdout, proc.stderr, proc.returncode, latency)
 
-    def _run(self, args: list[str], prompt: str, env: dict[str, str],
+    def _run(self, args: list[str], env: dict[str, str],
              timeout: float) -> subprocess.CompletedProcess[str]:
         sandbox = self.resolve_sandbox_dir()
         sandbox.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="agy-run-", dir=str(sandbox)) as cwd:
             try:
                 return subprocess.run(
-                    args, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                    args, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                     errors="replace", cwd=cwd, env=env, timeout=timeout,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )

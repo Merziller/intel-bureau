@@ -21,7 +21,7 @@ async function enableMock(reason: string): Promise<void> {
   installMock(createMockServer())
   app.mock = true
   app.mockReason = reason
-  app.version = '1.0.0-mock'
+  app.version = '2.2.0-mock'
 }
 
 let watcher: ReturnType<typeof setInterval> | null = null

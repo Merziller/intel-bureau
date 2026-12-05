@@ -1,8 +1,9 @@
 /** 接口表（docs/API.md「接口」一节）的一一对应封装 */
 import { currentToken, download, request, type RequestOptions } from './client'
 import type {
-  ChannelDTO, ChannelInput, ChannelKindDTO, DeliverResult, DemoSeedResult, DoctorCheck, ExportFormat,
-  GroupBulkResult, GroupDTO, GroupPatch, GroupQuery, HealthDTO, ImportResult, IntelItemDetail, KbArticleDTO, KbListDTO, KbQuery, LlmTestResult,
+  ChannelDTO, ChannelInput, ChannelKindDTO, CliDetectResult, DeliverResult, DemoSeedResult, DoctorCheck, ExportFormat,
+  GroupBulkResult, GroupDTO, GroupPatch, GroupQuery, HealthDTO, ImportResult, IntelItemDetail, KbArticleDTO, KbListDTO, KbQuery,
+  LlmModelsRequest, LlmModelsResult, LlmTestResult,
   LogDTO, LogQuery, OkDTO, OverviewDTO, Paged, Platform, PlatformDTO, PlatformUpdate, PromptDTO, PromptName,
   RefreshGroupsResult, ReportDTO, ReportSummaryDTO, RunCreate, RunDTO, ScheduleDTO, ScheduleInput, SessionDTO,
   SettingsDTO, SettingsPatch, TestResult,
@@ -57,7 +58,9 @@ export const api = {
 
   settings: (o?: O) => request<SettingsDTO>('GET', '/settings', o),
   updateSettings: (body: SettingsPatch, o?: O) => request<SettingsDTO>('PUT', '/settings', { body, ...o }),
-  testLlm: () => request<LlmTestResult>('POST', '/llm/test', { timeoutMs: 120000 }),
+  testLlm: (provider?: string) => request<LlmTestResult>('POST', '/llm/test', { body: provider ? { provider } : {}, timeoutMs: 120000 }),
+  detectLlmClis: () => request<CliDetectResult>('GET', '/config/llm/detect-cli', { timeoutMs: 15000 }),
+  fetchLlmModels: (body: LlmModelsRequest) => request<LlmModelsResult>('POST', '/config/llm/models', { body, timeoutMs: 15000 }),
   prompts: () => request<PromptDTO[] | Record<string, string>>('GET', '/prompts'),
   savePrompt: (name: PromptName, content: string) =>
     request<PromptDTO>('PUT', `/prompts/${enc(name)}`, { body: { name, content } }),

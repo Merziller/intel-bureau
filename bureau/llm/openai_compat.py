@@ -87,18 +87,137 @@ async def _fetch_local_models(client: httpx.AsyncClient, base_url: str, headers:
         data = resp.json()
     except (httpx.HTTPError, ValueError):
         return []
-    raw_list = data.get("data") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    return [m["id"] for m in parse_models_payload(data)]
+
+
+def parse_models_payload(data: Any) -> list[dict[str, str]]:
+    """解析 OpenAI 兼容 /models 响应（兼容 {data:[...]} / {models:[...]} / 顶层数组 / 字符串数组）。"""
+    if isinstance(data, dict):
+        raw_list = data.get("data")
+        if not isinstance(raw_list, list):
+            raw_list = data.get("models")
+    elif isinstance(data, list):
+        raw_list = data
+    else:
+        raw_list = None
     if not isinstance(raw_list, list):
         return []
-    out: list[str] = []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
     for item in raw_list:
         if isinstance(item, dict):
-            mid = str(item.get("id") or item.get("model") or "").strip()
-            if mid:
-                out.append(mid)
+            mid = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            disp = str(item.get("display_name") or item.get("magpie_label") or item.get("label") or "").strip()
+            owned = str(item.get("owned_by") or item.get("provider") or "").strip()
+            out.append({
+                "id": mid,
+                "label": disp if disp and disp != mid else mid,
+                "owned_by": owned,
+            })
         elif isinstance(item, str) and item.strip():
-            out.append(item.strip())
+            mid = item.strip()
+            if mid not in seen:
+                seen.add(mid)
+                out.append({"id": mid, "label": mid, "owned_by": ""})
     return out
+
+
+def _candidate_model_endpoints(base_url: str) -> list[str]:
+    clean = base_url.rstrip("/")
+    endpoints = [f"{clean}/models"]
+    path = (urlparse(clean).path or "").rstrip("/").lower()
+    if not any(path.endswith(seg) for seg in ("/v1", "/v2", "/v3", "/v4", "/models")):
+        endpoints.append(f"{clean}/v1/models")
+    return endpoints
+
+
+async def fetch_openai_models(
+    base_url: str,
+    *,
+    api_key: str = "",
+    preset: str = "",
+    timeout_sec: float = 10.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """实时拉取 OpenAI 兼容接口的 /models 清单（10 秒超时，回环地址绕过系统代理）。"""
+    resolved_base = str(base_url or "").strip()
+    if not resolved_base and preset:
+        resolved_base = str((PRESETS.get(preset) or {}).get("base_url") or "").strip()
+    resolved_base = resolved_base.rstrip("/")
+    if not resolved_base:
+        raise LLMError("未提供接口地址（base_url）", hint="请先选择预设或填写以 http:// / https:// 开头的接口地址")
+    parsed_url = urlparse(resolved_base)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+        raise LLMError(f"接口地址格式不正确：{resolved_base}", hint="请填写完整的 http:// 或 https:// 地址")
+
+    is_cloud = not is_loopback(parsed_url.hostname)
+    headers = {"Accept": "application/json"}
+    clean_key = str(api_key or "").strip()
+    if clean_key:
+        headers["Authorization"] = f"Bearer {clean_key}"
+
+    timeout = httpx.Timeout(float(timeout_sec or 10.0), connect=min(5.0, float(timeout_sec or 10.0)))
+    endpoints = _candidate_model_endpoints(resolved_base)
+    last_resp: httpx.Response | None = None
+    used_endpoint = endpoints[0]
+
+    async with httpx.AsyncClient(timeout=timeout, transport=transport, trust_env=is_cloud) as client:
+        for idx, ep in enumerate(endpoints):
+            used_endpoint = ep
+            try:
+                resp = await client.get(ep, headers=headers)
+            except httpx.TimeoutException as exc:
+                raise LLMError(
+                    f"拉取模型列表超时（{timeout_sec:.0f} 秒）",
+                    hint="请检查网络、代理设置，或确认目标网关已启动；也可直接手动输入模型名",
+                    retryable=True,
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise LLMError(
+                    f"无法连接接口地址（{exc.__class__.__name__}）",
+                    hint=f"请检查 {resolved_base} 是否可达或本机服务是否已启动",
+                ) from exc
+            last_resp = resp
+            if resp.status_code == 404 and idx + 1 < len(endpoints):
+                continue
+            break
+
+    assert last_resp is not None
+    if last_resp.status_code >= 400:
+        if last_resp.status_code == 404:
+            detail = _extract_upstream_detail(last_resp, api_key=clean_key)
+            tail = f"：{detail}" if detail else ""
+            raise LLMError(
+                f"该接口未开放模型列表端点（HTTP 404）{tail}",
+                hint="部分极简中转站关闭了 /models，可直接在「模型」输入框手动填写模型名称",
+            )
+        raise _http_error(last_resp, api_key=clean_key)
+
+    try:
+        payload = last_resp.json()
+    except ValueError as exc:
+        raise LLMError(
+            "接口返回的不是有效 JSON",
+            hint="请确认接口地址是否指向 OpenAI 兼容 API（通常以 /v1 结尾）",
+        ) from exc
+
+    models = parse_models_payload(payload)
+    if not models:
+        raise LLMError(
+            "接口返回成功，但模型列表为空",
+            hint="请检查该 API Key 是否有可用模型权限，或直接手动输入模型名称",
+        )
+    return {
+        "ok": True,
+        "base_url": resolved_base,
+        "endpoint": used_endpoint,
+        "count": len(models),
+        "models": models,
+        "ids": [m["id"] for m in models],
+    }
 
 
 class OpenAICompatProvider(LLMProvider):

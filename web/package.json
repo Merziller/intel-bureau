@@ -1,7 +1,7 @@
 {
   "name": "intel-bureau-web",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.2.0",
   "description": "个人情报局工作台 · AI Agent 作战大屏前端",
   "author": "Merziller <332317400+Merziller@users.noreply.github.com>",
   "license": "MIT",

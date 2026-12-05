@@ -14,7 +14,9 @@ from bureau.core.app import AppContext
 from bureau.core.constants import RISK_POLICIES
 from bureau.core.security import is_unchanged_secret, mask_secret
 from bureau.llm.base import LLMError, parse_json_text
+from bureau.llm.cli_detect import detect_all_clis
 from bureau.llm.factory import PROVIDERS, build_provider, llm_status, provider_schemas
+from bureau.llm.openai_compat import PRESETS, fetch_openai_models
 from bureau.llm.prompts import PROMPT_NAMES, load_prompt, save_prompt, validate_prompt
 
 router = APIRouter(prefix="/api")
@@ -180,6 +182,56 @@ async def put_settings(request: Request, ctx: AppContext = Depends(get_ctx)) -> 
     ctx.overview_cache.clear()
     ctx.bus.publish("overview.dirty", {})
     return settings_view(ctx)
+
+
+@router.get("/config/llm/detect-cli")
+def detect_llm_cli(provider: str | None = None, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """自动探测本机 Codex / Antigravity (agy) / Claude Code CLI 可执行文件路径。"""
+    detected = detect_all_clis(ctx.config.settings)
+    if provider:
+        if provider not in detected:
+            raise ApiError(400, "invalid_provider", f"不支持自动探测的 CLI 提供方：{provider}",
+                           f"可选：{' / '.join(detected)}")
+        return {"ok": True, "provider": provider, **detected[provider]}
+    return {"ok": True, "clis": detected}
+
+
+@router.post("/config/llm/models")
+async def fetch_llm_models(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """向 OpenAI 兼容接口（或指定 base_url）实时拉取可用模型清单；api_key 留空时自动复用已保存密钥。"""
+    body = await json_body(request)
+    provider = str(body.get("provider") or "openai_compat").strip()
+    if provider not in ("openai_compat", "anthropic"):
+        raise ApiError(400, "invalid_provider", f"当前提供方 {provider} 不支持拉取模型列表", "仅 OpenAI 兼容接口支持 /models 拉取")
+
+    saved_cfg = dict(ctx.config.get(f"llm.{provider}", {}) or {})
+    preset = str(body.get("preset") or saved_cfg.get("preset") or ("magpie" if provider == "openai_compat" else "")).strip()
+    raw_base_url = str(body.get("base_url") or "").strip()
+    if not raw_base_url:
+        # 若表单留空，优先使用本次选中的 preset 默认地址，其次回退已保存的 base_url
+        preset_url = str((PRESETS.get(preset) or {}).get("base_url") or "").strip() if provider == "openai_compat" else ""
+        raw_base_url = preset_url or str(saved_cfg.get("base_url") or "").strip()
+
+    raw_key = body.get("api_key")
+    if raw_key is None or is_unchanged_secret(raw_key):
+        resolved_key = str(ctx.config.secret(f"llm.{provider}.api_key") or "").strip()
+    else:
+        resolved_key = str(raw_key).strip()
+
+    try:
+        res = await fetch_openai_models(raw_base_url, api_key=resolved_key, preset=preset, timeout_sec=10.0)
+        return res
+    except LLMError as exc:
+        return {
+            "ok": False,
+            "base_url": raw_base_url,
+            "endpoint": "",
+            "count": 0,
+            "models": [],
+            "ids": [],
+            "detail": str(exc),
+            "hint": exc.hint or "",
+        }
 
 
 @router.post("/llm/test")

@@ -117,18 +117,18 @@ def provider_schemas() -> list[dict[str, Any]]:
     return [
         {"key": "auto", "label": PROVIDER_LABELS["auto"], "config_schema": []},
         {"key": "claude_code", "label": ClaudeCodeProvider.label, "config_schema": [
-            f(key="command", label="claude 命令", default="claude", help="不在 PATH 上时填绝对路径"),
+            f(key="command", label="claude 命令", default="claude", help="保留默认名称可自动探测 PATH、Cherry Studio 与 npm 路径，或点下方「自动探测」填入"),
             f(key="model", label="模型", placeholder="留空用 CLI 默认模型"),
             f(key="timeout_sec", label="超时（秒）", type="number", default=180),
             f(key="concurrency", label="并发上限", type="number", default=2),
             f(key="use_json_schema", label="使用 --json-schema 约束输出", type="bool", default=True)]},
         {"key": "codex_cli", "label": CodexCliProvider.label, "config_schema": [
-            f(key="command", label="codex 命令", default="codex", help="不在 PATH 上时填绝对路径"),
+            f(key="command", label="codex 命令", default="codex", help="保留默认名称可自动探测 PATH 与 Cherry Studio 工具链路径，或点下方「自动探测」填入"),
             f(key="model", label="模型", placeholder="留空用 CLI 默认模型"),
             f(key="timeout_sec", label="超时（秒）", type="number", default=180),
             f(key="concurrency", label="并发上限", type="number", default=2)]},
         {"key": "agy_cli", "label": AgyCliProvider.label, "config_schema": [
-            f(key="command", label="agy 命令", default="agy", help="不在 PATH 上时填绝对路径"),
+            f(key="command", label="agy 命令", default="agy", help="保留默认名称可自动探测 PATH 与 Cherry Studio 工具链路径，或点下方「自动探测」填入"),
             f(key="model", label="模型", placeholder="留空用 CLI 默认模型"),
             f(key="sandbox_dir", label="独立沙盒配置目录", placeholder="留空自动隔离在 data/tmp/agy_cli_sandbox",
               help="强制使用独立沙盒目录，严禁指向全局 ~/.gemini/"),

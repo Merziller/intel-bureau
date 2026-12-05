@@ -19,27 +19,14 @@ from pathlib import Path
 from typing import Any
 
 from bureau.llm.base import LLMError, LLMProvider, LLMResult
+from bureau.llm.cli_detect import find_cli
 
 _SEMAPHORES: dict[int, asyncio.Semaphore] = {}
 
 
 def find_claude(command: str = "claude") -> str | None:
-    """找到 claude 可执行文件。npm 安装时 PATH 上是 .cmd/.ps1 包装，优先换成真正的 claude.exe。"""
-    p = Path(command)
-    if p.is_absolute() and p.exists():
-        return str(p)
-    found = shutil.which(command)
-    if not found:
-        return None
-    fp = Path(found)
-    if fp.suffix.lower() in (".cmd", ".ps1", ".bat", "") and os.name == "nt":
-        exe = fp.parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
-        if exe.exists():
-            return str(exe)
-        cmd = fp.with_suffix(".cmd")
-        if cmd.exists():
-            return str(cmd)
-    return str(fp)
+    """找到本机 claude 可执行文件（自动兼容 PATH、Cherry Studio 工具链、npm 等路径）。"""
+    return find_cli("claude", command)
 
 
 class ClaudeCodeProvider(LLMProvider):

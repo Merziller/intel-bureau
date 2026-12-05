@@ -48,7 +48,7 @@ async function set(v: boolean): Promise<void> {
         <li><Icon name="shield" :size="14" />发送范围：只有<b>白名单群</b>、且经过脱敏（手机号、邮箱、证件号等）的文本片段</li>
         <li><Icon name="lock" :size="14" />不发送：非白名单群、访问令牌和任何密钥；图片默认在本机 OCR，只有「图片与文档」选了视觉模型时才发送图片</li>
         <li><Icon name="globe" :size="14" />联网研究会把话题、工具名、项目名作为检索词发给搜索提供方，不带群名、昵称和手机号</li>
-        <li><Icon name="info" :size="14" />选择「本机 Claude Code」时数据经本机 CLI 发往 Anthropic，同样需要此项同意</li>
+        <li><Icon name="info" :size="14" />选择本机 CLI（Claude Code / Codex / Antigravity）时数据同样会发往对应云端模型，需要此项同意</li>
         <li><Icon name="cloudOff" :size="14" />关闭后立即生效，下一次运行起退回离线规则；大屏会显示「离线模式」</li>
       </ul>
     </div>

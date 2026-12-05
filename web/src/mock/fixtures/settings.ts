@@ -42,7 +42,7 @@ export function initialSettings(): SettingsDTO {
     pipeline: { top_n: 5, max_features: 12, gap_minutes: 20, chunk_chars: 6000, merge_threshold: 0.42, risk_policy: 'label', risk_penalty: 0,
       group_digest_min_msgs: 30, group_digest_max: 12 },
     // v2（V2_KNOWLEDGE §6）：两个密钥由后端存进 secrets.yaml，GET 时只回掩码
-    research: { enabled: true, provider: 'deepseek', max_searches: 30, max_fetches: 30, per_article_queries: 2, github_enrich: true, x_enrich: true,
+    research: { enabled: true, provider: 'follow_llm', max_searches: 30, max_fetches: 30, per_article_queries: 2, github_enrich: true, x_enrich: true,
       deepseek_api_key: '', github_token: '••••9c1e' },
     media: { enabled: true, ocr: 'windows', max_images: 40, max_files: 15, max_file_mb: 20 },
     interests: {

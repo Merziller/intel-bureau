@@ -33,8 +33,8 @@ export function mergeConfig(schema: ConfigField[], cur: Record<string, unknown>,
 const plat = (p: RealP) => platformDTO(p, S.platforms[p], S.groups, Date.now())
 
 export const ROUTES_A: Route[] = [
-  ['GET', /^\/session$/, () => ok({ token: 'mock-token-0000', version: '1.0.0-mock', mode: 'live' })],
-  ['GET', /^\/health$/, () => ok({ ok: true, version: '1.0.0-mock' })],
+  ['GET', /^\/session$/, () => ok({ token: 'mock-token-0000', version: '2.2.0-mock', mode: 'live' })],
+  ['GET', /^\/health$/, () => ok({ ok: true, version: '2.2.0-mock' })],
   ['GET', /^\/overview$/, () => ok(overviewNow())],
   ['GET', /^\/platforms$/, () => ok((['wechat', 'qq', 'feishu'] as RealP[]).map(plat))],
   ['PUT', /^\/platforms\/(\w+)$/, ({ m, body }) => {

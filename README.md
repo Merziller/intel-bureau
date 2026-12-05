@@ -180,9 +180,9 @@ bash scripts/tools/install-bundled-tools-mac.sh feishu    # 飞书（按 CPU 自
 
 | 提供方 | 说明 |
 |---|---|
-| `openai_compat` | 预设 DeepSeek、通义千问（DashScope 兼容模式）、Kimi、智谱、硅基流动、OpenRouter、本地 Ollama |
+| `openai_compat` | 置顶本机 Magpie（`:3425`）与禾杨算力（`https://api.heyangai.com/v1`），预设 DeepSeek、通义千问（DashScope 兼容模式）、Kimi、智谱、硅基流动、OpenRouter、本地 Ollama；支持实时拉取 `/models` 筛选 |
 | `anthropic` | Anthropic Messages API，地址可改 |
-| `claude_code` | 本机 Claude Code CLI（`claude -p --output-format json`），不调用任何工具，在空的临时目录运行 |
+| `codex_cli` / `agy_cli` / `claude_code` | 本机 CLI 三通道（Codex 只读沙盒、AGY 强制独立隔离沙盒、Claude Code 空目录模式），支持自动探测 PATH 与 Cherry Studio 工具链 |
 | `offline` | 不需要模型：按线索词、链接、数字打分，只摘录原文 |
 
 提示词在 `config/prompts/`，可以在「智能体」页面修改；v2 用到的文件见下一节。
@@ -198,7 +198,7 @@ bash scripts/tools/install-bundled-tools-mac.sh feishu    # 飞书（按 CPU 自
 - **原文照录。** 提示词原文、网盘提取码由代码从数据库原文截取，不交给模型改写；对不上原文的直接丢弃。
 - **风险策略。** `pipeline.risk_policy`：`label`（默认，只标注、附固定免责声明、不扣分，可以进头条和专题）、`flag`（v1：降权）、`drop`（剔除）。不论哪种策略，`违法高危` 只进风险板块，不成为专题，不做联网扩展，不写步骤；主要是某个人手机号、住址等的 `隐私` 内容整条剔除。新增的风险类别不写进 `config/taxonomy.yaml`，补充词表在 `config/taxonomy_v2.yaml`。
 - **图片和文档。** 有取回信息的图片和文件不再丢弃，正文换成 `[图片#m12]`、`[文件:名称#m13]` 占位符供模型引用；被引用的由 `bureau.media` 取回、OCR、解析正文（`media.*` 设置）。
-- **联网研究。** `bureau.research` 为每篇专题检索 `research.per_article_queries` 个词（不含群名、昵称、手机号），读取网页写「扩展研究」，并补全 GitHub / X 等链接的元数据。需要 `privacy.cloud_llm_consent=true` 和一个可用的模型；费用计入单次运行的费用上限。密钥在 `secrets.yaml` 的 `research.deepseek_api_key`（留空复用 `llm.openai_compat.api_key`）和 `research.github_token`。
+- **联网研究。** `bureau.research` 为每篇专题检索 `research.per_article_queries` 个词（不含群名、昵称、手机号），读取网页写「扩展研究」，并补全 GitHub / X 等链接的元数据。默认跟随上方已激活主模型（`follow_llm`），**无需绑定 DeepSeek Key**；费用计入单次运行的费用上限。可选在 `secrets.yaml` 配置 `research.github_token` 将 GitHub 接口限额从 60 次/小时提升至 5000 次/小时（仅需公开只读权限）；独立 `research.deepseek_api_key` 仅在选择 DeepSeek Search 模式时按需填写。
 - **推送与飞书文档。** 先投飞书文档这类文档通道，拿到链接后重新生成推送版（≤1800 字，全部专题标题 + 资源计数 + 直达链接），再投其它通道。
 - **知识库。** 每篇专题按话题指纹写入知识库；同一话题再出现时合并更新（追加「{日期} 更新」、来源合并、保留历史版本）。仅预览（`--dry-run`）的运行也写知识库，同一天重跑只刷新当天内容。
 - **提示词文件。** v2 读 `config/prompts/extract_v2.md`、`article.md`、`digest.md`、`research_queries.md`；`extract.md`、`compose.md`、`merge.md` 是 v1 的（`merge.md` 在开启 `llm.merge_judge` 时仍会用到）。
@@ -261,7 +261,7 @@ bash scripts/tools/install-bundled-tools-mac.sh feishu    # 飞书（按 CPU 自
 
 测试使用临时目录，不会改动 `data/` 和 `config/settings.yaml`。外部服务都用假服务器（httpx MockTransport）测试。
 
-当前：**414 个测试**（Windows 全跑；macOS 上会跳过几个只有 Windows 才有的检查，例如系统自带 OCR 和 `.bat` 启动器），本地 Windows 全绿；GitHub Actions 在 `windows-latest` 与 `macos-latest`（Apple Silicon）上各跑一遍 pytest + `init` / `demo seed` / `run --demo --dry-run` / `doctor`，见 [.github/workflows/tests.yml](.github/workflows/tests.yml)。
+当前：**449 个测试**（Windows 全跑；macOS 上会跳过几个只有 Windows 才有的检查，例如系统自带 OCR 和 `.bat` 启动器），本地 Windows 全绿；GitHub Actions 在 `windows-latest` 与 `macos-latest`（Apple Silicon）上各跑一遍 pytest + `init` / `demo seed` / `run --demo --dry-run` / `doctor`，见 [.github/workflows/tests.yml](.github/workflows/tests.yml)。
 
 ## 用 GitHub Desktop 维护
 
@@ -271,6 +271,16 @@ bash scripts/tools/install-bundled-tools-mac.sh feishu    # 飞书（按 CPU 自
 
 - **QQ**：1411574209（加好友请说明来意）
 - **GitHub Issues**：<https://github.com/Merziller/intel-bureau/issues>（装不上、报错、功能建议都可以在这里提，附上日志更容易定位）
+
+## v2.2 升级（CLI 自动探测、模型列表实时拉取、研究区解耦与内置新手教程）
+
+完整变更历史见 [CHANGELOG.md](CHANGELOG.md)。
+
+- **Cherry Studio / 全局 CLI 自动探测与调用修复**：新增通用动态路径探测模块 `bureau/llm/cli_detect.py` 与 `GET /api/config/llm/detect-cli`，自动扫描 `PATH`、Cherry Studio 工具链（`%APPDATA%\CherryStudio\Toolchain\mise\installs\` 最高版本优先于 `shims`，自动忽略 `.old` 备份）、`npm` 及常见用户目录；保留默认命令名 `codex` / `agy` 时后端自动回落至探测到的真实可执行文件。修复 `agy 1.5.x` 参数顺序（`--output-format json` 前置 + `-p=<prompt>`）以及 `codex` JSONL 非致命 warning 容错。
+- **OpenAI 兼容接口实时拉取 `/models` 筛选**：新增 `POST /api/config/llm/models`（自动复用已保存掩码密钥、10 秒超时、回环地址自动绕过代理劫持、自动回退 `/v1/models`、兼容 `{data}` / `{models}` / 顶层数组格式，异常信息绝不泄露明文 Key）；前端「智能体」页提供一键「拉取模型列表」、关键词搜索筛选与下拉选择，同时保留手动输入框以兼容关闭 `/models` 的中转站。
+- **专题研究区解除 DeepSeek 误导并内置 GitHub Token 获取教程**：默认搜索模式 `follow_llm` 直接跟随上方主模型（支持 Magpie / OpenAI / Anthropic / Claude / Codex / AGY），明确解耦 DeepSeek 依赖；仅在显式选择 `deepseek` 时展开独立 DeepSeek Key 输入；内置 Fine-grained 与 Classic 两种零高危写权限 GitHub Token 获取步骤指引，一键将限额从 60 次/小时提升至 5000 次/小时。
+- **内置 6 大板块赛博风新手使用教程 + 离线文档同步**：大屏侧栏与顶栏新增 `/guide`「新手使用教程」视图（左侧粘性目录 TOC、全词即时搜索、步骤折叠与一键直达各配置页），并与根目录 [新手使用说明.md](新手使用说明.md) 及 [新手使用说明.html](新手使用说明.html) 同步更新至 v2.2。
+- **双仓同步保护加固**：`scripts/sync-to-live.ps1` 优化根级排除逻辑（按完整路径排除根 `data/`，不误伤 `web/src/mock/data`）并支持共享只读打开校验运行期 SQLite 哈希，确保生产库零改动。
 
 ## v2.1 深度升级（涉密四闸隔离与跨进程契约）
 

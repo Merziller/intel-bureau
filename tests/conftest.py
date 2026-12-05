@@ -60,8 +60,9 @@ def app(paths: Paths):
 
 @pytest.fixture
 def demo_app(app):
-    """写入小规模演示数据的应用上下文。"""
+    """写入小规模演示数据的应用上下文（固定离线规则，避免被宿主机运行中的本机网关干扰）。"""
     from bureau.demo import seed_demo
 
+    app.config.update_settings({"llm": {"provider": "offline"}})
     seed_demo(app, scale=0.35)
     return app
