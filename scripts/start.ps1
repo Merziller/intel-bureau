@@ -23,7 +23,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-Set-Location $Root
+Set-Location -LiteralPath $Root
 
 # 同步 Windows 注册表最新用户/系统 PATH（免重启电脑即可识别新迁移或新装的 codex / agy / claude 等 CLI）
 function Sync-RegistryPath {
@@ -54,7 +54,9 @@ function Sync-RegistryPath {
 }
 Sync-RegistryPath
 
+$VenvPyw = Join-Path $Root '.venv\Scripts\pythonw.exe'
 $VenvPy = Join-Path $Root '.venv\Scripts\python.exe'
+$ServerPy = if (Test-Path -LiteralPath $VenvPyw) { $VenvPyw } else { $VenvPy }
 $Url = "http://127.0.0.1:$Port"
 $DataDir = if ($env:BUREAU_DATA_DIR) { $env:BUREAU_DATA_DIR } else { Join-Path $Root 'data' }
 $LogDir = Join-Path $DataDir 'logs'
@@ -65,8 +67,26 @@ $ServerErr = Join-Path $LogDir 'server-console.err.log'
 
 function Test-Bureau {
     try {
-        $r = Invoke-RestMethod -Uri "$Url/api/health" -TimeoutSec 2
-        return [bool]$r.ok
+        # 直连绕过系统代理，防止代理劫持 127.0.0.1 导致误判
+        $req = [System.Net.HttpWebRequest]::Create("$Url/api/health")
+        $req.Method = 'GET'
+        $req.Proxy = $null
+        $req.Timeout = 2000
+        $req.ReadWriteTimeout = 2000
+        $req.Accept = 'application/json'
+        $resp = $req.GetResponse()
+        try {
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            try {
+                $body = $sr.ReadToEnd()
+                $r = $body | ConvertFrom-Json
+                return [bool]$r.ok
+            } finally {
+                $sr.Dispose()
+            }
+        } finally {
+            $resp.Close()
+        }
     } catch {
         return $false
     }
@@ -117,12 +137,12 @@ function Find-Browser {
         (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe'),
         (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe')
     )
-    return $c | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    return $c | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 }
 
 # ======================================================================== 旧的控制台方式
 if (-not $Gui) {
-    if (-not (Test-Path $VenvPy)) {
+    if (-not (Test-Path -LiteralPath $VenvPy)) {
         throw '还没有安装。请先运行：powershell -ExecutionPolicy Bypass -File scripts\setup.ps1'
     }
     function Open-Dashboard {
@@ -198,11 +218,112 @@ function Stop-ServerTree([int]$id) {
     & taskkill.exe /PID $id /T /F 2>&1 | Out-Null
 }
 
+function Start-ServerNoWindow([string]$ExePath, [string[]]$ArgItems, [string]$WorkDir, [string]$OutFile, [string]$ErrFile) {
+    if (-not ('BureauWin32Spawn' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public static class BureauWin32Spawn {
+    private const uint DETACHED_PROCESS = 0x00000008;
+    private const uint CREATE_NO_WINDOW = 0x08000000;
+    private const int STARTF_USESHOWWINDOW = 0x00000001;
+    private const int STARTF_USESTDHANDLES = 0x00000100;
+    private const short SW_HIDE = 0;
+    private const uint GENERIC_READ = 0x80000000;
+    private const uint GENERIC_WRITE = 0x40000000;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint FILE_SHARE_DELETE = 0x00000004;
+    private const uint CREATE_ALWAYS = 2;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public int bInheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO {
+        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        public int dwX; public int dwY; public int dwXSize; public int dwYSize;
+        public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute;
+        public int dwFlags; public short wShowWindow; public short cbReserved2;
+        public IntPtr lpReserved2; public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION {
+        public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(string name, uint access, uint share, ref SECURITY_ATTRIBUTES sa, uint disp, uint attr, IntPtr tmpl);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr h);
+
+    public static Process Launch(string exePath, string cmdLine, string workDir, string outPath, string errPath, bool isGuiExe) {
+        var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = 1 };
+        IntPtr hNul = CreateFileW("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ref sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr hOut = CreateFileW(outPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, ref sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr hErr = CreateFileW(errPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, ref sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        try {
+            var si = new STARTUPINFO();
+            si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            bool inherit = false;
+            if (hOut != INVALID_HANDLE_VALUE && hErr != INVALID_HANDLE_VALUE) {
+                si.dwFlags |= STARTF_USESTDHANDLES;
+                si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : IntPtr.Zero;
+                si.hStdOutput = hOut;
+                si.hStdError = hErr;
+                inherit = true;
+            }
+            uint flags = isGuiExe ? CREATE_NO_WINDOW : DETACHED_PROCESS;
+            PROCESS_INFORMATION pi;
+            if (!CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, inherit, flags, IntPtr.Zero, workDir, ref si, out pi)) {
+                if (!CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, inherit, CREATE_NO_WINDOW, IntPtr.Zero, workDir, ref si, out pi)) {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                }
+            }
+            int pid = pi.dwProcessId;
+            Process p = Process.GetProcessById(pid);
+            IntPtr _ = p.Handle;
+            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            return p;
+        } finally {
+            if (hNul != IntPtr.Zero && hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+            if (hOut != IntPtr.Zero && hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut);
+            if (hErr != IntPtr.Zero && hErr != INVALID_HANDLE_VALUE) CloseHandle(hErr);
+        }
+    }
+}
+'@
+    }
+    $quotedArgs = ($ArgItems | ForEach-Object {
+        if ($_ -match '\s|"') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' '
+    $cmdLine = '"' + $ExePath + '" ' + $quotedArgs
+    $isGui = $ExePath.EndsWith('pythonw.exe', [System.StringComparison]::OrdinalIgnoreCase)
+    return [BureauWin32Spawn]::Launch($ExePath, $cmdLine, $WorkDir, $OutFile, $ErrFile, $isGui)
+}
+
 function Invoke-Gui {
     Write-Log "启动 Port=$Port NoBrowser=$($NoBrowser.IsPresent)"
-    if (-not (Test-Path $VenvPy)) {
+    if (-not (Test-Path -LiteralPath $ServerPy)) {
         $fr = Join-Path $PSScriptRoot 'first-run.ps1'
-        if (Test-Path $fr) {
+        if (Test-Path -LiteralPath $fr) {
             Write-Log '还没安装，转到一键安装'
             Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fr`"")
             return
@@ -232,10 +353,8 @@ function Invoke-Gui {
     $serveArgs = @('-X', 'utf8', '-m', 'bureau', 'serve', '--port', "$Port")
     # 所有大屏页面都关闭、且没有任务在运行，持续 IdleSeconds 秒后服务自己退出（判断在服务里做，不依赖浏览器窗口）
     if (-not $NoBrowser) { $serveArgs += @('--exit-when-idle', "$IdleSeconds") }
-    $proc = Start-Process -FilePath $VenvPy -ArgumentList $serveArgs `
-        -WorkingDirectory $Root -WindowStyle Hidden -RedirectStandardOutput $ServerOut -RedirectStandardError $ServerErr -PassThru
-    $null = $proc.Handle                                       # 先取句柄，否则进程退出后 ExitCode 读出来是空的
-    Write-Log "服务进程已启动 pid=$($proc.Id)"
+    $proc = Start-ServerNoWindow -ExePath $ServerPy -ArgItems $serveArgs -WorkDir $Root -OutFile $ServerOut -ErrFile $ServerErr
+    Write-Log "服务进程已启动 exe=$([System.IO.Path]::GetFileName($ServerPy)) pid=$($proc.Id)"
 
     $ready = $false
     for ($i = 0; $i -lt 180; $i++) {                          # 最多等 90 秒（冷启动、杀毒软件扫描时会慢）

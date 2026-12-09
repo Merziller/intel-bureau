@@ -14,6 +14,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import random
 import re
 import time
@@ -26,7 +27,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from bureau.core.store.base import jdump, jload
-from bureau.core.store.links import NOT_CONFIDENTIAL_SQL, _pick_better_title, url_hash
+from bureau.core.store.links import NOT_CONFIDENTIAL_SQL, _is_placeholder_title, _pick_better_title, url_hash
 from bureau.core.timeutil import iso, now, parse_iso
 from bureau.integrations.htmltext import extract_all_anchors, html_to_markdown
 from bureau.integrations.netsafe import FetchError, UnsafeURLError, check_url_static, safe_get
@@ -215,6 +216,83 @@ _HOP_PRIORITY: dict[str, int] = {
 
 # 过滤公众号模板自带的无关微信静态/官方页链
 _WECHAT_SELF_NOISE_PATHS = ("/mp/homepage", "/mp/profile_ext", "/mp/qrcode", "/s/error")
+
+# 零 LLM 聊天噪声标题清洗规则
+_CHAT_PREFIX_RE = re.compile(
+    r"^(?:\s*(?:(?:\[|【)(?:链接|转发|引用|分享|网页|小程序|资源|推荐)(?:\]|】)|"
+    r"(?:链接|网址|地址|分享|推荐|转|转发|来源|附|下载|原链|直达)\s*[:：]|"
+    r"RT\s*@[\w.-]+\s*[:：]?|@[^\s:：]{1,24}\s+|\d+[.、)）]\s*))+" ,
+    re.I,
+)
+_INLINE_URL_RE = re.compile(r"https?://\S+", re.I)
+_INLINE_QUARK_TOK_RE = re.compile(r"/~[A-Za-z0-9]{6,24}~:/?")
+_TRAILING_CODE_NOISE_RE = re.compile(
+    r"(?:[\s，,。；;|｜]*(?:提取码|访问码|密码|分享码|口令|pwd|code)\s*[:：=＝]?\s*[A-Za-z0-9]{3,10})\s*$",
+    re.I,
+)
+_WEAK_CHAT_OPENER_RE = re.compile(
+    r"^(?:大家看下|刚看到的|分享一个|发个链接|推荐一个|转一个|看下这个|点这里|点击查看|戳这里)[!！。.~～\s]*$",
+    re.I,
+)
+_NETDISK_PROV_LABELS: dict[str, str] = {
+    "quark": "夸克网盘",
+    "baidu": "百度网盘",
+    "uc": "UC 网盘",
+    "xunlei": "迅雷云盘",
+    "aliyun": "阿里云盘",
+    "alipan": "阿里云盘",
+    "caiyun": "移动云盘",
+    "123pan": "123 云盘",
+    "lanzou": "蓝奏云",
+    "tianyi": "天翼云盘",
+    "115": "115 网盘",
+    "google_drive": "Google Drive",
+    "guangya": "光鸭云盘",
+    "wukong": "悟空网盘",
+    "pikpak": "PikPak",
+    "other_netdisk": "网盘",
+}
+
+
+def clean_noisy_title(raw_title: str, *, host: str = "", norm_url: str = "") -> str:
+    """纯规则清理原始聊天截断噪声标题（剥离前缀、裸 URL、口令与提取码尾巴）。"""
+    t = " ".join(str(raw_title or "").replace("\r", " ").replace("\n", " ").split()).strip()
+    if not t:
+        return ""
+    t = _INLINE_URL_RE.sub(" ", t)
+    t = _INLINE_QUARK_TOK_RE.sub(" ", t)
+    t = _CHAT_PREFIX_RE.sub("", t).strip()
+    t = _TRAILING_CODE_NOISE_RE.sub("", t).strip()
+    t = re.sub(r"[\s|｜\-—:：/]+$", "", t).strip()
+    t = re.sub(r"^[\s|｜\-—:：/]+", "", t).strip()
+    t = " ".join(t.split()).strip()
+    if t and (t.endswith("...") or t.endswith("…")):
+        trimmed = t.rstrip(".…").strip()
+        if len(trimmed) >= 6:
+            t = trimmed
+    if not t or _WEAK_CHAT_OPENER_RE.match(t):
+        return ""
+    if _is_placeholder_title(t, host, norm_url):
+        return ""
+    return t[:120]
+
+
+def _is_weak_or_noisy_title(title: str, *, host: str = "", norm_url: str = "") -> bool:
+    """判断现有标题是否为占位标题、聊天截断噪声、含裸 URL 或过短标题。"""
+    t = (title or "").strip()
+    if not t or len(t) < 2:
+        return True
+    if _is_placeholder_title(t, host, norm_url):
+        return True
+    if _INLINE_URL_RE.search(t) or _INLINE_QUARK_TOK_RE.search(t):
+        return True
+    if _CHAT_PREFIX_RE.match(t) or _WEAK_CHAT_OPENER_RE.match(t):
+        return True
+    if t.endswith("...") or t.endswith("…"):
+        return True
+    if t in _LOGIN_TITLES:
+        return True
+    return False
 
 
 # ---------------------------------------------------------------- 版权严控与来源声明
@@ -712,18 +790,33 @@ def _update_enriched_link(
         if row is None:
             return None
 
-        new_title = str(row.get("title") or "")
+        raw_old_title = str(row.get("title") or "")
+        row_host = str(row.get("host") or "")
+        row_nurl = str(row.get("norm_url") or "")
+        new_title = raw_old_title
         if title:
-            new_title = _pick_better_title(
-                new_title,
-                title,
-                host=str(row.get("host") or ""),
-                norm_url=str(row.get("norm_url") or ""),
-            )
-            # 若原标题为纯仓库/默认标题而新标题更具体（如公众号标题），直接采纳新非占位标题
-            if new_title == str(row.get("title") or "") and str(row.get("kind") or "") in ("wechat_article", "x", "web", "tool_site", "tech_site", "pan_search", "tg_channel", "doc", "video"):
-                if len(title.strip()) >= 4 and title.strip() not in _LOGIN_TITLES:
-                    new_title = title.strip()
+            cand_title = str(title).strip()
+            if cand_title and cand_title not in _LOGIN_TITLES:
+                if _is_weak_or_noisy_title(new_title, host=row_host, norm_url=row_nurl):
+                    new_title = cand_title
+                else:
+                    new_title = _pick_better_title(
+                        new_title,
+                        cand_title,
+                        host=row_host,
+                        norm_url=row_nurl,
+                    )
+                    # 若原标题为纯仓库/默认标题而新标题更具体（如公众号标题），直接采纳新非占位标题
+                    if new_title == raw_old_title and str(row.get("kind") or "") in (
+                        "wechat_article", "x", "web", "tool_site", "tech_site",
+                        "pan_search", "tg_channel", "doc", "video", "netdisk",
+                    ):
+                        if len(cand_title) >= 4 and not _is_placeholder_title(cand_title, row_host, row_nurl):
+                            new_title = cand_title
+        elif _is_weak_or_noisy_title(new_title, host=row_host, norm_url=row_nurl):
+            cleaned_self = clean_noisy_title(new_title, host=row_host, norm_url=row_nurl)
+            if cleaned_self:
+                new_title = cleaned_self
 
         new_summary = str(row.get("summary_cn") or "")
         if summary_cn is not None and str(summary_cn).strip():
@@ -1722,6 +1815,59 @@ async def _enrich_site_l1(
     }
 
 
+def _enrich_netdisk_l1(store: Any, cfg: Any, link: dict[str, Any]) -> dict[str, Any]:
+    """零联网本地网盘 L1 标题清洗与规则摘要补齐（严禁对外请求网盘页面）。"""
+    del cfg
+    link_id = int(link["id"])
+    raw_title = str(link.get("title") or "")
+    host = str(link.get("host") or "")
+    norm_url = str(link.get("norm_url") or "")
+    ctx_snippet = str(link.get("latest_context") or "").strip()
+    prov = str(link.get("provider") or "").strip().lower()
+    prov_label = _NETDISK_PROV_LABELS.get(prov, prov or "网盘")
+
+    cleaned_title = clean_noisy_title(raw_title, host=host, norm_url=norm_url)
+    cleaned_ctx = clean_noisy_title(ctx_snippet, host=host, norm_url=norm_url)
+    best_title = cleaned_title
+    if not best_title and cleaned_ctx:
+        best_title = cleaned_ctx[:48]
+    if not best_title:
+        best_title = raw_title or f"{prov_label}分享资源"
+
+    cur_summary = str(link.get("summary_cn") or "").strip()
+    fallback_summary: str | None = None
+    if not cur_summary:
+        if cleaned_ctx and cleaned_ctx != best_title:
+            fallback_summary = cleaned_ctx[:140]
+        else:
+            src_g = str(link.get("source_group") or "").strip()
+            has_code = "（含提取码）" if str(link.get("passcode") or "").strip() else ""
+            if src_g:
+                fallback_summary = f"来自「{src_g}」分享的{prov_label}资料{has_code}"
+            else:
+                fallback_summary = f"公开收集的{prov_label}资料{has_code}"
+
+    updated = _update_enriched_link(
+        store,
+        link_id,
+        title=best_title if best_title != raw_title else None,
+        summary_cn=fallback_summary,
+        enrich_status="metadata_only",
+        enrich_tier=1,
+        retry_count=0,
+        clear_next_retry=True,
+    )
+    return {
+        "ok": True,
+        "skipped": False,
+        "reason": None,
+        "item": updated,
+        "warnings": [],
+        "ai_candidate": None,
+        "children_ids": [],
+    }
+
+
 # ---------------------------------------------------------------- Tier 3 分级按需免费 LLM 批提炼
 
 _TIER3_SYSTEM_PROMPT = (
@@ -1835,6 +1981,7 @@ def _apply_ai_item_result(store: Any, cand: dict[str, Any], entry: dict[str, Any
         link_id,
         summary_cn=summary_cn or None,
         meta_patch=meta_patch or None,
+        enrich_status="done",
         enrich_tier=3,
     )
     return article_card, site_profile
@@ -2087,41 +2234,173 @@ async def enrich_single_link(
     }
 
 
+def _build_ai_candidate_from_existing(link: dict[str, Any]) -> dict[str, Any] | None:
+    """为已完成 L1（metadata_only）的链接直接复用已有元数据构造 Tier 3 免费 LLM 候选，无需重复联网。"""
+    link_id = int(link["id"])
+    kind = str(link.get("kind") or "web").strip().lower()
+    title = str(link.get("title") or "").strip()
+    url = str(link.get("final_url") or link.get("norm_url") or "").strip()
+    meta = _extract_meta(link)
+    if kind == "github":
+        if str(link.get("license_grade") or "").lower() not in ("green", "unknown", "pending_verify"):
+            return None
+        desc = str(meta.get("raw_description") or link.get("summary_cn") or "").strip()
+        if not desc and not title:
+            return None
+        return {
+            "link_id": link_id,
+            "kind": "github",
+            "title": title or url,
+            "url": url,
+            "excerpt": f"Stars: {meta.get('stars')}, 语言: {meta.get('language')}\n简介: {desc}",
+        }
+    if kind == "wechat_article":
+        excerpt = str(meta.get("body_excerpt") or link.get("summary_cn") or title).strip()
+        return {
+            "link_id": link_id,
+            "kind": "wechat_article",
+            "title": title or url,
+            "url": url,
+            "excerpt": f"公众号：{meta.get('account') or ''}\n标题：{title}\n内容：{excerpt[:1600]}",
+        }
+    if kind == "x":
+        excerpt = str(meta.get("body_excerpt") or link.get("summary_cn") or title).strip()
+        return {
+            "link_id": link_id,
+            "kind": "x",
+            "title": title or url,
+            "url": url,
+            "excerpt": f"作者：@{meta.get('screen_name') or ''}\n内容：{excerpt[:1600]}",
+        }
+    if kind == "netdisk":
+        prov = str(link.get("provider") or "网盘")
+        ctx_snip = str(link.get("latest_context") or link.get("summary_cn") or "").strip()
+        if not ctx_snip and _is_placeholder_title(title, str(link.get("host") or ""), url):
+            return None
+        return {
+            "link_id": link_id,
+            "kind": "netdisk",
+            "title": title or url,
+            "url": url,
+            "excerpt": f"网盘平台：{prov}\n标题：{title}\n上下文：{ctx_snip[:600]}",
+        }
+    excerpt = str(meta.get("body_excerpt") or link.get("summary_cn") or title).strip()
+    return {
+        "link_id": link_id,
+        "kind": kind,
+        "site_category": str(meta.get("site_category") or link.get("sub_kind") or "media_portal"),
+        "title": title or url,
+        "url": url,
+        "excerpt": f"标题：{title}\n内容：{excerpt[:1200]}",
+    }
+
+
+def _format_batch_detail(
+    *,
+    mode: str,
+    processed: int,
+    metadata_enriched: int,
+    ai_enriched: int,
+    ai_skipped_reason: str | None,
+) -> str:
+    if processed == 0:
+        return "当前没有待补全的公开链接"
+    if mode == "metadata_only":
+        return f"已完成 {metadata_enriched} 条链接的标题与元数据补全（仅零成本元数据模式，未调用大模型）"
+    if ai_enriched > 0:
+        if metadata_enriched == 0:
+            return f"已复用已有标题元数据，为 {ai_enriched} 条链接生成免费中文简介"
+        return f"已完成 {metadata_enriched} 条标题与元数据补全，其中 {ai_enriched} 条已由免费模型生成中文简介"
+    if ai_skipped_reason == "paid_model_blocked":
+        return (
+            f"已完成 {metadata_enriched} 条标题与元数据补全；已拦截付费云端模型（零付费守护），"
+            "如需 AI 生成中文简介请切换免费模型（Codex CLI / Ollama / 本地免费号池）"
+        )
+    if ai_skipped_reason == "offline_only":
+        return f"已完成 {metadata_enriched} 条标题与元数据补全；当前未启用免费大模型，已保存真实标题与开源协议"
+    if ai_skipped_reason == "daily_budget_exhausted":
+        return f"已完成 {metadata_enriched} 条标题与元数据补全；今日免费 AI 简介配额已用完，明日自动恢复"
+    if ai_skipped_reason and str(ai_skipped_reason).startswith("llm_error:"):
+        return f"已完成 {metadata_enriched} 条标题与元数据补全；免费模型暂时不可用，已降级保存基础元数据"
+    return f"已完成 {metadata_enriched} 条链接的标题与元数据补全"
+
+
+def _can_run_free_ai_batch(store: Any, cfg: Any, *, llm_fn: Any = None) -> bool:
+    """判定当前配置与日预算是否支持在 auto 模式下运行免费白名单 AI 中文简介补全。"""
+    max_items = max(0, int(_enrich_cfg(cfg, "max_ai_items_per_day", DEFAULT_MAX_AI_ITEMS_PER_DAY)))
+    max_tokens = max(0, int(_enrich_cfg(cfg, "max_tokens_per_day", DEFAULT_MAX_TOKENS_PER_DAY)))
+    budget = _get_ai_daily_budget(store)
+    if budget["items"] >= max_items or budget["tokens"] >= max_tokens:
+        return False
+    try:
+        resolved = resolve_llm_for_mode(cfg, mode="auto_batch")
+    except PaidModelBlockedError:
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+    if resolved.provider_name == "offline" and llm_fn is None:
+        return False
+    return True
+
+
 async def enrich_batch(
     store: Any,
     cfg: Any,
     *,
     limit: int = 20,
+    mode: str = "auto",
     http_client: Any = None,
     llm_fn: Any = None,
 ) -> dict[str, Any]:
-    """批量异步增强公开链接（严格涉密禁网 + 公众号限流熔断 + 2-hop 挖链 + 免费白名单批合并提炼）。"""
+    """批量异步增强公开链接（支持 auto / metadata_only / llm；严守涉密禁网与免费白名单红线）。"""
     lim = max(1, min(int(limit or 20), 200))
+    eff_mode = str(mode or "auto").strip().lower()
+    if eff_mode not in ("auto", "metadata_only", "llm"):
+        raise ValueError(f"mode 必须是 auto / metadata_only / llm，收到：{mode!r}")
+
     tz = getattr(store, "tz", "Asia/Shanghai") or "Asia/Shanghai"
     now_str = iso(now(tz), tz) or store.now_iso()
+    can_run_free_ai = (eff_mode != "metadata_only") and _can_run_free_ai_batch(store, cfg, llm_fn=llm_fn)
 
     # 候选查询直接内嵌 NOT_CONFIDENTIAL_SQL，涉密链接一步不入队
+    if eff_mode == "llm":
+        status_cond = (
+            "(l.enrich_status IN ('metadata_only', 'pending', 'rate_limited', 'retry') "
+            "OR (l.enrich_status = 'done' AND COALESCE(l.enrich_tier, 0) < 3 AND TRIM(COALESCE(l.summary_cn, '')) = ''))"
+        )
+    elif eff_mode == "auto" and can_run_free_ai:
+        status_cond = (
+            "(l.enrich_status IN ('pending', 'rate_limited', 'retry') "
+            "OR (l.enrich_status = 'metadata_only' AND (l.kind <> 'netdisk' OR TRIM(COALESCE(l.summary_cn, '')) = '')) "
+            "OR (l.enrich_status = 'done' AND COALESCE(l.enrich_tier, 0) < 3 AND TRIM(COALESCE(l.summary_cn, '')) = ''))"
+        )
+    else:
+        status_cond = "l.enrich_status IN ('pending', 'rate_limited', 'retry')"
+
     rows = store.db.query(
-        f"SELECT l.id, l.kind FROM extracted_links l "
-        "WHERE l.kind NOT IN ('netdisk', 'noise', 'manual_lead') "
+        f"SELECT l.id, l.kind, l.enrich_status, l.enrich_tier FROM extracted_links l "
+        "WHERE l.kind NOT IN ('noise', 'manual_lead') "
         "AND l.risk_flag <> 'blocked' "
-        "AND l.enrich_status IN ('pending', 'rate_limited', 'retry') "
+        f"AND {status_cond} "
         "AND (l.next_retry_at IS NULL OR l.next_retry_at <= ?) "
         f"AND ({NOT_CONFIDENTIAL_SQL}) "
         "ORDER BY "
-        "CASE l.kind WHEN 'github' THEN 1 WHEN 'x' THEN 2 WHEN 'wechat_article' THEN 3 ELSE 4 END ASC, "
+        "CASE WHEN l.enrich_status IN ('pending', 'rate_limited', 'retry') THEN 0 ELSE 1 END ASC, "
+        "CASE l.kind WHEN 'github' THEN 1 WHEN 'x' THEN 2 WHEN 'wechat_article' THEN 3 WHEN 'netdisk' THEN 5 ELSE 4 END ASC, "
         "l.mention_count DESC, l.last_seen_at DESC, l.id ASC LIMIT ?",
         (now_str, lim),
     )
 
     processed = 0
     enriched = 0
+    metadata_enriched = 0
     skipped = 0
     failed = 0
     children_discovered = 0
     ai_candidates: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
     enriched_ids: list[int] = []
+    l1_candidate_ids: set[int] = set()
     wechat_fetched_in_batch = 0
 
     for r in rows:
@@ -2136,6 +2415,38 @@ async def enrich_batch(
             continue
 
         kind = str(link.get("kind") or "web").strip().lower()
+        cur_status = str(link.get("enrich_status") or "pending").strip().lower()
+        cur_tier = int(link.get("enrich_tier") or 0)
+
+        # mode="auto"/"llm" 且该条已完成 L1（metadata_only / tier>=1）：复用已有元数据直接进免费 LLM 批，不重复外联
+        if eff_mode in ("auto", "llm") and (cur_status == "metadata_only" or (cur_status == "done" and cur_tier >= 1)):
+            cand = _build_ai_candidate_from_existing(link)
+            if cand is not None:
+                ai_candidates.append(cand)
+                enriched += 1
+                enriched_ids.append(lid)
+                results.append({
+                    "link_id": lid,
+                    "kind": kind,
+                    "ok": True,
+                    "skipped": False,
+                    "reason": "reused_l1_metadata",
+                    "children_created": 0,
+                    "warnings": [],
+                })
+            else:
+                skipped += 1
+                results.append({
+                    "link_id": lid,
+                    "kind": kind,
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "no_ai_candidate",
+                    "children_created": 0,
+                    "warnings": [],
+                })
+            continue
+
         if kind == "github":
             l1 = await _enrich_github_l1(store, cfg, link, http_client=http_client)
         elif kind == "wechat_article":
@@ -2151,15 +2462,19 @@ async def enrich_batch(
                 wechat_fetched_in_batch += 1
         elif kind == "x":
             l1 = await _enrich_x_l1(store, cfg, link, http_client=http_client)
+        elif kind == "netdisk":
+            l1 = _enrich_netdisk_l1(store, cfg, link)
         else:
             l1 = await _enrich_site_l1(store, cfg, link, http_client=http_client)
 
         if l1.get("ok"):
             enriched += 1
+            metadata_enriched += 1
             enriched_ids.append(lid)
             children_discovered += len(l1.get("children_ids") or [])
             if l1.get("ai_candidate"):
                 ai_candidates.append(l1["ai_candidate"])
+                l1_candidate_ids.add(lid)
         elif l1.get("skipped"):
             skipped += 1
         else:
@@ -2175,30 +2490,127 @@ async def enrich_batch(
             "warnings": list(l1.get("warnings") or []),
         })
 
-    # Tier 3 批合并免费 LLM 提炼（严格 auto_batch 零付费硬闸 + 日上限）
-    ai_info = await _run_tier3_ai_batch(
-        store,
-        cfg,
-        ai_candidates,
-        user_explicit=False,
-        llm_fn=llm_fn,
+    # Tier 3 批合并免费 LLM 提炼（metadata_only 模式跳过 LLM；auto / llm 严格走 auto_batch 零付费硬闸）
+    if eff_mode == "metadata_only":
+        ai_info: dict[str, Any] = {
+            "ai_enriched": 0,
+            "tokens_used": 0,
+            "blocked_paid": 0,
+            "skipped_reason": "metadata_only",
+            "estimated_cost_note": "仅零成本元数据模式（¥0，不调用大模型）",
+            "by_id": {},
+        }
+    else:
+        ai_info = await _run_tier3_ai_batch(
+            store,
+            cfg,
+            ai_candidates,
+            user_explicit=False,
+            llm_fn=llm_fn,
+        )
+
+    # 未走免费 LLM 的 L1 候选条目落明确状态 metadata_only，绝不卡死在 pending，也便于后续 mode="llm" 补中文简介
+    ai_done_ids = set(int(k) for k in (ai_info.get("by_id") or {}).keys())
+    for lid in l1_candidate_ids:
+        if lid not in ai_done_ids:
+            _update_enriched_link(store, lid, enrich_status="metadata_only")
+
+    ai_enriched = int(ai_info.get("ai_enriched") or 0)
+    ai_skipped_reason = ai_info.get("skipped_reason")
+    detail = _format_batch_detail(
+        mode=eff_mode,
+        processed=processed,
+        metadata_enriched=metadata_enriched,
+        ai_enriched=ai_enriched,
+        ai_skipped_reason=ai_skipped_reason,
     )
 
     items = [it for lid in enriched_ids if (it := store.get_link(lid, public_only=True)) is not None]
     return {
         "ok": True,
+        "mode": eff_mode,
         "processed": processed,
         "enriched": enriched,
+        "metadata_enriched": metadata_enriched,
+        "llm_enriched": ai_enriched,
+        "ai_enriched": ai_enriched,
         "skipped": skipped,
         "failed": failed,
         "blocked_paid": int(ai_info.get("blocked_paid") or 0),
         "tokens_used": int(ai_info.get("tokens_used") or 0),
         "children_discovered": children_discovered,
-        "ai_enriched": int(ai_info.get("ai_enriched") or 0),
-        "ai_skipped_reason": ai_info.get("skipped_reason"),
+        "ai_skipped_reason": ai_skipped_reason,
+        "detail": detail,
         "items": items,
         "results": results,
     }
+
+
+def schedule_lightweight_l1_enrich(
+    ctx: Any,
+    *,
+    limit: int | None = None,
+    reason: str = "post_collect",
+    force: bool = False,
+    http_client: Any = None,
+) -> asyncio.Task[Any] | None:
+    """在每日采集或手动补扫结束后，非阻塞调度小批量零 LLM 的 L1 标题与元数据补齐（带开关/限额/防重入保护）。"""
+    if not force and os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    if not bool(_enrich_cfg(ctx, "enabled", True)):
+        return None
+    if not force and not bool(_enrich_cfg(ctx, "auto_l1_on_ingest", True)):
+        return None
+
+    raw_lim = limit if limit is not None else _enrich_cfg(ctx, "auto_l1_batch_limit", 10)
+    try:
+        batch_limit = max(0, min(int(raw_lim), 30))
+    except (TypeError, ValueError):
+        batch_limit = 10
+    if batch_limit <= 0:
+        return None
+
+    existing = getattr(ctx, "_auto_l1_enrich_task", None)
+    if isinstance(existing, asyncio.Task) and not existing.done():
+        return existing
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+    async def _runner() -> dict[str, Any] | None:
+        try:
+            res = await asyncio.wait_for(
+                enrich_batch(
+                    ctx.store,
+                    ctx,
+                    limit=batch_limit,
+                    mode="metadata_only",
+                    http_client=http_client,
+                ),
+                timeout=25.0,
+            )
+            if res.get("enriched"):
+                log.info(
+                    "轻量 L1 自动补齐完成（%s）：处理 %d 条，补全 %d 条",
+                    reason,
+                    res.get("processed", 0),
+                    res.get("enriched", 0),
+                )
+            return res
+        except asyncio.TimeoutError:
+            log.info("轻量 L1 自动补齐（%s）达到 25s 保护上限，已安全收尾", reason)
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("轻量 L1 自动补齐（%s）异常已忽略：%s", reason, exc)
+            return None
+
+    task = loop.create_task(_runner(), name=f"link-l1-{reason}")
+    setattr(ctx, "_auto_l1_enrich_task", task)
+    return task
 
 
 __all__ = [
@@ -2209,6 +2621,8 @@ __all__ = [
     "build_license_notice_txt",
     "classify_github_license",
     "classify_site_category",
+    "clean_noisy_title",
     "enrich_batch",
     "enrich_single_link",
+    "schedule_lightweight_l1_enrich",
 ]

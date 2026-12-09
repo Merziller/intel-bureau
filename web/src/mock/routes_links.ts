@@ -9,6 +9,7 @@ import type {
   LinkMentionDTO,
   LinksCountsDTO,
   LinksExportFormat,
+  LinksGroupStatsDTO,
   PanCoreRelayedItem,
   PanExtendedCheckedItem,
   PanImportSearchSourceItem,
@@ -19,6 +20,7 @@ import type {
   VaultTrackOption,
   WindowBackfillJobDTO,
 } from '@/api/types'
+import { deepMerge } from '@/api/settingsPaths'
 import { groupById, groupKey, WHITELIST } from './data/groups'
 import { clone, err, ok, type Route } from './routes'
 import { S } from './state'
@@ -1334,10 +1336,108 @@ function isPublicVisible(link: VaultLinkDTO): boolean {
   return !isLinkConfidential(link)
 }
 
+function getUnauthorizedGroupNames(link: VaultLinkDTO): string[] {
+  const names: string[] = []
+  for (const m of link.mentions ?? []) {
+    if (m.confidential) continue
+    const g = groupState(m.group_key)
+    if (g && !g.confidential && !g.export_safe) {
+      const nm = g.group_name || m.group_name || m.group_key || ''
+      if (nm && !names.includes(nm)) names.push(nm)
+    }
+  }
+  return names
+}
+
+function computeChildNetdiskCount(link: VaultLinkDTO): number {
+  const seen = new Set<string>()
+  for (const ch of link.child_links ?? []) {
+    if (ch.kind === 'netdisk') seen.add(ch.norm_url || String(ch.id))
+  }
+  for (const other of MOCK_LINKS) {
+    if (other.parent_link_id === link.id && other.kind === 'netdisk' && !isLinkConfidential(other)) {
+      seen.add(other.norm_url || String(other.id))
+    }
+  }
+  return seen.size
+}
+
 function enrichExportFlag(link: VaultLinkDTO): VaultLinkDTO {
+  const safe = isLinkExportable(link)
+  const sg = link.source_group || link.mentions?.[0]?.group_name || ''
   return {
     ...clone(link),
-    exportable: isLinkExportable(link),
+    exportable: safe,
+    export_safe: safe,
+    source_group: sg,
+    source_group_name: sg,
+    unauthorized_group_names: getUnauthorizedGroupNames(link),
+    child_netdisk_count: computeChildNetdiskCount(link),
+  }
+}
+
+function computeGroupKindCounts(gkey: string): {
+  total: number
+  netdisk: number
+  kind_counts: Record<string, number>
+} {
+  const kindCounts: Record<string, number> = {
+    netdisk: 0,
+    github: 0,
+    wechat_article: 0,
+    x: 0,
+    articles: 0,
+    sites: 0,
+    manual_lead: 0,
+  }
+  let total = 0
+  for (const link of MOCK_LINKS) {
+    if (link.kind === 'noise' || isLinkConfidential(link)) continue
+    const hasGroup = (link.mentions ?? []).some((m) => m.group_key === gkey && !m.confidential)
+    if (!hasGroup) continue
+    total += 1
+    if (link.kind === 'netdisk') kindCounts.netdisk += 1
+    else if (link.kind === 'github') kindCounts.github += 1
+    else if (link.kind === 'wechat_article') {
+      kindCounts.wechat_article += 1
+      kindCounts.articles += 1
+    } else if (link.kind === 'x') {
+      kindCounts.x += 1
+      kindCounts.articles += 1
+    } else if (link.kind === 'manual_lead') kindCounts.manual_lead += 1
+    else if (SITE_KINDS.has(link.kind)) kindCounts.sites += 1
+  }
+  return { total, netdisk: kindCounts.netdisk, kind_counts: kindCounts }
+}
+
+function buildEnrichedMockGroups(): ExportSafeGroupDTO[] {
+  return MOCK_GROUPS.map((g) => {
+    const countsInfo = computeGroupKindCounts(g.group_key)
+    const totalLinks = Math.max(countsInfo.total, g.total_link_count ?? g.link_count ?? 0)
+    const netdiskCount = Math.max(countsInfo.netdisk, g.netdisk_count ?? 0)
+    return {
+      ...clone(g),
+      netdisk_count: netdiskCount,
+      link_count: totalLinks,
+      total_link_count: totalLinks,
+      kind_counts: countsInfo.kind_counts,
+    }
+  })
+}
+
+function computeGroupStats(): LinksGroupStatsDTO {
+  const groups = buildEnrichedMockGroups()
+  const publicGroups = groups.filter((g) => g.whitelisted && !g.confidential)
+  const authorized = publicGroups.filter((g) => Boolean(g.export_safe)).length
+  const unauthorizedAll = publicGroups.filter((g) => !g.export_safe && (g.total_link_count ?? 0) > 0).length
+  const unauthorizedNetdisk = publicGroups.filter((g) => !g.export_safe && g.netdisk_count > 0).length
+  const publicPool = MOCK_LINKS.filter((x) => isPublicVisible(x) && x.kind !== 'noise')
+  return {
+    authorized_groups_count: authorized,
+    unauthorized_groups_count: unauthorizedAll,
+    unauthorized_netdisk_groups: unauthorizedNetdisk,
+    total_public_groups: publicGroups.length,
+    exportable_links: publicPool.filter(isLinkExportable).length,
   }
 }
 
@@ -1375,7 +1475,8 @@ function filterLinks(q: URLSearchParams, pool: VaultLinkDTO[]): VaultLinkDTO[] {
   const sinceDays = Number(q.get('since_days') ?? 0)
 
   if (kind) {
-    if (kind === 'sites') xs = xs.filter((x) => SITE_KINDS.has(x.kind))
+    if (kind === 'all') xs = xs.filter((x) => x.kind !== 'noise')
+    else if (kind === 'sites') xs = xs.filter((x) => SITE_KINDS.has(x.kind))
     else if (kind === 'x_and_wechat') xs = xs.filter((x) => x.kind === 'x' || x.kind === 'wechat_article')
     else if (kind === 'lead_and_noise') xs = xs.filter((x) => x.kind === 'manual_lead' || x.kind === 'noise')
     else if (kind.includes(',')) {
@@ -1384,12 +1485,33 @@ function filterLinks(q: URLSearchParams, pool: VaultLinkDTO[]): VaultLinkDTO[] {
     } else {
       xs = xs.filter((x) => x.kind === kind)
     }
+  } else {
+    xs = xs.filter((x) => x.kind !== 'noise')
   }
   if (provider) xs = xs.filter((x) => (x.provider ?? '').toLowerCase() === provider.toLowerCase())
   if (track) xs = xs.filter((x) => Array.isArray(x.biz_tracks) && x.biz_tracks.includes(track))
-  if (licenseGrade) xs = xs.filter((x) => (x.license_grade ?? 'unknown') === licenseGrade)
+  if (licenseGrade) {
+    const lg = licenseGrade.toLowerCase()
+    if (lg === 'unknown' || lg === 'pending_verify') {
+      xs = xs.filter((x) => {
+        const g = (x.license_grade ?? '').toLowerCase()
+        return !g || g === 'unknown' || g === 'pending_verify'
+      })
+    } else {
+      xs = xs.filter((x) => (x.license_grade ?? 'unknown').toLowerCase() === lg)
+    }
+  }
   if (exportableOnly) xs = xs.filter((x) => isLinkExportable(x))
-  if (handled && handled !== 'all') xs = xs.filter((x) => x.handled_state === handled)
+  if (handled && handled !== 'all') {
+    const h = handled.toLowerCase()
+    if (h === 'handled' || h === 'archived') {
+      xs = xs.filter((x) => x.handled_state === 'exported' || x.handled_state === 'ignored')
+    } else if (h === 'unhandled' || h === 'active') {
+      xs = xs.filter((x) => x.handled_state === 'new')
+    } else {
+      xs = xs.filter((x) => x.handled_state === h)
+    }
+  }
   if (Number.isFinite(sinceDays) && sinceDays > 0) {
     const cutoff = Date.now() - sinceDays * 24 * HOUR
     xs = xs.filter((x) => Date.parse(x.last_seen_at ?? '') >= cutoff)
@@ -1479,15 +1601,13 @@ function formatExportPayload(format: LinksExportFormat, items: VaultLinkDTO[], w
       const clean = String(v ?? '').replace(/链接[:：]/g, '').replace(/"/g, '""')
       return `"${clean}"`
     }
-    const header = 'title,share_url,passcode,provider,category,tags,aliases,summary,source_group,license_grade,discovered_at'
+    const header = '标题,链接,提取码,网盘/类型,分类标签,中文简介,来源群,开源许可,发现时间'
     const rows = items.map((x) => [
       esc(x.title || x.norm_url),
       esc(x.norm_url),
       esc(x.passcode ?? ''),
       esc(x.provider ?? x.kind),
-      esc((Array.isArray(x.biz_tracks) && x.biz_tracks[0]) || 'general'),
       esc(Array.isArray(x.biz_tracks) ? x.biz_tracks.join('|') : ''),
-      esc(''),
       esc(x.summary_cn ?? ''),
       esc(x.source_group || x.mentions?.[0]?.group_name || ''),
       esc(x.license_grade ?? 'unknown'),
@@ -1498,14 +1618,74 @@ function formatExportPayload(format: LinksExportFormat, items: VaultLinkDTO[], w
       format,
       count: items.length,
       filename: `intel-bureau-links-${exportedAt.slice(0, 10)}.csv`,
-      content: [header, ...rows].join('\n'),
+      content: '\ufeff' + [header, ...rows].join('\n'),
+    }
+  }
+  if (format === 'list_md') {
+    const groups: { key: string; title: string; items: VaultLinkDTO[] }[] = [
+      { key: 'netdisk', title: '网盘资源', items: [] },
+      { key: 'github', title: 'GitHub 开源项目', items: [] },
+      { key: 'articles', title: '公众号与 X 文章', items: [] },
+      { key: 'sites', title: '精品网站与文档', items: [] },
+    ]
+    for (const x of items) {
+      if (x.kind === 'netdisk') groups[0]!.items.push(x)
+      else if (x.kind === 'github') groups[1]!.items.push(x)
+      else if (x.kind === 'wechat_article' || x.kind === 'x') groups[2]!.items.push(x)
+      else groups[3]!.items.push(x)
+    }
+    const mdLines: string[] = [
+      `# 资料与链接汇总清单（${exportedAt.slice(0, 10)}）`,
+      '',
+      `> 共导出 **${items.length}** 条已授权公开资料（已自动过滤涉密群及未授权群）。`,
+      '',
+    ]
+    for (const grp of groups) {
+      if (!grp.items.length) continue
+      mdLines.push(`## ${grp.title}（${grp.items.length} 条）`, '')
+      grp.items.forEach((x, idx) => {
+        const title = x.title || x.norm_url
+        const srcGroup = x.source_group || x.mentions?.[0]?.group_name || '公开群'
+        mdLines.push(`### ${idx + 1}. ${title}`)
+        mdLines.push(`- 链接：${x.norm_url}`)
+        if (x.passcode) mdLines.push(`- 提取码：\`${x.passcode}\``)
+        if (x.share_token) mdLines.push(`- 口令：\`${x.share_token}\``)
+        if (x.kind === 'github') {
+          mdLines.push(`- 开源许可：\`${x.license_spdx || '待核查'}\`（${x.license_grade || 'unknown'}）${x.stars ? ` · Stars ${x.stars}` : ''}`)
+        }
+        if (x.summary_cn) mdLines.push(`- 中文简介：${x.summary_cn}`)
+        mdLines.push(`- 来源群：${srcGroup} · 发现时间：${(x.first_seen_at || exportedAt).slice(0, 10)}`)
+        mdLines.push('')
+      })
+    }
+    return {
+      ok: true,
+      format,
+      count: items.length,
+      filename: `intel-bureau-list-${exportedAt.slice(0, 10)}.md`,
+      content: mdLines.join('\n'),
     }
   }
   if (format === 'txt') {
+    const kindNames: Record<string, string> = {
+      netdisk: '网盘',
+      github: 'GitHub',
+      wechat_article: '公众号',
+      x: 'X/推特',
+      pan_search: '搜盘站',
+      tool_site: '工具站',
+      tech_site: '技术文档',
+      tg_channel: 'TG频道',
+      doc: '在线文档',
+    }
     const lines = items.map((x) => {
+      const tag = kindNames[x.kind] ?? x.kind
+      const title = x.title || x.norm_url
+      const sum = x.summary_cn ? ` — ${x.summary_cn}` : ''
       const code = x.passcode ? ` 提取码：${x.passcode}` : ''
       const tok = x.share_token ? ` 口令：${x.share_token}` : ''
-      return `${x.title || x.norm_url}\n${x.norm_url}${code}${tok}`
+      const src = x.source_group || x.mentions?.[0]?.group_name || ''
+      return `[${tag}] ${title}${sum}\n${x.norm_url}${code}${tok}${src ? `\n来源：${src}` : ''}`
     })
     return {
       ok: true,
@@ -1678,6 +1858,23 @@ export const ROUTES_LINKS: Route[] = [
       total: filtered.length,
       counts: computeCounts(publicPool),
       tracks: normalizeTrackList(publicPool),
+      group_stats: computeGroupStats(),
+    })
+  }],
+
+  ['GET', /^\/links\/stats$/, () => {
+    const publicPool = MOCK_LINKS.filter((x) => isPublicVisible(x) && x.kind !== 'noise')
+    const allNetdisk = publicPool.filter((x) => x.kind === 'netdisk')
+    const gs = computeGroupStats()
+    return ok({
+      ok: true,
+      total_links: publicPool.length,
+      exportable_links: gs.exportable_links ?? 0,
+      public_netdisk: allNetdisk.length,
+      exportable_netdisk: allNetdisk.filter(isLinkExportable).length,
+      counts: computeCounts(MOCK_LINKS.filter(isPublicVisible)),
+      ...gs,
+      link_groups_total: gs.total_public_groups,
     })
   }],
 
@@ -1699,7 +1896,7 @@ export const ROUTES_LINKS: Route[] = [
       .sort((a, b) => ((b.hop_depth ?? 1) - (a.hop_depth ?? 1)) || ((b.mention_count ?? 0) - (a.mention_count ?? 0)))
       .slice(0, 5)
       .map(enrichExportFlag)
-    const unauthGroups = MOCK_GROUPS.filter((g) => g.whitelisted && !g.confidential && !g.export_safe && g.netdisk_count > 0).length
+    const gs = computeGroupStats()
     const allNetdisk = publicPool.filter((x) => x.kind === 'netdisk')
     return ok({
       ok: true,
@@ -1710,14 +1907,18 @@ export const ROUTES_LINKS: Route[] = [
         total_links: publicPool.length,
         public_netdisk: allNetdisk.length,
         exportable_netdisk: allNetdisk.filter(isLinkExportable).length,
-        unauthorized_netdisk_groups: unauthGroups,
+        unauthorized_netdisk_groups: gs.unauthorized_netdisk_groups,
+        authorized_groups_count: gs.authorized_groups_count,
+        unauthorized_groups_count: gs.unauthorized_groups_count,
       },
     })
   }],
 
-  ['GET', /^\/links\/export-safe-groups$/, () => {
-    const sorted = [...MOCK_GROUPS].sort((a, b) => b.netdisk_count - a.netdisk_count || a.group_name.localeCompare(b.group_name))
-    return ok({ ok: true, groups: clone(sorted) })
+  ['GET', /^\/links\/export-(?:safe-)?groups$/, () => {
+    const groups = buildEnrichedMockGroups().sort(
+      (a, b) => b.netdisk_count - a.netdisk_count || (b.total_link_count ?? 0) - (a.total_link_count ?? 0) || a.group_name.localeCompare(b.group_name),
+    )
+    return ok({ ok: true, groups, items: groups, summary: computeGroupStats() })
   }],
 
   ['PUT', /^\/links\/export-safe-groups$/, ({ body }) => {
@@ -1939,7 +2140,9 @@ export const ROUTES_LINKS: Route[] = [
 
   ['POST', /^\/links\/enrich-batch$/, async ({ body }) => {
     await new Promise((r) => setTimeout(r, 380))
-    const limit = Math.max(1, Math.min(100, Number(((body ?? {}) as { limit?: number }).limit ?? 20)))
+    const b = (body ?? {}) as { limit?: number; mode?: string }
+    const limit = Math.max(1, Math.min(200, Number(b.limit ?? 20)))
+    const mode = String(b.mode || 'auto')
     const publicPool = MOCK_LINKS.filter(isPublicVisible)
     const candidates = publicPool.filter((x) => x.kind !== 'noise' && x.kind !== 'manual_lead').slice(0, limit)
     let enriched = 0
@@ -1956,12 +2159,18 @@ export const ROUTES_LINKS: Route[] = [
     }
     return ok({
       ok: true,
+      mode,
       processed: candidates.length,
       enriched,
+      metadata_enriched: enriched,
+      llm_enriched: mode === 'metadata_only' ? 0 : enriched,
+      ai_enriched: mode === 'metadata_only' ? 0 : enriched,
       skipped,
       failed: 0,
       blocked_paid: 0,
-      tokens_used: enriched * 420,
+      tokens_used: mode === 'metadata_only' ? 0 : enriched * 420,
+      ai_skipped_reason: null,
+      detail: `已完成免费标题/简介补全（共处理 ${candidates.length} 条，增强 ${enriched} 条）`,
       items: updatedItems,
     })
   }],
@@ -1974,18 +2183,65 @@ export const ROUTES_LINKS: Route[] = [
       online: cfg.enabled,
       base_url: cfg.baseUrl,
       version: cfg.enabled ? '1.1.1-mock' : null,
-      detail: cfg.enabled ? '外部网盘连接器运行正常（Mock 在线）' : '外部网盘连接器默认关闭',
+      detail: cfg.enabled ? '《禾杨云盘工坊》连接正常（Mock 在线）' : '连接器当前未开启',
+    })
+  }],
+
+  ['POST', /^\/links\/connectors\/pan-workbench\/test$/, async ({ body }) => {
+    await new Promise((r) => setTimeout(r, 240))
+    const b = (body ?? {}) as { enabled?: boolean; base_url?: string; pan_access_token?: string | null; save?: boolean }
+    const shouldSave = b.save !== false
+    const cur = getPanConnectorConfig()
+    const nextEnabled = typeof b.enabled === 'boolean' ? b.enabled : cur.enabled
+    const nextUrl = typeof b.base_url === 'string' && b.base_url.trim()
+      ? b.base_url.trim().replace(/\/+$/, '')
+      : cur.baseUrl
+    if (!/^https?:\/\/\S+/i.test(nextUrl)) {
+      return err(400, 'invalid_connector_url', '连接器地址必须是合法的 http:// 或 https:// 地址')
+    }
+    if (shouldSave) {
+      const patch: Record<string, unknown> = {
+        enabled: nextEnabled,
+        base_url: nextUrl,
+      }
+      if ('pan_access_token' in b) {
+        patch.pan_access_token = b.pan_access_token === null ? '' : String(b.pan_access_token || '')
+      }
+      deepMerge(S.settings as unknown as Record<string, unknown>, { connectors: { pan_workbench: patch } })
+    }
+    return ok({
+      ok: true,
+      saved: shouldSave,
+      enabled: nextEnabled,
+      online: nextEnabled,
+      base_url: nextUrl,
+      version: nextEnabled ? '1.1.1-mock' : null,
+      detail: nextEnabled ? `已连通 ${nextUrl}（《禾杨云盘工坊》Mock 在线）` : '连接器未开启',
     })
   }],
 
   ['POST', /^\/links\/connectors\/pan-workbench\/check-and-relay$/, async ({ body }) => {
     const cfg = getPanConnectorConfig()
     if (!cfg.enabled) {
-      return err(400, 'connector_disabled', '可选外部网盘连接器未启用，请先在「系统设置」开启后再操作')
+      return err(400, 'connector_disabled', '外部网盘连接器未启用，请先开启后再推送')
     }
     await new Promise((r) => setTimeout(r, 320))
-    const b = (body ?? {}) as { link_ids?: number[]; target_providers?: string[]; dry_check_only?: boolean }
-    const ids = Array.isArray(b.link_ids) ? b.link_ids : []
+    const b = (body ?? {}) as {
+      link_ids?: number[]
+      filters?: Record<string, unknown>
+      target_providers?: string[]
+      dry_check_only?: boolean
+    }
+    let ids = Array.isArray(b.link_ids) ? b.link_ids : []
+    if (!ids.length && b.filters) {
+      const qs = new URLSearchParams()
+      for (const [k, v] of Object.entries(b.filters)) {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v))
+      }
+      qs.set('kind', 'netdisk')
+      qs.set('exportable_only', 'true')
+      ids = filterLinks(qs, MOCK_LINKS.filter(isPublicVisible)).slice(0, 200).map((x) => x.id)
+    }
     const dryOnly = Boolean(b.dry_check_only)
     const taskId = `relay-mock-${Date.now().toString(36)}`
     const coreRelayed: PanCoreRelayedItem[] = []
@@ -1995,15 +2251,15 @@ export const ROUTES_LINKS: Route[] = [
     for (const id of ids) {
       const item = MOCK_LINKS.find((x) => x.id === id)
       if (!item || isLinkConfidential(item)) {
-        skippedBlocked.push({ link_id: id, reason: 'nda_blocked', detail: '受涉密 NDA 隔离保护或链接不存在' })
+        skippedBlocked.push({ link_id: id, reason: 'nda_blocked', detail: '受涉密隔离保护或链接不存在' })
         continue
       }
       if (!isLinkExportable(item)) {
-        skippedBlocked.push({ link_id: id, reason: 'nda_export_blocked', detail: '所属公开群尚未开启出口授权闸' })
+        skippedBlocked.push({ link_id: id, reason: 'nda_export_blocked', detail: '所属公开群尚未允许导出' })
         continue
       }
       if (item.kind !== 'netdisk') {
-        skippedBlocked.push({ link_id: id, reason: 'not_netdisk', detail: '非网盘资源，已跳过网盘四线分流' })
+        skippedBlocked.push({ link_id: id, reason: 'not_netdisk', detail: '非网盘资源，已跳过' })
         continue
       }
       const prov = (item.provider ?? '').toLowerCase()
@@ -2036,6 +2292,7 @@ export const ROUTES_LINKS: Route[] = [
     return ok({
       ok: true,
       dry_check_only: dryOnly,
+      matched_count: ids.length,
       task_id: coreRelayed.length && !dryOnly ? taskId : null,
       core_relayed: coreRelayed,
       extended_checked: extendedChecked,

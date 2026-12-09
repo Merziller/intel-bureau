@@ -60,6 +60,9 @@ export const ICONS = {
   audit: ['M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z', 'M8.5 12l2.5 2.5 4.5-5'],
   pen: ['M4 20l4.2-1L19 8.2 15.8 5 5 15.8z', 'M14 6.8l3.2 3.2'],
   plane: ['M21 3L10.5 13.5', 'M21 3l-6.5 18-4-7.5L3 9.5z'],
+  sliders: ['M4 21v-7', 'M4 10V3', 'M12 21v-9', 'M12 8V3', 'M20 21v-5', 'M20 12V3', 'M1 14h6', 'M9 8h6', 'M17 16h6'],
+  star: ['M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z'],
+  more: ['!c:5 12 1.4', '!c:12 12 1.4', '!c:19 12 1.4'],
 } satisfies Record<string, string[]>
 
 export type IconName = keyof typeof ICONS

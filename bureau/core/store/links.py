@@ -283,6 +283,12 @@ class LinkStore:
     def list_export_safe_groups(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         return self._store.list_export_safe_groups(*args, **kwargs)
 
+    def get_export_group_stats(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self._store.get_export_group_stats(*args, **kwargs)
+
+    def get_link_stats(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self._store.get_link_stats(*args, **kwargs)
+
     def get_exportable_links(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         return self._store.get_exportable_links(*args, **kwargs)
 
@@ -711,6 +717,7 @@ class LinkMixin:
                 mrows = self.db.query(
                     "SELECT lm.link_id, lm.group_key, "
                     "COALESCE(NULLIF(g.alias, ''), NULLIF(g.name, ''), lm.group_name) AS resolved_group_name, "
+                    "COALESCE(g.export_safe, 0) AS group_export_safe, "
                     "lm.sender_masked, lm.sent_at, lm.context_snippet, lm.source_field "
                     "FROM link_mentions lm "
                     "LEFT JOIN groups g ON g.key = lm.group_key "
@@ -722,32 +729,51 @@ class LinkMixin:
             for mr in mrows:
                 mentions_by_link[int(mr["link_id"])].append(mr)
 
-        # 3. 批量统计公开子链数（2-hop）
+        # 3. 批量统计公开子链数（2-hop 总数与子网盘数，零 N+1）
         child_counts: dict[int, int] = {}
+        child_netdisk_counts: dict[int, int] = {}
         for part in chunked(ids):
             crows = self.db.query(
-                f"SELECT l.parent_link_id AS pid, COUNT(*) AS cnt FROM extracted_links l "
+                "SELECT l.parent_link_id AS pid, "
+                "COUNT(*) AS cnt, "
+                "SUM(CASE WHEN l.kind = 'netdisk' AND l.risk_flag <> 'blocked' THEN 1 ELSE 0 END) AS netdisk_cnt "
+                "FROM extracted_links l "
                 f"WHERE l.parent_link_id IN ({placeholders(len(part))}) AND ({NOT_CONFIDENTIAL_SQL}) "
                 "GROUP BY l.parent_link_id",
                 list(part),
             )
             for cr in crows:
-                child_counts[int(cr["pid"])] = int(cr["cnt"] or 0)
+                pid = int(cr["pid"])
+                child_counts[pid] = int(cr["cnt"] or 0)
+                child_netdisk_counts[pid] = int(cr["netdisk_cnt"] or 0)
 
         for it in items:
             lid = int(it["id"])
             mlist = mentions_by_link.get(lid, [])
             groups_seen: list[str] = []
+            unauth_groups_seen: list[str] = []
             for m in mlist:
                 gname = str(m.get("resolved_group_name") or "").strip()
                 if gname and gname not in groups_seen:
                     groups_seen.append(gname)
-            it["exportable"] = lid in exportable_ids and it.get("risk_flag") != "blocked"
+                if not exportable_only_groups:
+                    gkey = str(m.get("group_key") or "").strip()
+                    sfield = str(m.get("source_field") or "").strip()
+                    if gkey and sfield != "manual_paste" and int(m.get("group_export_safe") or 0) == 0:
+                        uname = gname or gkey
+                        if uname and uname not in unauth_groups_seen:
+                            unauth_groups_seen.append(uname)
+            exp_flag = lid in exportable_ids and it.get("risk_flag") != "blocked"
+            it["exportable"] = exp_flag
+            it["export_safe"] = exp_flag
             it["source_groups"] = groups_seen
             it["source_group"] = groups_seen[0] if groups_seen else ""
+            it["source_group_name"] = it["source_group"]
+            it["unauthorized_group_names"] = [] if exportable_only_groups else unauth_groups_seen
             it["latest_context"] = str(mlist[0].get("context_snippet") or "") if mlist else ""
             it["latest_sender"] = str(mlist[0].get("sender_masked") or "") if mlist else ""
             it["child_count"] = child_counts.get(lid, 0)
+            it["child_netdisk_count"] = child_netdisk_counts.get(lid, 0)
         return items
 
     # ---------------- 读取与筛选 ----------------
@@ -855,8 +881,12 @@ class LinkMixin:
             params.append(track.strip())
 
         if license_grade:
-            where.append("l.license_grade = ?")
-            params.append(license_grade.strip().lower())
+            lg = license_grade.strip().lower()
+            if lg in ("unknown", "pending_verify"):
+                where.append("LOWER(COALESCE(l.license_grade, '')) IN ('unknown', 'pending_verify', '')")
+            else:
+                where.append("LOWER(COALESCE(l.license_grade, '')) = ?")
+                params.append(lg)
 
         if commercial_fit:
             where.append("l.commercial_fit = ?")
@@ -866,6 +896,8 @@ class LinkMixin:
         if h in VALID_HANDLED_STATES:
             where.append("l.handled_state = ?")
             params.append(h)
+        elif h in ("handled", "archived"):
+            where.append("l.handled_state IN ('exported', 'ignored')")
         elif h in ("unhandled", "active"):
             where.append("l.handled_state NOT IN ('exported', 'ignored')")
 
@@ -1026,11 +1058,41 @@ class LinkMixin:
             [*sa_kinds, cutoff],
         )
 
-        # 4. 实时统计
+        # 4. 实时统计（全 Tab 统一授权群口径 + 兼容原网盘统计）
+        gstats = self.get_export_group_stats()
+
+        return {
+            "netdisk_top10": self._hydrate_links(nd_rows),
+            "github_top5": self._hydrate_links(gh_rows),
+            "sites_and_articles_top5": self._hydrate_links(sa_rows),
+            "stats": {
+                "total_links": gstats["total_links"],
+                "exportable_links": gstats["exportable_links"],
+                "public_netdisk": gstats["public_netdisk"],
+                "exportable_netdisk": gstats["exportable_netdisk"],
+                "unauthorized_netdisk_groups": gstats["unauthorized_netdisk_groups"],
+                "authorized_groups_count": gstats["authorized_groups_count"],
+                "unauthorized_groups_count": gstats["unauthorized_groups_count"],
+                "total_public_groups": gstats["total_public_groups"],
+            },
+        }
+
+    def get_export_group_stats(self, *, include_demo: bool = False) -> dict[str, Any]:
+        """全 Tab 统一实时统计：覆盖含任意分类链接的群授权状态与全量可导出链接数。"""
+        demo_sql = "" if include_demo else " AND g.is_demo = 0"
         total_links = int(
             self.db.scalar(
                 f"SELECT COUNT(*) FROM extracted_links l "
                 f"WHERE l.kind <> 'noise' AND l.risk_flag <> 'blocked' AND ({NOT_CONFIDENTIAL_SQL})",
+                (),
+                0,
+            )
+            or 0
+        )
+        exportable_links = int(
+            self.db.scalar(
+                f"SELECT COUNT(*) FROM extracted_links l "
+                f"WHERE l.kind <> 'noise' AND l.risk_flag <> 'blocked' AND ({EXPORTABLE_SQL})",
                 (),
                 0,
             )
@@ -1054,13 +1116,59 @@ class LinkMixin:
             )
             or 0
         )
+        total_public_groups = int(
+            self.db.scalar(
+                f"SELECT COUNT(*) FROM groups g WHERE g.whitelisted = 1{demo_sql} AND g.confidential = 0",
+                (),
+                0,
+            )
+            or 0
+        )
+        authorized_groups_count = int(
+            self.db.scalar(
+                f"SELECT COUNT(*) FROM groups g WHERE g.whitelisted = 1{demo_sql} AND g.confidential = 0 AND g.export_safe = 1",
+                (),
+                0,
+            )
+            or 0
+        )
+        unauthorized_groups_count = int(
+            self.db.scalar(
+                "SELECT COUNT(DISTINCT g.key) "
+                "FROM groups g "
+                "JOIN link_mentions lm ON lm.group_key = g.key "
+                "JOIN extracted_links l ON l.id = lm.link_id "
+                f"WHERE g.whitelisted = 1{demo_sql} "
+                "AND g.confidential = 0 AND g.export_safe = 0 "
+                "AND lm.confidential = 0 AND l.kind <> 'noise' AND l.risk_flag <> 'blocked' "
+                f"AND ({NOT_CONFIDENTIAL_SQL})",
+                (),
+                0,
+            )
+            or 0
+        )
+        link_groups_total = int(
+            self.db.scalar(
+                "SELECT COUNT(DISTINCT g.key) "
+                "FROM groups g "
+                "JOIN link_mentions lm ON lm.group_key = g.key "
+                "JOIN extracted_links l ON l.id = lm.link_id "
+                f"WHERE g.whitelisted = 1{demo_sql} "
+                "AND g.confidential = 0 "
+                "AND lm.confidential = 0 AND l.kind <> 'noise' AND l.risk_flag <> 'blocked' "
+                f"AND ({NOT_CONFIDENTIAL_SQL})",
+                (),
+                0,
+            )
+            or 0
+        )
         unauthorized_netdisk_groups = int(
             self.db.scalar(
                 "SELECT COUNT(DISTINCT g.key) "
                 "FROM groups g "
                 "JOIN link_mentions lm ON lm.group_key = g.key "
                 "JOIN extracted_links l ON l.id = lm.link_id "
-                "WHERE g.whitelisted = 1 AND g.is_demo = 0 "
+                f"WHERE g.whitelisted = 1{demo_sql} "
                 "AND g.confidential = 0 AND g.export_safe = 0 "
                 "AND lm.confidential = 0 AND l.kind = 'netdisk' AND l.risk_flag <> 'blocked' "
                 f"AND ({NOT_CONFIDENTIAL_SQL})",
@@ -1069,18 +1177,50 @@ class LinkMixin:
             )
             or 0
         )
-
         return {
-            "netdisk_top10": self._hydrate_links(nd_rows),
-            "github_top5": self._hydrate_links(gh_rows),
-            "sites_and_articles_top5": self._hydrate_links(sa_rows),
-            "stats": {
-                "total_links": total_links,
-                "public_netdisk": public_netdisk,
-                "exportable_netdisk": exportable_netdisk,
-                "unauthorized_netdisk_groups": unauthorized_netdisk_groups,
-            },
+            "total_links": total_links,
+            "exportable_links": exportable_links,
+            "public_netdisk": public_netdisk,
+            "exportable_netdisk": exportable_netdisk,
+            "total_public_groups": total_public_groups,
+            "link_groups_total": link_groups_total,
+            "authorized_groups_count": authorized_groups_count,
+            "unauthorized_groups_count": unauthorized_groups_count,
+            "unauthorized_netdisk_groups": unauthorized_netdisk_groups,
         }
+
+    def get_link_stats(self, *, include_demo: bool = False) -> dict[str, Any]:
+        """全量公开链接分类统计 + 全 Tab 统一未授权群统计（严守实时 NDA 隔离）。"""
+        gstats = self.get_export_group_stats(include_demo=include_demo)
+        count_rows = self.db.query(
+            f"SELECT l.kind, COUNT(*) AS cnt FROM extracted_links l "
+            f"WHERE l.risk_flag <> 'blocked' AND ({NOT_CONFIDENTIAL_SQL}) GROUP BY l.kind"
+        )
+        counts = {
+            "all": 0,
+            "netdisk": 0,
+            "github": 0,
+            "x": 0,
+            "wechat_article": 0,
+            "sites": 0,
+            "manual_lead": 0,
+            "noise": 0,
+        }
+        site_set = set(SITE_KINDS)
+        for cr in count_rows:
+            k_name = str(cr["kind"] or "web")
+            c_val = int(cr["cnt"] or 0)
+            if k_name == "noise":
+                counts["noise"] += c_val
+                continue
+            counts["all"] += c_val
+            if k_name in ("netdisk", "github", "x", "wechat_article", "manual_lead"):
+                counts[k_name] += c_val
+            elif k_name in site_set:
+                counts["sites"] += c_val
+            else:
+                counts["sites"] += c_val
+        return {**gstats, "counts": counts}
 
     # ---------------- 状态与 NDA 出口管理 ----------------
 
@@ -1201,25 +1341,39 @@ class LinkMixin:
         high_risk_keywords: Iterable[str] | None = None,
         include_demo: bool = False,
     ) -> list[dict[str, Any]]:
-        """列出全部白名单群（按含网盘去重条数降序），附带高危群名标红提示。"""
+        """列出全部白名单群（含网盘/GitHub/文章/网站全分类统计与分布），附带高危群名标红提示。"""
         kws = tuple(high_risk_keywords) if high_risk_keywords is not None else DEFAULT_HIGH_RISK_GROUP_KEYWORDS
         demo_sql = "" if include_demo else " AND g.is_demo = 0"
+        site_ph = placeholders(len(SITE_KINDS))
         rows = self.db.query(
             "SELECT g.key, g.platform, g.native_id, g.name, g.alias, g.whitelisted, "
             "g.confidential, g.export_safe, g.member_count, g.last_message_at, "
             "COUNT(DISTINCT CASE WHEN l.kind = 'netdisk' AND l.risk_flag <> 'blocked' THEN lm.link_id END) AS netdisk_count, "
-            "COUNT(DISTINCT CASE WHEN l.kind <> 'noise' THEN lm.link_id END) AS total_link_count "
+            "COUNT(DISTINCT CASE WHEN l.kind = 'github' AND l.risk_flag <> 'blocked' THEN lm.link_id END) AS github_count, "
+            "COUNT(DISTINCT CASE WHEN l.kind = 'wechat_article' AND l.risk_flag <> 'blocked' THEN lm.link_id END) AS wechat_article_count, "
+            "COUNT(DISTINCT CASE WHEN l.kind = 'x' AND l.risk_flag <> 'blocked' THEN lm.link_id END) AS x_count, "
+            f"COUNT(DISTINCT CASE WHEN l.kind IN ({site_ph}) AND l.risk_flag <> 'blocked' THEN lm.link_id END) AS sites_count, "
+            "COUNT(DISTINCT CASE WHEN l.kind = 'manual_lead' AND l.risk_flag <> 'blocked' THEN lm.link_id END) AS manual_lead_count, "
+            "COUNT(DISTINCT CASE WHEN l.kind <> 'noise' AND l.risk_flag <> 'blocked' THEN lm.link_id END) AS total_link_count "
             "FROM groups g "
             "LEFT JOIN link_mentions lm ON lm.group_key = g.key "
             "LEFT JOIN extracted_links l ON l.id = lm.link_id "
             f"WHERE g.whitelisted = 1{demo_sql} "
             "GROUP BY g.key "
             "ORDER BY netdisk_count DESC, total_link_count DESC, g.confidential ASC, g.name ASC",
+            list(SITE_KINDS),
         )
         out: list[dict[str, Any]] = []
         for r in rows:
             matched = _match_high_risk_keywords(str(r.get("name") or ""), r.get("alias"), kws)
             conf = bool(r.get("confidential"))
+            nd_cnt = int(r.get("netdisk_count") or 0)
+            gh_cnt = int(r.get("github_count") or 0)
+            wx_cnt = int(r.get("wechat_article_count") or 0)
+            x_cnt = int(r.get("x_count") or 0)
+            st_cnt = int(r.get("sites_count") or 0)
+            ml_cnt = int(r.get("manual_lead_count") or 0)
+            tot_cnt = int(r.get("total_link_count") or 0)
             out.append(
                 {
                     "group_key": r["key"],
@@ -1231,8 +1385,18 @@ class LinkMixin:
                     "whitelisted": bool(r.get("whitelisted")),
                     "confidential": conf,
                     "export_safe": False if conf else bool(r.get("export_safe")),
-                    "netdisk_count": int(r.get("netdisk_count") or 0),
-                    "total_link_count": int(r.get("total_link_count") or 0),
+                    "netdisk_count": nd_cnt,
+                    "total_link_count": tot_cnt,
+                    "link_count": tot_cnt,
+                    "kind_counts": {
+                        "netdisk": nd_cnt,
+                        "github": gh_cnt,
+                        "wechat_article": wx_cnt,
+                        "x": x_cnt,
+                        "articles": wx_cnt + x_cnt,
+                        "sites": st_cnt,
+                        "manual_lead": ml_cnt,
+                    },
                     "high_risk_hint": bool(matched),
                     "high_risk_matched": matched,
                 }
@@ -1251,12 +1415,12 @@ class LinkMixin:
         handled: str | None = None,
         q: str | None = None,
         since_days: int | None = None,
-        limit: int = 500,
+        limit: int = 5000,
         offset: int = 0,
         include_blocked: bool = False,
     ) -> list[dict[str, Any]]:
         """严格通过实时 NDA 双闸 SQL 的可导出链接列表（绝不信任前端传入的 link_ids 过滤）。"""
-        lim = max(1, min(int(limit or 500), 2000))
+        lim = max(1, min(int(limit or 5000), 10000))
         off = max(0, int(offset or 0))
         where, params = self._build_common_filters(
             provider=provider,

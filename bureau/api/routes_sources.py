@@ -488,6 +488,13 @@ async def _run_backfill_window_job(
             },
         )
         ctx.bus.publish("overview.dirty", {})
+        if final_status == "done" and links_total > 0:
+            try:
+                from bureau.research.link_enricher import schedule_lightweight_l1_enrich
+
+                schedule_lightweight_l1_enrich(ctx, reason="window_backfill")
+            except Exception:  # noqa: BLE001
+                pass
     except asyncio.CancelledError:
         _update(
             status="failed",

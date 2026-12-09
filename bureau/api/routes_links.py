@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Request
 from bureau.api.deps import as_bool, assert_public_only, get_ctx, json_body, page
 from bureau.api.errors import ApiError
 from bureau.core.app import AppContext
+from bureau.core.store.links import SITE_KINDS
 from bureau.core.timeutil import iso
 
 router = APIRouter(prefix="/api")
@@ -25,12 +26,16 @@ router = APIRouter(prefix="/api")
 _ALLOWED_EXPORT_FILTERS = frozenset(
     {"kind", "provider", "track", "license_grade", "commercial_fit", "handled", "q", "since_days"}
 )
-_VALID_HANDLED = frozenset({"all", "new", "exported", "ignored"})
+_VALID_HANDLED = frozenset({"all", "new", "exported", "ignored", "handled", "archived", "unhandled"})
 _VALID_SORTS = frozenset({"recent", "mentions", "stars"})
 _VALID_STATES = frozenset({"new", "exported", "ignored"})
-_VALID_FORMATS = frozenset({"manifest_json", "csv", "txt", "bundle_md"})
+_VALID_FORMATS = frozenset({"manifest_json", "csv", "csv_raw", "txt", "bundle_md", "list_md"})
+_VALID_ENRICH_MODES = frozenset({"auto", "metadata_only", "llm"})
 _FORBIDDEN_BULK_KEYS = frozenset({"all", "select_all", "allow_all", "enable_all", "export_all", "set_all"})
 _FORBIDDEN_EXPORT_PATH_KEYS = frozenset({"manifest_path", "local_manifest_path", "output_path", "target_path", "path", "file_path"})
+
+_DEFAULT_EXPORT_LIMIT = 5000
+_MAX_EXPORT_LIMIT = 10000
 
 _HIGH_RISK_WORDS: tuple[str, ...] = (
     "vip",
@@ -55,7 +60,7 @@ _HIGH_RISK_WORDS: tuple[str, ...] = (
 # 清洗 CSV 字段中可能被下游误判为纯文本粘贴的“链接：”字样
 _LINK_PREFIX_RE = re.compile(r"链接\s*[:：]")
 
-_CSV_HEADERS = [
+_CSV_HEADERS_RAW = [
     "title",
     "share_url",
     "passcode",
@@ -68,6 +73,66 @@ _CSV_HEADERS = [
     "license_grade",
     "discovered_at",
 ]
+_CSV_HEADERS_CN = [
+    "标题",
+    "链接地址",
+    "提取码",
+    "来源平台",
+    "分类",
+    "标签",
+    "别名",
+    "中文简介",
+    "来源群",
+    "开源许可",
+    "发现时间",
+]
+
+_PROVIDER_LABELS_CN: dict[str, str] = {
+    "quark": "夸克网盘",
+    "baidu": "百度网盘",
+    "uc": "UC 网盘",
+    "xunlei": "迅雷云盘",
+    "aliyun": "阿里云盘",
+    "alipan": "阿里云盘",
+    "caiyun": "移动云盘",
+    "123pan": "123 云盘",
+    "lanzou": "蓝奏云",
+    "tianyi": "天翼云盘",
+    "115": "115 网盘",
+    "google_drive": "Google Drive",
+    "guangya": "光鸭云盘",
+    "wukong": "悟空网盘",
+    "pikpak": "PikPak",
+    "other_netdisk": "其他网盘",
+}
+
+_KIND_LABELS_CN: dict[str, str] = {
+    "netdisk": "网盘资源",
+    "github": "GitHub 开源",
+    "wechat_article": "公众号文章",
+    "x": "X 推文",
+    "pan_search": "搜盘站",
+    "tool_site": "工具站",
+    "tech_site": "技术站",
+    "tg_channel": "TG 频道",
+    "doc": "在线文档",
+    "video": "视频",
+    "short": "短链",
+    "web": "精品网站",
+    "other": "精品网站",
+    "manual_lead": "待复核线索",
+    "noise": "噪音池",
+}
+
+_LICENSE_GRADE_CN: dict[str, str] = {
+    "green": "绿灯可商用",
+    "yellow": "黄灯需附源码",
+    "red": "红灯禁商用",
+    "pending_verify": "待核验",
+    "unknown": "待核验",
+}
+
+_SITE_KIND_SET = frozenset(SITE_KINDS)
 
 
 def _as_list(val: Any) -> list[str]:
@@ -225,6 +290,14 @@ def _normalize_link_item(raw: dict[str, Any]) -> dict[str, Any]:
         mentions = item.get("mentions")
         if isinstance(mentions, list) and mentions:
             item["source_group"] = mentions[0].get("group_name") or ""
+    item["source_group_name"] = str(item.get("source_group_name") or item.get("source_group") or "")
+    item["child_count"] = int(item.get("child_count") or 0)
+    item["child_netdisk_count"] = int(item.get("child_netdisk_count") or 0)
+    exp_flag = bool(item["export_safe"]) if "export_safe" in item else bool(item.get("exportable", False))
+    item["exportable"] = exp_flag
+    item["export_safe"] = exp_flag
+    raw_unauth = item.get("unauthorized_group_names")
+    item["unauthorized_group_names"] = [str(g).strip() for g in (raw_unauth or []) if str(g).strip()] if isinstance(raw_unauth, (list, tuple)) else []
     return item
 
 
@@ -361,10 +434,92 @@ def _format_manifest_json(
     return res, exported_ids
 
 
-def _format_csv(items: list[dict[str, Any]], exported_at: str) -> tuple[dict[str, Any], list[int]]:
+def _friendly_category_label(item: dict[str, Any]) -> str:
+    kind = str(item.get("kind") or "web").strip().lower()
+    if kind == "netdisk":
+        prov = str(item.get("provider") or "").strip().lower()
+        return _PROVIDER_LABELS_CN.get(prov, prov or "网盘")
+    if kind == "github":
+        spdx = str(item.get("license_spdx") or "").strip()
+        return f"GitHub 开源 · {spdx}" if spdx else "GitHub 开源"
+    return _KIND_LABELS_CN.get(kind, "精品网站")
+
+
+def _friendly_license_label(item: dict[str, Any]) -> str:
+    grade = str(item.get("license_grade") or "").strip().lower()
+    spdx = str(item.get("license_spdx") or "").strip()
+    label = _LICENSE_GRADE_CN.get(grade, "")
+    if spdx and label:
+        return f"{spdx}（{label}）"
+    return spdx or label or ""
+
+
+def _parse_export_filters(body: dict[str, Any]) -> dict[str, Any]:
+    """解析导出/筛选参数，同时兼容标准 filters 字典与别名字段（category/status/days/date_scope/platform）。"""
+    raw_filters = body.get("filters")
+    if raw_filters is not None and not isinstance(raw_filters, dict):
+        raise ApiError(400, "invalid_filters", "filters 必须是对象")
+    merged: dict[str, Any] = {}
+    # 若顶层直接传了筛选字段且 filters 中未指定，同样兼容读取
+    for key in (
+        "kind", "category", "provider", "platform", "track",
+        "license_grade", "commercial_fit", "handled", "status",
+        "q", "since_days", "days", "date_scope",
+    ):
+        if key in body and body[key] not in (None, ""):
+            merged[key] = body[key]
+    if isinstance(raw_filters, dict):
+        for k, v in raw_filters.items():
+            if v not in (None, ""):
+                merged[k] = v
+
+    if "kind" not in merged and "category" in merged:
+        merged["kind"] = merged["category"]
+    if "provider" not in merged and "platform" in merged:
+        merged["provider"] = merged["platform"]
+    if "handled" not in merged and "status" in merged:
+        merged["handled"] = merged["status"]
+    if "since_days" not in merged and "days" in merged:
+        merged["since_days"] = merged["days"]
+    if "since_days" not in merged and "date_scope" in merged:
+        scope = str(merged["date_scope"] or "").strip().lower()
+        scope_map = {"today": 1, "1d": 1, "7d": 7, "week": 7, "30d": 30, "month": 30}
+        if scope in scope_map:
+            merged["since_days"] = scope_map[scope]
+
+    filters = {
+        k: v
+        for k, v in merged.items()
+        if k in _ALLOWED_EXPORT_FILTERS and v not in (None, "")
+    }
+    if "handled" in filters:
+        h_val = str(filters["handled"]).strip().lower()
+        if h_val not in _VALID_HANDLED:
+            raise ApiError(400, "invalid_filters", f"filters.handled 非法：{h_val}")
+        filters["handled"] = h_val
+    if "since_days" in filters:
+        raw_sd = filters["since_days"]
+        if isinstance(raw_sd, bool):
+            raise ApiError(400, "invalid_filters", "filters.since_days 必须是正整数")
+        try:
+            sd = int(raw_sd)
+            if sd < 1:
+                raise ApiError(400, "invalid_filters", "filters.since_days 必须是正整数")
+            filters["since_days"] = sd
+        except (TypeError, ValueError):
+            raise ApiError(400, "invalid_filters", "filters.since_days 必须是正整数") from None
+    return filters
+
+
+def _format_csv(
+    items: list[dict[str, Any]],
+    exported_at: str,
+    *,
+    raw_headers: bool = False,
+) -> tuple[dict[str, Any], list[int]]:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(_CSV_HEADERS)
+    writer.writerow(_CSV_HEADERS_RAW if raw_headers else _CSV_HEADERS_CN)
     exported_ids: list[int] = []
     for raw in items:
         x = _normalize_link_item(raw)
@@ -374,26 +529,37 @@ def _format_csv(items: list[dict[str, Any]], exported_at: str) -> tuple[dict[str
         tracks = _as_list(x.get("biz_tracks"))
         aliases = _as_list(x.get("aliases") or meta.get("aliases"))
         tags = _as_list(x.get("tags")) or tracks
+        kind = str(x.get("kind") or "web").strip().lower()
+        prov_raw = str(x.get("provider") or kind)
+        if raw_headers:
+            prov_cell = prov_raw
+            cat_cell = str(x.get("category") or (tracks[0] if tracks else "general"))
+            lic_cell = str(x.get("license_grade") or "unknown")
+        else:
+            prov_cell = _PROVIDER_LABELS_CN.get(prov_raw.lower(), _KIND_LABELS_CN.get(prov_raw.lower(), prov_raw))
+            cat_cell = _KIND_LABELS_CN.get(kind, str(x.get("category") or "精品网站"))
+            lic_cell = _friendly_license_label(x) if kind == "github" else ""
         writer.writerow(
             [
                 _clean_csv_cell(x.get("title") or x.get("norm_url")),
                 _clean_csv_cell(x.get("norm_url")),
                 _clean_csv_cell(x.get("passcode")),
-                _clean_csv_cell(x.get("provider") or x.get("kind")),
-                _clean_csv_cell(x.get("category") or (tracks[0] if tracks else "general")),
+                _clean_csv_cell(prov_cell),
+                _clean_csv_cell(cat_cell),
                 _clean_csv_cell("|".join(tags)),
                 _clean_csv_cell("|".join(aliases)),
                 _clean_csv_cell(x.get("summary_cn") or x.get("summary")),
                 _clean_csv_cell(x.get("source_group")),
-                _clean_csv_cell(x.get("license_grade") or "unknown"),
+                _clean_csv_cell(lic_cell),
                 _clean_csv_cell(x.get("first_seen_at") or exported_at),
             ]
         )
-    content = buf.getvalue().rstrip("\n")
+    body_text = buf.getvalue().rstrip("\n")
+    content = body_text if raw_headers else ("\ufeff" + body_text)
     return (
         {
             "ok": True,
-            "format": "csv",
+            "format": "csv_raw" if raw_headers else "csv",
             "count": len(items),
             "filename": f"intel-bureau-links-{exported_at[:10]}.csv",
             "content": content,
@@ -409,11 +575,29 @@ def _format_txt(items: list[dict[str, Any]], exported_at: str) -> tuple[dict[str
         x = _normalize_link_item(raw)
         if x.get("id") is not None:
             exported_ids.append(int(x["id"]))
-        title = str(x.get("title") or x.get("norm_url") or "").strip()
+        cat_label = _friendly_category_label(x)
+        title = " ".join(str(x.get("title") or x.get("norm_url") or "").split()).strip()
+        summary = " ".join(str(x.get("summary_cn") or x.get("summary") or "").split()).strip()
+        if summary and summary != title:
+            if len(summary) > 160:
+                summary = summary[:157] + "..."
+            line1 = f"[{cat_label}] {title} — {summary}"
+        else:
+            line1 = f"[{cat_label}] {title}"
         url = str(x.get("norm_url") or "").strip()
         passcode = str(x.get("passcode") or "").strip()
         line2 = f"{url} 提取码：{passcode}" if passcode else url
-        blocks.append(f"{title}\n{line2}")
+        block_lines = [line1, line2]
+        src_group = str(x.get("source_group") or "").strip()
+        stars = x.get("stars")
+        meta_parts: list[str] = []
+        if src_group:
+            meta_parts.append(f"来源群：{src_group}")
+        if str(x.get("kind") or "").lower() == "github" and stars is not None:
+            meta_parts.append(f"Stars：{int(stars):,}")
+        if meta_parts:
+            block_lines.append(" ｜ ".join(meta_parts))
+        blocks.append("\n".join(block_lines))
     return (
         {
             "ok": True,
@@ -421,6 +605,103 @@ def _format_txt(items: list[dict[str, Any]], exported_at: str) -> tuple[dict[str
             "count": len(blocks),
             "filename": f"intel-bureau-links-{exported_at[:10]}.txt",
             "content": "\n\n".join(blocks),
+        },
+        exported_ids,
+    )
+
+
+def _list_md_bucket(kind: str) -> str:
+    k = (kind or "web").strip().lower()
+    if k == "netdisk":
+        return "netdisk"
+    if k == "github":
+        return "github"
+    if k in ("wechat_article", "x"):
+        return "articles"
+    if k in _SITE_KIND_SET:
+        return "sites"
+    return "leads"
+
+
+def _format_list_md(items: list[dict[str, Any]], exported_at: str) -> tuple[dict[str, Any], list[int]]:
+    """全分类通用中文 Markdown 资料清单（按 5 大分类分组，清晰可读）。"""
+    bucket_order = (
+        ("netdisk", "网盘资源"),
+        ("github", "GitHub 开源项目"),
+        ("articles", "公众号与 X 精选"),
+        ("sites", "精品网站与文档"),
+        ("leads", "待复核线索"),
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {k: [] for k, _ in bucket_order}
+    exported_ids: list[int] = []
+    for raw in items:
+        x = _normalize_link_item(raw)
+        if x.get("id") is not None:
+            exported_ids.append(int(x["id"]))
+        grouped[_list_md_bucket(str(x.get("kind") or "web"))].append(x)
+
+    summary_parts = [f"{label} {len(grouped[bkey])} 条" for bkey, label in bucket_order if grouped[bkey]]
+    lines = [
+        f"# 资料链接清单（{exported_at[:10]}）",
+        "",
+        f"> 共导出 **{len(items)}** 条已授权公开资料" + (f"：{' · '.join(summary_parts)}" if summary_parts else ""),
+        "",
+    ]
+    for bkey, label in bucket_order:
+        bucket_items = grouped[bkey]
+        if not bucket_items:
+            continue
+        lines.extend([f"## {label}（{len(bucket_items)} 条）", ""])
+        for idx, x in enumerate(bucket_items, start=1):
+            title = " ".join(str(x.get("title") or x.get("norm_url") or "未命名资料").split()).strip()
+            summary = " ".join(str(x.get("summary_cn") or x.get("summary") or "").split()).strip()
+            url = str(x.get("final_url") or x.get("norm_url") or "").strip()
+            passcode = str(x.get("passcode") or "").strip()
+            kind = str(x.get("kind") or "web").strip().lower()
+            src_group = str(x.get("source_group") or "").strip()
+            disc_at = str(x.get("first_seen_at") or x.get("last_seen_at") or "").strip()
+            disc_fmt = disc_at[:16].replace("T", " ") if len(disc_at) >= 16 else disc_at
+
+            lines.append(f"### {idx}. {title}")
+            if summary and summary != title:
+                lines.append(f"- **简介**：{summary}")
+            if kind == "netdisk":
+                prov_label = _PROVIDER_LABELS_CN.get(str(x.get("provider") or "").lower(), str(x.get("provider") or "网盘"))
+                link_line = f"- **网盘链接**：{url}（{prov_label}）"
+                if passcode:
+                    link_line += f" ｜ **提取码**：`{passcode}`"
+                lines.append(link_line)
+            else:
+                lines.append(f"- **链接**：{url}")
+            if kind == "github":
+                gh_parts: list[str] = []
+                lic_txt = _friendly_license_label(x)
+                if lic_txt:
+                    gh_parts.append(f"**开源协议**：{lic_txt}")
+                stars = x.get("stars")
+                if stars is not None:
+                    gh_parts.append(f"**Stars**：{int(stars):,}")
+                lang = str(x.get("language") or "").strip()
+                if lang:
+                    gh_parts.append(f"**语言**：{lang}")
+                if gh_parts:
+                    lines.append("- " + " ｜ ".join(gh_parts))
+            foot_parts: list[str] = []
+            if src_group:
+                foot_parts.append(f"**来源群**：{src_group}")
+            if disc_fmt:
+                foot_parts.append(f"**发现时间**：{disc_fmt}")
+            if foot_parts:
+                lines.append("- " + " ｜ ".join(foot_parts))
+            lines.append("")
+
+    return (
+        {
+            "ok": True,
+            "format": "list_md",
+            "count": len(items),
+            "filename": f"intel-bureau-list-{exported_at[:10]}.md",
+            "content": "\n".join(lines).rstrip() + "\n",
         },
         exported_ids,
     )
@@ -493,7 +774,11 @@ async def list_links(
 
     handled_val = (handled or "all").strip().lower()
     if handled_val not in _VALID_HANDLED:
-        raise ApiError(400, "invalid_handled", f"handled 必须是 all / new / exported / ignored，收到：{handled_val}")
+        raise ApiError(
+            400,
+            "invalid_handled",
+            f"handled 必须是 all / new / exported / ignored / handled / archived / unhandled，收到：{handled_val}",
+        )
 
     sort_val = (sort or "recent").strip().lower()
     if sort_val not in _VALID_SORTS:
@@ -530,12 +815,50 @@ async def list_links(
         counts = _normalize_counts(None)
         tracks = _resolve_track_options(ctx)
 
+    gstats_fn = getattr(ctx.store, "get_export_group_stats", None)
+    gstats = await asyncio.to_thread(gstats_fn) if callable(gstats_fn) else {}
+
     return {
         "ok": True,
         "items": [_normalize_link_item(x) for x in raw_items],
         "total": total,
         "counts": counts,
         "tracks": tracks,
+        "group_stats": {
+            "authorized_groups_count": int(gstats.get("authorized_groups_count") or 0),
+            "unauthorized_groups_count": int(gstats.get("unauthorized_groups_count") or 0),
+            "unauthorized_netdisk_groups": int(gstats.get("unauthorized_netdisk_groups") or 0),
+            "total_public_groups": int(gstats.get("total_public_groups") or 0),
+            "exportable_links": int(gstats.get("exportable_links") or 0),
+        },
+    }
+
+
+@router.get("/links/stats")
+async def links_stats(
+    confidential: str | None = None,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    """全 Tab 统一链接与公开群授权统计（严守实时 NDA 隔离）。"""
+    assert_public_only(confidential, "公开链接统计接口严禁请求涉密签约群数据")
+    _ensure_store_links(ctx)
+    stats_fn = getattr(ctx.store, "get_link_stats", None)
+    if callable(stats_fn):
+        data = await asyncio.to_thread(stats_fn)
+    else:
+        data = {}
+    return {
+        "ok": True,
+        "total_links": int(data.get("total_links") or 0),
+        "exportable_links": int(data.get("exportable_links") or 0),
+        "public_netdisk": int(data.get("public_netdisk") or 0),
+        "exportable_netdisk": int(data.get("exportable_netdisk") or 0),
+        "counts": _normalize_counts(data.get("counts")),
+        "authorized_groups_count": int(data.get("authorized_groups_count") or 0),
+        "unauthorized_groups_count": int(data.get("unauthorized_groups_count") or 0),
+        "unauthorized_netdisk_groups": int(data.get("unauthorized_netdisk_groups") or 0),
+        "total_public_groups": int(data.get("total_public_groups") or 0),
+        "link_groups_total": int(data.get("link_groups_total") or 0),
     }
 
 
@@ -558,9 +881,13 @@ async def today_gold(
         "sites_and_articles_top5": [_normalize_link_item(x) for x in (data.get("sites_and_articles_top5") or [])],
         "stats": {
             "total_links": int(stats_raw.get("total_links") or 0),
+            "exportable_links": int(stats_raw.get("exportable_links") or 0),
             "public_netdisk": int(stats_raw.get("public_netdisk") or 0),
             "exportable_netdisk": int(stats_raw.get("exportable_netdisk") or 0),
             "unauthorized_netdisk_groups": int(stats_raw.get("unauthorized_netdisk_groups") or 0),
+            "authorized_groups_count": int(stats_raw.get("authorized_groups_count") or 0),
+            "unauthorized_groups_count": int(stats_raw.get("unauthorized_groups_count") or 0),
+            "total_public_groups": int(stats_raw.get("total_public_groups") or 0),
         },
     }
 
@@ -593,6 +920,12 @@ async def backfill_links(request: Request, ctx: AppContext = Depends(get_ctx)) -
             config_dir=ctx.paths.config,
         )
     ctx.bus.publish("overview.dirty", {})
+    try:
+        from bureau.research.link_enricher import schedule_lightweight_l1_enrich
+
+        schedule_lightweight_l1_enrich(ctx, reason="links_backfill")
+    except Exception:  # noqa: BLE001
+        pass
     return {"ok": True, "stats": dict(stats or {})}
 
 
@@ -647,6 +980,7 @@ async def manual_paste_links(request: Request, ctx: AppContext = Depends(get_ctx
 
 
 @router.get("/links/export-safe-groups")
+@router.get("/links/export-groups")
 async def list_export_safe_groups(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
     _ensure_store_links(ctx)
     rows = await asyncio.to_thread(ctx.store.list_export_safe_groups)
@@ -666,7 +1000,19 @@ async def list_export_safe_groups(ctx: AppContext = Depends(get_ctx)) -> dict[st
         is_conf = bool(g.get("confidential"))
         high_risk = bool(g.get("high_risk_hint")) or bool(auto_reasons) or is_conf
         netdisk_cnt = int(g.get("netdisk_count") or 0)
-        raw_link_cnt = g.get("link_count") if g.get("link_count") is not None else g.get("total_link_count")
+        raw_link_cnt = g.get("total_link_count") if g.get("total_link_count") is not None else g.get("link_count")
+        tot_cnt = int(raw_link_cnt if raw_link_cnt is not None else netdisk_cnt)
+        kind_counts = dict(g.get("kind_counts") or {}) if isinstance(g.get("kind_counts"), dict) else {}
+        if not kind_counts:
+            kind_counts = {
+                "netdisk": netdisk_cnt,
+                "github": 0,
+                "wechat_article": 0,
+                "x": 0,
+                "articles": 0,
+                "sites": max(0, tot_cnt - netdisk_cnt),
+                "manual_lead": 0,
+            }
         enriched.append(
             {
                 **g,
@@ -675,13 +1021,34 @@ async def list_export_safe_groups(ctx: AppContext = Depends(get_ctx)) -> dict[st
                 "confidential": is_conf,
                 "export_safe": False if is_conf else bool(g.get("export_safe")),
                 "netdisk_count": netdisk_cnt,
-                "link_count": int(raw_link_cnt if raw_link_cnt is not None else netdisk_cnt),
+                "total_link_count": tot_cnt,
+                "link_count": tot_cnt,
+                "kind_counts": kind_counts,
                 "high_risk_hint": high_risk,
                 "risk_reasons": reasons,
             }
         )
-    enriched.sort(key=lambda x: (-int(x.get("netdisk_count") or 0), str(x.get("group_name") or "")))
-    return {"ok": True, "groups": enriched, "items": enriched}
+    enriched.sort(
+        key=lambda x: (
+            -int(x.get("netdisk_count") or 0),
+            -int(x.get("total_link_count") or 0),
+            str(x.get("group_name") or ""),
+        )
+    )
+    gstats_fn = getattr(ctx.store, "get_export_group_stats", None)
+    gstats = await asyncio.to_thread(gstats_fn) if callable(gstats_fn) else {}
+    return {
+        "ok": True,
+        "groups": enriched,
+        "items": enriched,
+        "summary": {
+            "authorized_groups_count": int(gstats.get("authorized_groups_count") or 0),
+            "unauthorized_groups_count": int(gstats.get("unauthorized_groups_count") or 0),
+            "unauthorized_netdisk_groups": int(gstats.get("unauthorized_netdisk_groups") or 0),
+            "total_public_groups": int(gstats.get("total_public_groups") or 0),
+            "link_groups_total": int(gstats.get("link_groups_total") or 0),
+        },
+    }
 
 
 @router.put("/links/export-safe-groups")
@@ -740,35 +1107,32 @@ async def export_links(request: Request, ctx: AppContext = Depends(get_ctx)) -> 
 
     fmt = str(body.get("format") or "manifest_json").strip().lower()
     if fmt not in _VALID_FORMATS:
-        raise ApiError(400, "invalid_format", "format 只能是 manifest_json / csv / txt / bundle_md")
+        raise ApiError(400, "invalid_format", "format 只能是 manifest_json / csv / csv_raw / txt / bundle_md / list_md")
 
-    raw_ids = body.get("link_ids")
+    raw_ids = body.get("link_ids") if "link_ids" in body else body.get("ids")
     link_ids: list[int] | None = None
     if raw_ids is not None:
         if not isinstance(raw_ids, list):
             raise ApiError(400, "invalid_link_ids", "link_ids 必须是整数数组")
-        link_ids = []
+        parsed_ids: list[int] = []
         for x in raw_ids:
             if isinstance(x, bool) or not isinstance(x, int) or x <= 0:
                 raise ApiError(400, "invalid_link_ids", "link_ids 中的每一项都必须是正整数")
-            link_ids.append(x)
+            parsed_ids.append(x)
+        # 空数组视作未勾选，回退为按当前 filters 全量导出
+        link_ids = parsed_ids if parsed_ids else None
 
-    raw_filters = body.get("filters")
-    if raw_filters is not None and not isinstance(raw_filters, dict):
-        raise ApiError(400, "invalid_filters", "filters 必须是对象")
-    filters = {
-        k: v
-        for k, v in dict(raw_filters or {}).items()
-        if k in _ALLOWED_EXPORT_FILTERS and v not in (None, "")
-    }
-    if "since_days" in filters:
-        try:
-            sd = int(filters["since_days"])
-            if sd < 1:
-                raise ApiError(400, "invalid_filters", "filters.since_days 必须是正整数")
-            filters["since_days"] = sd
-        except (TypeError, ValueError):
-            raise ApiError(400, "invalid_filters", "filters.since_days 必须是正整数") from None
+    filters = _parse_export_filters(body)
+
+    raw_limit = body.get("limit", _DEFAULT_EXPORT_LIMIT)
+    if isinstance(raw_limit, bool):
+        raise ApiError(400, "invalid_limit", f"limit 必须是 1~{_MAX_EXPORT_LIMIT} 之间的正整数")
+    try:
+        export_limit = int(raw_limit)
+    except (TypeError, ValueError):
+        raise ApiError(400, "invalid_limit", f"limit 必须是 1~{_MAX_EXPORT_LIMIT} 之间的正整数") from None
+    if export_limit < 1 or export_limit > _MAX_EXPORT_LIMIT:
+        raise ApiError(400, "invalid_limit", f"limit 必须是 1~{_MAX_EXPORT_LIMIT} 之间的正整数")
 
     write_local = bool(body.get("write_local_manifest", False))
     mark_exported = bool(body.get("mark_exported", False))
@@ -778,6 +1142,7 @@ async def export_links(request: Request, ctx: AppContext = Depends(get_ctx)) -> 
         _call_compatible,
         ctx.store.get_exportable_links,
         link_ids=link_ids,
+        limit=export_limit,
         **filters,
     )
     items = list(pool or [])
@@ -801,9 +1166,13 @@ async def export_links(request: Request, ctx: AppContext = Depends(get_ctx)) -> 
             allowed_root=ctx.paths.data,
         )
     elif fmt == "csv":
-        payload, exported_ids = _format_csv(items, exported_at)
+        payload, exported_ids = _format_csv(items, exported_at, raw_headers=False)
+    elif fmt == "csv_raw":
+        payload, exported_ids = _format_csv(items, exported_at, raw_headers=True)
     elif fmt == "txt":
         payload, exported_ids = _format_txt(items, exported_at)
+    elif fmt == "list_md":
+        payload, exported_ids = _format_list_md(items, exported_at)
     else:
         payload, exported_ids = _format_bundle_md(items, exported_at)
 
@@ -829,12 +1198,16 @@ async def enrich_links_batch(request: Request, ctx: AppContext = Depends(get_ctx
     if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1 or raw_limit > 200:
         raise ApiError(400, "invalid_limit", "limit 必须是 1~200 之间的正整数")
 
+    mode_val = str(body.get("mode") or "auto").strip().lower()
+    if mode_val not in _VALID_ENRICH_MODES:
+        raise ApiError(400, "invalid_mode", "mode 只能是 auto / metadata_only / llm")
+
     fn = getattr(enricher, "enrich_batch", None)
     if not callable(fn):
         raise ApiError(501, "not_implemented", "缺少 link_enricher.enrich_batch 实现")
 
     try:
-        res = await _call_maybe_async(fn, ctx.store, ctx, limit=raw_limit)
+        res = await _call_maybe_async(fn, ctx.store, ctx, limit=raw_limit, mode=mode_val)
     except Exception as exc:  # noqa: BLE001
         if _is_paid_model_blocked(exc):
             raise ApiError(
@@ -848,20 +1221,29 @@ async def enrich_links_batch(request: Request, ctx: AppContext = Depends(get_ctx
     data = dict(res) if isinstance(res, dict) else {}
     raw_items = data.get("items") if isinstance(data.get("items"), list) else []
     enriched_cnt = int(data.get("enriched") or 0)
+    metadata_cnt = int(data.get("metadata_enriched") if data.get("metadata_enriched") is not None else enriched_cnt)
+    llm_cnt = int(data.get("llm_enriched") if data.get("llm_enriched") is not None else (data.get("ai_enriched") or 0))
     skipped_cnt = int(data.get("skipped") or 0)
     failed_cnt = int(data.get("failed") or 0)
     blocked_paid_cnt = int(data.get("blocked_paid") or 0)
     processed_cnt = int(data.get("processed") if data.get("processed") is not None else (enriched_cnt + skipped_cnt + failed_cnt))
     tokens_used = int(data.get("tokens_used") or 0)
+    detail_msg = str(data.get("detail") or "").strip()
 
     return {
         "ok": True,
+        "mode": str(data.get("mode") or mode_val),
         "processed": processed_cnt,
         "enriched": enriched_cnt,
+        "metadata_enriched": metadata_cnt,
+        "llm_enriched": llm_cnt,
+        "ai_enriched": llm_cnt,
         "skipped": skipped_cnt,
         "failed": failed_cnt,
         "blocked_paid": blocked_paid_cnt,
         "tokens_used": tokens_used,
+        "ai_skipped_reason": data.get("ai_skipped_reason"),
+        "detail": detail_msg,
         "items": [_normalize_link_item(x) if isinstance(x, dict) and "norm_url" in x else x for x in raw_items],
     }
 
@@ -878,9 +1260,64 @@ async def pan_workbench_status(ctx: AppContext = Depends(get_ctx)) -> dict[str, 
     return {"ok": True, **health}
 
 
+@router.post("/links/connectors/pan-workbench/test")
+async def pan_workbench_test_and_enable(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """原地一键开启/更新配置并测活本机《禾杨云盘工坊》连接器（复用全部配置校验与 SSRF 护栏）。"""
+    from bureau.api.routes_config import _is_non_local_admin_request, apply_settings
+    from bureau.connectors.pan_workbench import ConnectorError, check_health, resolve_connector_config
+
+    body = await json_body(request)
+    has_patch_fields = any(k in body for k in ("enabled", "base_url", "pan_access_token", "clear_pan_access_token"))
+    should_save = bool(body.get("save", has_patch_fields))
+    saved = False
+
+    if should_save and has_patch_fields:
+        pw_patch: dict[str, Any] = {}
+        for k in ("enabled", "base_url", "pan_access_token", "clear_pan_access_token"):
+            if k in body:
+                pw_patch[k] = body[k]
+        apply_settings(
+            ctx,
+            {"connectors": {"pan_workbench": pw_patch}},
+            remote_request=_is_non_local_admin_request(request, ctx),
+        )
+        ctx.overview_cache.clear()
+        ctx.bus.publish("overview.dirty", {})
+        saved = True
+        try:
+            health = await check_health(ctx)
+        except ConnectorError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.message, exc.hint) from None
+        return {"ok": True, "saved": saved, **health}
+
+    # 仅测试连接（不改配置）
+    cur = resolve_connector_config(ctx)
+    temp_cfg: dict[str, Any] = {
+        "connectors": {
+            "pan_workbench": {
+                "enabled": True if body.get("enabled") is None else bool(body.get("enabled")),
+                "base_url": str(body.get("base_url") or cur["base_url"]),
+                "timeout_sec": cur["timeout_sec"],
+            }
+        },
+        "secrets": {
+            "connectors": {
+                "pan_workbench": {
+                    "pan_access_token": str(body.get("pan_access_token") if body.get("pan_access_token") is not None else cur["pan_access_token"]),
+                }
+            }
+        },
+    }
+    try:
+        health = await check_health(temp_cfg)
+    except ConnectorError as exc:
+        raise ApiError(exc.status_code, exc.code, exc.message, exc.hint) from None
+    return {"ok": True, "saved": False, **health}
+
+
 @router.post("/links/connectors/pan-workbench/check-and-relay")
 async def pan_workbench_check_and_relay(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    """M3：可选外部网盘连接器测活并四线分流（6 核心盘异步转存换链 / 7 扩展盘仅测活归拼包池）。"""
+    """M3：可选外部网盘连接器测活并四线分流（支持显式 link_ids 或按当前 filters 自动捞取合规网盘）。"""
     from bureau.connectors.pan_workbench import ConnectorError, check_and_relay, resolve_connector_config
 
     _ensure_store_links(ctx)
@@ -889,11 +1326,37 @@ async def pan_workbench_check_and_relay(request: Request, ctx: AppContext = Depe
             400,
             "connector_disabled",
             "可选外部网盘连接器尚未启用",
-            "请先在「系统设置 → 链接拓展与可选连接器」中开启后再试",
+            "请先在「系统设置 → 链接拓展与可选连接器」或本页一键对接弹窗中开启后再试",
         )
 
     body = await json_body(request)
-    link_ids = _parse_positive_link_ids(body.get("link_ids"), required=True)
+    raw_ids = body.get("link_ids")
+    has_filters = isinstance(body.get("filters"), dict) or bool(body.get("use_filters"))
+    if raw_ids is not None and (not isinstance(raw_ids, list) or len(raw_ids) > 0 or not has_filters):
+        link_ids = _parse_positive_link_ids(raw_ids, required=True)
+    elif has_filters:
+        filters = _parse_export_filters(body)
+        filters["kind"] = "netdisk"
+        pool = await asyncio.to_thread(
+            _call_compatible,
+            ctx.store.get_exportable_links,
+            limit=200,
+            **filters,
+        )
+        link_ids = [int(r["id"]) for r in (pool or []) if r.get("id") is not None]
+        if not link_ids:
+            return {
+                "ok": True,
+                "dry_check_only": bool(body.get("dry_check_only", False)),
+                "matched_count": 0,
+                "task_id": None,
+                "core_relayed": [],
+                "extended_checked": [],
+                "skipped_blocked": [],
+                "detail": "当前筛选条件下暂无已授权公开群的可发送网盘链接",
+            }
+    else:
+        link_ids = _parse_positive_link_ids(raw_ids, required=True)
 
     raw_targets = body.get("target_providers")
     target_providers: list[str] | None = None
@@ -920,6 +1383,8 @@ async def pan_workbench_check_and_relay(request: Request, ctx: AppContext = Depe
         )
     except ConnectorError as exc:
         raise ApiError(exc.status_code, exc.code, exc.message, exc.hint) from None
+    if isinstance(res, dict):
+        res.setdefault("matched_count", len(link_ids))
     return res
 
 

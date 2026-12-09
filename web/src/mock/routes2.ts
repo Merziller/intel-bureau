@@ -54,7 +54,7 @@ function ensureMobileSettings(s: SettingsDTO): void {
   s.research = deepMerge({ allow_tun_fake_ip: false, proxy_url: '' }, (s.research ?? {}) as Record<string, unknown>)
   s.llm = deepMerge({
     auto_batch_policy: 'free_only',
-    free_model_allowlist: ['offline', 'ollama/*', 'gptfree-pool/*', 'free/*'],
+    free_model_allowlist: ['offline', 'ollama/*', 'gptfree-pool/*', 'free/*', 'codex_cli', 'codex_cli/*'],
   }, (s.llm ?? {}) as Record<string, unknown>)
   s.link_enrich = deepMerge(structuredClone(DEFAULT_LINK_ENRICH) as unknown as Record<string, unknown>, (s.link_enrich ?? {}) as Record<string, unknown>) as Partial<LinkEnrichSettings>
   s.connectors = deepMerge(structuredClone(DEFAULT_CONNECTORS) as unknown as Record<string, unknown>, (s.connectors ?? {}) as Record<string, unknown>) as Partial<ConnectorsSettings>
@@ -210,6 +210,14 @@ export const ROUTES_B: Route[] = [
     const researchPatch = rawBody.research && typeof rawBody.research === 'object' && !Array.isArray(rawBody.research)
       ? rawBody.research as Record<string, unknown>
       : null
+    if (researchPatch) {
+      if (researchPatch.clear_github_token === true) {
+        delete researchPatch.clear_github_token
+        researchPatch.github_token = null
+      } else if ('clear_github_token' in researchPatch) {
+        delete researchPatch.clear_github_token
+      }
+    }
     if (researchPatch && 'proxy_url' in researchPatch) {
       const p = researchPatch.proxy_url
       if (p === null || (typeof p === 'string' && !p.trim())) {

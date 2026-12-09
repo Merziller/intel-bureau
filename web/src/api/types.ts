@@ -314,7 +314,7 @@ export type VaultLinkKind =
   | 'manual_lead'
   | 'noise'
 
-export type LicenseGrade = 'green' | 'yellow' | 'red' | 'unknown'
+export type LicenseGrade = 'green' | 'yellow' | 'red' | 'unknown' | 'pending_verify'
 export type HandledState = 'new' | 'exported' | 'ignored'
 export type PasscodeConfidence = 'explicit' | 'inferred' | 'none'
 
@@ -378,7 +378,11 @@ export interface VaultLinkDTO {
   latest_context?: string | null
   latest_sender?: string | null
   child_count?: number
+  child_netdisk_count?: number
   exportable?: boolean
+  export_safe?: boolean
+  source_group_name?: string | null
+  unauthorized_group_names?: string[]
   author?: string | null
   readme_warnings?: string[]
   warnings?: string[]
@@ -451,12 +455,34 @@ export interface LinksQuery {
   track?: string
   license_grade?: string
   exportable_only?: boolean
-  handled?: 'all' | HandledState
+  handled?: 'all' | 'handled' | 'archived' | 'unhandled' | HandledState
   q?: string
   since_days?: number
   sort?: 'recent' | 'mentions' | 'stars'
   limit?: number
   offset?: number
+}
+
+export interface LinksStatsDTO {
+  ok?: boolean
+  total_links: number
+  exportable_links?: number
+  public_netdisk: number
+  exportable_netdisk: number
+  counts?: LinksCountsDTO
+  authorized_groups_count?: number
+  unauthorized_groups_count?: number
+  unauthorized_netdisk_groups?: number
+  total_public_groups?: number
+  link_groups_total?: number
+}
+
+export interface LinksGroupStatsDTO {
+  authorized_groups_count: number
+  unauthorized_groups_count: number
+  unauthorized_netdisk_groups: number
+  total_public_groups: number
+  exportable_links?: number
 }
 
 export interface LinksListDTO {
@@ -465,6 +491,8 @@ export interface LinksListDTO {
   total: number
   counts: LinksCountsDTO
   tracks: Array<string | VaultTrackOption>
+  group_stats?: LinksGroupStatsDTO
+  stats?: Partial<LinksStatsDTO>
 }
 
 export interface TodayGoldStatsDTO {
@@ -516,6 +544,7 @@ export interface ExportSafeGroupDTO {
   netdisk_count: number
   link_count?: number
   total_link_count?: number
+  kind_counts?: Record<string, number>
   high_risk_hint: boolean
   high_risk_matched?: string[]
   risk_reasons?: string[]
@@ -526,6 +555,12 @@ export interface ExportSafeGroupsDTO {
   ok: boolean
   groups?: ExportSafeGroupDTO[]
   items?: ExportSafeGroupDTO[]
+  summary?: {
+    authorized_groups_count?: number
+    unauthorized_groups_count?: number
+    unauthorized_netdisk_groups?: number
+    total_public_groups?: number
+  }
 }
 
 export interface ExportSafeGroupUpdate {
@@ -538,7 +573,7 @@ export interface ExportSafeGroupsSaveResult {
   updated: number
 }
 
-export type LinksExportFormat = 'manifest_json' | 'csv' | 'txt' | 'bundle_md'
+export type LinksExportFormat = 'manifest_json' | 'csv' | 'txt' | 'list_md' | 'bundle_md'
 
 export interface LinksExportRequest {
   format: LinksExportFormat
@@ -635,20 +670,27 @@ export interface LinkEnrichResultDTO {
 
 export interface LinkEnrichBatchRequest {
   limit?: number
+  mode?: 'auto' | 'metadata_only' | 'llm'
 }
 
 export interface LinkEnrichBatchResultDTO {
   ok: boolean
+  mode?: string
   processed?: number
   enriched?: number
+  metadata_enriched?: number
+  llm_enriched?: number
+  ai_enriched?: number
   updated?: number
   skipped?: number
   failed?: number
   blocked_paid?: number
   tokens_used?: number
+  ai_skipped_reason?: string | null
   items?: VaultLinkDTO[]
   warnings?: string[]
   detail?: string
+  message?: string
 }
 
 export interface LinkLicenseNoticeDTO {
@@ -666,10 +708,20 @@ export interface PanWorkbenchStatusDTO {
   base_url: string
   version?: string | null
   detail?: string | null
+  saved?: boolean
+  error?: string | null
+}
+
+export interface PanWorkbenchTestRequest {
+  enabled?: boolean
+  base_url?: string
+  pan_access_token?: string | null
+  save?: boolean
 }
 
 export interface PanCheckAndRelayRequest {
-  link_ids: number[]
+  link_ids?: number[]
+  filters?: LinksExportRequest['filters']
   target_providers?: string[]
   dry_check_only?: boolean
 }
@@ -706,6 +758,7 @@ export interface PanSkippedBlockedItem {
 export interface PanCheckAndRelayResultDTO {
   ok: boolean
   dry_check_only?: boolean
+  matched_count?: number
   task_id?: string | null
   core_relayed: PanCoreRelayedItem[]
   extended_checked: PanExtendedCheckedItem[]

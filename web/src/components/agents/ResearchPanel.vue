@@ -61,6 +61,7 @@ const masks = ref<Record<string, string>>({})
 const form = ref<InstanceType<typeof SchemaForm> | null>(null)
 const busy = ref(false)
 const revealGh = ref(false)
+const clearGhToken = ref(false)
 const revealDs = ref(false)
 const showGhGuide = ref(false)
 const showOverride = ref(false)
@@ -90,6 +91,7 @@ watch(() => props.settings, (s) => {
   const f = initForm(ALL_FIELDS, cur)
   values.value = f.values
   masks.value = f.masks
+  clearGhToken.value = false
   if (f.values.provider === 'deepseek') showOverride.value = true
 }, { immediate: true })
 
@@ -113,8 +115,13 @@ async function save(): Promise<void> {
     out[k] = typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : def
   }
   const { max_features: mf, max_tokens_per_run: mt, max_duration_sec: md, ...research } = out
-  // 密钥留空 = 不修改：不放进补丁（后端约定空串或掩码也表示不修改）
+  // 密钥留空 = 不修改；若用户显式点了「清除已存令牌」则明确发 null / clear_github_token
   for (const k of RESEARCH_SECRET_KEYS) if (!research[k]) delete research[k]
+  const enteredGh = String(values.value.github_token ?? '').trim()
+  if (clearGhToken.value && !enteredGh) {
+    research.github_token = null
+    research.clear_github_token = true
+  }
   busy.value = true
   try {
     const s = await api.updateSettings(mergePatch(
@@ -123,6 +130,7 @@ async function save(): Promise<void> {
       patchAt(SP.maxTokensPerRun[0], mt),
       patchAt(SP.maxDurationSec[0], md),
     ))
+    clearGhToken.value = false
     emit('saved', s)
     notify.ok('联网研究设置已保存', { detail: '下一次运行开始生效' })
   } catch { /* toast */ } finally { busy.value = false }
@@ -162,7 +170,7 @@ async function save(): Promise<void> {
               GitHub 链接补全星数、语言、简介
             </HudSwitch>
             <div class="help">
-              直连 <code>api.github.com</code> 公开接口获取星数、主语言与简介（完全不依赖 DeepSeek）；匿名每小时限 60 次，填下方 GitHub Token 后提升至 <b>5000 次/小时</b>。
+              直连 <code>api.github.com</code> 公开接口获取星数、主语言与简介（完全不依赖 DeepSeek）；未填令牌约 45–60 次/小时，填入免费只读 PAT 后提升至 <b>5,000 次/小时</b>。
             </div>
           </div>
           <div class="sw-item">
@@ -178,20 +186,38 @@ async function save(): Promise<void> {
         <div class="field">
           <div class="lbl-row">
             <label class="lbl" for="rp-gh-token">
-              GitHub Token（可选）
+              GitHub Token（免费只读 PAT，可选）
               <span class="badge grey">密钥</span>
             </label>
-            <button type="button" class="guide-toggle" data-testid="btn-github-token-guide" @click="showGhGuide = !showGhGuide">
-              <Icon :name="showGhGuide ? 'chevronDown' : 'chevronRight'" :size="13" />
-              如何获取 GitHub Token？
-            </button>
+            <div class="gh-actions">
+              <button
+                v-if="masks.github_token && !clearGhToken"
+                type="button"
+                class="btn sm danger"
+                data-testid="btn-clear-gh-token"
+                @click="clearGhToken = true; setVal('github_token', '')"
+              >清除已存令牌</button>
+              <button
+                v-else-if="clearGhToken"
+                type="button"
+                class="btn sm ghost"
+                @click="clearGhToken = false"
+              >撤销清除</button>
+              <button type="button" class="guide-toggle" data-testid="btn-github-token-guide" @click="showGhGuide = !showGhGuide">
+                <Icon :name="showGhGuide ? 'chevronDown' : 'chevronRight'" :size="13" />
+                如何获取 GitHub Token？
+              </button>
+            </div>
           </div>
           <div class="secret-row">
             <input id="rp-gh-token" class="input mono" :type="revealGh ? 'text' : 'password'" autocomplete="new-password" spellcheck="false"
-              :placeholder="masks.github_token ? `已设置 ${masks.github_token}（留空不修改）` : '留空也可匿名使用（60 次/小时）；填入 ghp_ 或 github_pat_ 提升至 5000 次/小时'"
-              :value="String(values.github_token ?? '')" @input="setVal('github_token', ($event.target as HTMLInputElement).value)" />
+              :placeholder="clearGhToken ? '保存后将清空已存 GitHub Token（点击右侧「撤销清除」可恢复）' : (masks.github_token ? `已设置 ${masks.github_token}（留空保持不变）` : '未填令牌约 45–60 次/小时；填入免费只读 ghp_ / github_pat_ 提升至 5,000 次/小时')"
+              :value="String(values.github_token ?? '')" @input="clearGhToken = false; setVal('github_token', ($event.target as HTMLInputElement).value)" />
             <button type="button" class="btn sm ghost" @click="revealGh = !revealGh">{{ revealGh ? '隐藏' : '显示' }}</button>
           </div>
+          <span class="help">
+            未填令牌约 45–60 次/小时，填入免费只读 PAT 提升至 5,000 次/小时（仅需 Public Repositories 只读权限，切勿勾选写权限）。
+          </span>
         </div>
 
         <!-- 可展开：GitHub Token 获取直达教程 -->
@@ -295,6 +321,7 @@ async function save(): Promise<void> {
 .sw-item code { font-family: var(--font-num); font-size: 11.5px; color: var(--cyan); background: rgba(34, 228, 255, 0.08); padding: 1px 4px; border-radius: 2px; }
 
 .lbl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.gh-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .secret-row { display: flex; gap: 6px; }
 .guide-toggle {
   display: inline-flex;

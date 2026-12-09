@@ -68,6 +68,8 @@ llm:
     - "ollama/*"
     - "gptfree-pool/*"
     - "free/*"
+    - codex_cli
+    - "codex_cli/*"
   temperature: 0.2
   max_tokens: 8192
   concurrency: 3

@@ -83,6 +83,22 @@ def write_yaml_atomic(path: Path, data: dict[str, Any], header: str = "") -> Non
 
 _SETTINGS_HEADER = "# 情报局工作台设置（不含密钥）。由程序维护，手工修改后重启服务生效。\n"
 _SECRETS_HEADER = "# 情报局工作台密钥。不要提交到版本库，不要发给别人。\n"
+_LEGACY_DEFAULT_FREE_ALLOWLIST = frozenset({"offline", "ollama/*", "gptfree-pool/*", "free/*"})
+_DEFAULT_FREE_ALLOWLIST_LIST = ["offline", "ollama/*", "gptfree-pool/*", "free/*", "codex_cli", "codex_cli/*"]
+
+
+def _normalize_runtime_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """平滑升级旧版默认 free_model_allowlist（仅在未人工定制且等于旧默认 4 项时补齐 codex_cli）。"""
+    llm = settings.get("llm")
+    if isinstance(llm, dict):
+        al = llm.get("free_model_allowlist")
+        if al is None:
+            llm["free_model_allowlist"] = list(_DEFAULT_FREE_ALLOWLIST_LIST)
+        elif isinstance(al, list):
+            cleaned = [str(x).strip() for x in al if str(x or "").strip()]
+            if set(cleaned) == _LEGACY_DEFAULT_FREE_ALLOWLIST:
+                llm["free_model_allowlist"] = list(_DEFAULT_FREE_ALLOWLIST_LIST)
+    return settings
 
 
 class ConfigManager:
@@ -104,7 +120,7 @@ class ConfigManager:
                 else:
                     write_yaml_atomic(self.paths.settings, {}, _SETTINGS_HEADER)
             user = read_yaml(self.paths.settings)
-            self._settings = deep_merge(self._defaults, user)
+            self._settings = _normalize_runtime_settings(deep_merge(self._defaults, user))
             self._secrets = read_yaml(self.paths.secrets)
             if not get_path(self._secrets, "app.token"):
                 set_path(self._secrets, "app.token", _secrets.token_urlsafe(24))
@@ -129,7 +145,7 @@ class ConfigManager:
             user = read_yaml(self.paths.settings)
             user = deep_merge(user, patch)
             write_yaml_atomic(self.paths.settings, user, _SETTINGS_HEADER)
-            self._settings = deep_merge(self._defaults, user)
+            self._settings = _normalize_runtime_settings(deep_merge(self._defaults, user))
             return copy.deepcopy(self._settings)
 
     # ---------- secrets ----------

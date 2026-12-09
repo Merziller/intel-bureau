@@ -38,9 +38,19 @@ DEFAULT_FREE_MODEL_ALLOWLIST: tuple[str, ...] = (
     "ollama/*",
     "gptfree-pool/*",
     "free/*",
+    "codex_cli",
+    "codex_cli/*",
 )
 CLI_PROVIDERS = frozenset({"claude_code", "codex_cli", "agy_cli"})
 _CLOUD_PRESET_ALIASES = frozenset(k for k in PRESETS if k not in ("magpie", "ollama", "custom"))
+_DIRECT_PAID_PROVIDERS = frozenset({
+    "openai",
+    "anthropic",
+    "deepseek",
+    "gemini",
+    "google",
+    *_CLOUD_PRESET_ALIASES,
+})
 
 
 class PaidModelBlockedError(LLMError):
@@ -59,7 +69,7 @@ class PaidModelBlockedError(LLMError):
     ) -> None:
         super().__init__(
             message,
-            hint=hint or "后台自动批量任务已锁 free_only：仅允许显式免费白名单模型（offline / ollama/* / 本地 magpie 免费池），或由用户手动触发单条分析",
+            hint=hint or "后台自动批量任务已锁 free_only：仅允许显式免费白名单模型（offline / ollama/* / 本地 magpie 免费池 / codex_cli），或由用户手动触发单条分析",
             retryable=False,
         )
         self.provider = provider
@@ -225,7 +235,8 @@ def is_free_allowlisted(cfg: Any, provider: str, model: str | None = None) -> bo
     if prov == "offline":
         return _matches_allowlist(["offline", "offline/rules-v1"], allowlist)
 
-    if prov == "anthropic" or prov in _CLOUD_PRESET_ALIASES or prov == "openai":
+    # 直连云端付费商（openai / anthropic / deepseek / gemini / google / 其余云端预设）一律硬拒，绝不放行
+    if prov in _DIRECT_PAID_PROVIDERS:
         return False
 
     if prov == "ollama":
@@ -249,12 +260,14 @@ def is_free_allowlisted(cfg: Any, provider: str, model: str | None = None) -> bo
             return False
         return _matches_allowlist([mod, f"magpie/{mod}"], allowlist)
 
-    if prov == "openai_compat":
+    if prov in ("openai_compat", "openai_compatible"):
         oc = dict(_cfg_get(cfg, "llm.openai_compat", {}) or {})
         preset = str(oc.get("preset") or "magpie").strip().lower()
+        if preset in _DIRECT_PAID_PROVIDERS:
+            return False
         preset_cfg = PRESETS.get(preset, PRESETS["custom"])
         base_url = str(oc.get("base_url") or preset_cfg.get("base_url") or "").strip()
-        # 非回环云端接口（含 DeepSeek / OpenAI / Anthropic 中转 / OpenRouter 等）无论价格是否为 0 一律阻断
+        # 非回环云端接口（含 DeepSeek / OpenAI / Gemini / Anthropic 中转 / OpenRouter 等）无论价格是否为 0 一律阻断
         if not _is_loopback_url(base_url):
             return False
         eff_mod = mod or str(oc.get("model") or preset_cfg.get("model") or "").strip()
@@ -290,6 +303,8 @@ def _normalize_explicit_provider(explicit_provider: str | None) -> tuple[str | N
         return "openai_compat", raw
     if raw == "openai":
         return "openai_compat", "custom"
+    if raw == "openai_compatible":
+        return "openai_compat", None
     return raw, None
 
 
@@ -299,6 +314,7 @@ def _build_provider_from_cfg(
     *,
     preset_override: str | None = None,
     model_override: str | None = None,
+    strict_free_allowlist: list[str] | None = None,
 ) -> LLMProvider:
     if name not in PROVIDERS:
         raise ValueError(f"未知的模型提供方：{name}")
@@ -314,6 +330,8 @@ def _build_provider_from_cfg(
                 pcfg["base_url"] = "https://api.openai.com/v1"
         if model_override:
             pcfg["model"] = model_override
+        if strict_free_allowlist is not None:
+            pcfg["strict_free_allowlist"] = list(strict_free_allowlist)
     elif model_override:
         pcfg["model"] = model_override
     fx = float(_cfg_get(cfg, "llm.fx_usd_cny", 7.2) or 7.2)
@@ -401,6 +419,7 @@ def resolve_llm_for_mode(
 
     # ---------------- 1. auto_batch + free_only 零付费硬闸 ----------------
     if m == "auto_batch" and policy == "free_only":
+        strict_allowlist = _get_free_allowlist(cfg)
         if requested != "auto":
             if requested not in PROVIDERS:
                 raise PaidModelBlockedError(
@@ -409,7 +428,13 @@ def resolve_llm_for_mode(
                     model=exp_mod or "",
                 )
             check_cfg = _effective_cfg_for_check(exp_preset)
-            prov_obj = _build_provider_from_cfg(cfg, requested, preset_override=exp_preset, model_override=exp_mod)
+            prov_obj = _build_provider_from_cfg(
+                cfg,
+                requested,
+                preset_override=exp_preset,
+                model_override=exp_mod,
+                strict_free_allowlist=strict_allowlist,
+            )
             eff_model = exp_mod or prov_obj.model
             if not is_free_allowlisted(check_cfg, requested, eff_model):
                 raise PaidModelBlockedError(
@@ -433,7 +458,12 @@ def resolve_llm_for_mode(
         # requested == "auto"
         oc = dict(_cfg_get(cfg, "llm.openai_compat", {}) or {})
         oc_preset = str(oc.get("preset") or "magpie").strip().lower()
-        oc_prov = _build_provider_from_cfg(cfg, "openai_compat", model_override=exp_mod)
+        oc_prov = _build_provider_from_cfg(
+            cfg,
+            "openai_compat",
+            model_override=exp_mod,
+            strict_free_allowlist=strict_allowlist,
+        )
         oc_model = exp_mod or oc_prov.model
 
         # 若显式指定了 model，但无法命中本地免费白名单，立即拦截
@@ -475,8 +505,11 @@ def resolve_llm_for_mode(
                     reason=f"命中免费白名单（{why}）",
                 )
 
-        # 检查被显式加入白名单且在日限额内的免费 CLI
-        for cli_name in ("agy_cli", "codex_cli", "claude_code"):
+        # 检查被列入免费白名单且在日限额内的本机免费 CLI（优先 codex_cli；仅真实运行环境或显式配置了对应 CLI 块时自动探测）
+        for cli_name in ("codex_cli", "agy_cli", "claude_code"):
+            has_cli_cfg = isinstance(_cfg_get(cfg, f"llm.{cli_name}", None), dict)
+            if not should_probe and not has_cli_cfg:
+                continue
             cli_p = _build_provider_from_cfg(cfg, cli_name)
             if is_free_allowlisted(cfg, cli_name, cli_p.model) and cli_p.ready()[0]:
                 note = _format_cost_note(cli_name, cli_p.model, cli_p.cfg, is_free=True, is_cloud=cli_p.is_cloud, mode=m, policy=policy)

@@ -531,24 +531,36 @@ def test_export_formats_nda_gate_csv_cleaning_atomic_manifest_and_bundle_md(clie
     # 确认同目录无残留 .tmp 临时文件
     assert not list((app.paths.data / "exports").glob("*.tmp"))
 
-    # C. CSV 精确表头 & 清洗“链接：”防误判
+    # C. CSV 防 Excel 乱码 UTF-8 BOM + 中文友好表头 & 清洗“链接：”防误判；并验证 csv_raw 兼容英文表头
     r_csv = client.post("/api/links/export", json={"format": "csv", "link_ids": [id_safe_nd]})
     assert r_csv.status_code == 200
     csv_text = r_csv.json()["content"]
+    assert csv_text.startswith("\ufeff")
     assert "链接：" not in csv_text and "链接:" not in csv_text
-    rows = list(csv.reader(io.StringIO(csv_text)))
+    rows = list(csv.reader(io.StringIO(csv_text.lstrip("\ufeff"))))
     assert rows[0] == [
-        "title", "share_url", "passcode", "provider", "category", "tags",
-        "aliases", "summary", "source_group", "license_grade", "discovered_at",
+        "标题", "链接地址", "提取码", "来源平台", "分类", "标签",
+        "别名", "中文简介", "来源群", "开源许可", "发现时间",
     ]
     assert rows[1][0] == "高效工作流包"
     assert rows[1][1] == "https://pan.quark.cn/s/SafeCaseAaBb"
     assert rows[1][2] == "qk78"
 
-    # D. TXT 格式
+    r_csv_raw = client.post("/api/links/export", json={"format": "csv_raw", "link_ids": [id_safe_nd]})
+    assert r_csv_raw.status_code == 200
+    raw_rows = list(csv.reader(io.StringIO(r_csv_raw.json()["content"])))
+    assert raw_rows[0] == [
+        "title", "share_url", "passcode", "provider", "category", "tags",
+        "aliases", "summary", "source_group", "license_grade", "discovered_at",
+    ]
+
+    # D. TXT 格式（含分类、中文简介、链接/提取码与来源群）
     r_txt = client.post("/api/links/export", json={"format": "txt", "link_ids": [id_safe_nd]})
     assert r_txt.status_code == 200
-    assert r_txt.json()["content"] == "链接：高效工作流包\nhttps://pan.quark.cn/s/SafeCaseAaBb 提取码：qk78"
+    txt_content = r_txt.json()["content"]
+    assert txt_content.startswith("[夸克网盘] 链接：高效工作流包 — 含链接：详情见下方说明 第二行简介\n")
+    assert "https://pan.quark.cn/s/SafeCaseAaBb 提取码：qk78" in txt_content
+    assert "来源群：公开已授权群" in txt_content
 
     # E. bundle_md：开源协议绿灯合规过滤 + 声明 + mark_exported 仅标记真正导出项
     r_md = client.post(

@@ -747,7 +747,9 @@ def test_confidential_links_never_send_http_or_llm_requests(paths):
 # ---------------------------------------------------------------- 7. 示例配置开源中性默认校验
 
 def test_settings_example_m3_defaults_open_source_neutral(paths):
-    """验证 settings.example.yaml 中 M3 新增配置项齐备且 connectors.pan_workbench 默认关闭。"""
+    """验证 settings.example.yaml 中 M3 配置项齐备、pan_workbench 默认关闭，且运行时默认白名单自动包含 codex_cli。"""
+    from bureau.core.config import ConfigManager
+
     example_path = paths.root / "config" / "settings.example.yaml"
     data = yaml.safe_load(example_path.read_text(encoding="utf-8"))
     assert data["llm"]["auto_batch_policy"] == "free_only"
@@ -757,6 +759,9 @@ def test_settings_example_m3_defaults_open_source_neutral(paths):
     assert data["link_enrich"]["max_tokens_per_day"] == 60000
     assert data["link_enrich"]["max_hop_depth"] == 1
     assert data["connectors"]["pan_workbench"]["enabled"] is False
+    # 运行时 ConfigManager 平滑升级旧默认 4 项白名单，补齐 codex_cli / codex_cli/*
+    cm = ConfigManager(paths)
+    assert set(DEFAULT_FREE_MODEL_ALLOWLIST) <= set(cm.get("llm.free_model_allowlist"))
     assert classify_site_category("https://t.me/open_resources", kind="tg_channel")[0] == "tg_channel"
 
 

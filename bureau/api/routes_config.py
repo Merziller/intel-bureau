@@ -19,7 +19,7 @@ from bureau.core.security import MASK, is_unchanged_secret, mask_secret, token_o
 from bureau.integrations.netsafe import _valid_doh_endpoint
 from bureau.llm.base import LLMError, parse_json_text
 from bureau.llm.cli_detect import detect_all_clis
-from bureau.llm.factory import PROVIDERS, build_provider, llm_status, provider_schemas
+from bureau.llm.factory import DEFAULT_FREE_MODEL_ALLOWLIST, PROVIDERS, build_provider, llm_status, provider_schemas
 from bureau.llm.openai_compat import PRESETS, fetch_openai_models
 from bureau.llm.prompts import PROMPT_NAMES, load_prompt, save_prompt, validate_prompt
 
@@ -98,7 +98,7 @@ def settings_view(ctx: AppContext) -> dict[str, Any]:
     le_cfg.setdefault("max_tokens_per_day", 60000)
     out["link_enrich"] = le_cfg
     llm.setdefault("auto_batch_policy", "free_only")
-    llm.setdefault("free_model_allowlist", ["offline", "ollama/*", "gptfree-pool/*", "free/*"])
+    llm.setdefault("free_model_allowlist", list(DEFAULT_FREE_MODEL_ALLOWLIST))
     connectors = dict(out.get("connectors") or {})
     pw_cfg = dict(connectors.get("pan_workbench") or {}) if isinstance(connectors.get("pan_workbench"), dict) else {}
     pw_cfg.setdefault("enabled", False)
@@ -162,6 +162,19 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
                     secrets_patch.setdefault(prov, {})[k] = str(v).strip()
     research = patch.get("research") or {}
     research_secrets: dict[str, Any] = {}
+    clear_gh_token = research.pop("clear_github_token", False) is True
+    clear_ds_key = research.pop("clear_deepseek_api_key", False) is True
+    clear_res_pan_tok = research.pop("clear_pan_access_token", False) is True
+    if clear_gh_token:
+        research.pop("github_token", None)
+        deletes.append("research.github_token")
+    if clear_ds_key:
+        research.pop("deepseek_api_key", None)
+        deletes.append("research.deepseek_api_key")
+    if clear_res_pan_tok:
+        research.pop("pan_access_token", None)
+        deletes.append("research.pan_access_token")
+        deletes.append("connectors.pan_workbench.pan_access_token")
     for k in RESEARCH_SECRET_KEYS:
         if k in research:
             v = research.pop(k)
@@ -200,6 +213,11 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
         cblock = connectors.get(cname)
         if not isinstance(cblock, dict):
             continue
+        if cblock.pop("clear_pan_access_token", False) is True:
+            cblock.pop("pan_access_token", None)
+            deletes.append(f"connectors.{cname}.pan_access_token")
+            if cname == "pan_workbench":
+                deletes.append("research.pan_access_token")
         for k in ckeys:
             if k in cblock:
                 v = cblock.pop(k)
@@ -448,10 +466,14 @@ def _validate_v2(patch: dict[str, Any]) -> None:
         ("github_rpm_with_token", 1, 15000, True),
         ("max_hop_depth", 0, 1, True),
         ("ai_batch_size", 1, 20, True),
+        ("auto_l1_batch_limit", 0, 50, True),
     ):
         if key in le:
             _num("link_enrich", key, le[key], lo, hi, integer=integer)
-    for bkey in ("enabled", "github_releases_enabled", "github_readme_scan", "wechat_enabled", "x_enabled", "sites_enabled"):
+    for bkey in (
+        "enabled", "github_releases_enabled", "github_readme_scan",
+        "wechat_enabled", "x_enabled", "sites_enabled", "auto_l1_on_ingest",
+    ):
         if bkey in le and not isinstance(le[bkey], bool):
             raise ApiError(400, "invalid_settings", f"link_enrich.{bkey} 必须是 true / false")
     conns = patch.get("connectors") or {}
@@ -491,6 +513,7 @@ def get_settings(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 
 
 @router.put("/settings")
+@router.patch("/settings")
 async def put_settings(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
     apply_settings(ctx, await json_body(request), remote_request=_is_non_local_admin_request(request, ctx))
     ctx.overview_cache.clear()

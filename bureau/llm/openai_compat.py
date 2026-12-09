@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -39,9 +40,52 @@ _NON_TEXT_MODEL_HINTS: tuple[str, ...] = (
 _FAST_TEXT_HINTS: tuple[str, ...] = ("flash", "mini", "lite", "chat", "sonnet", "haiku", "turbo")
 
 
-def pick_local_text_model(models: list[str], *, preferred: str = "") -> str:
-    """从本机回环网关（如 Magpie :3425）实测 /models 列表中优选可用文本模型。"""
+def _model_matches_free_allowlist(
+    model_id: str,
+    allowlist: list[str],
+    *,
+    preset: str = "",
+    base_url: str = "",
+) -> bool:
+    mid = str(model_id or "").strip()
+    if not mid or not allowlist:
+        return False
+    p = str(preset or "").strip().lower()
+    parsed = urlparse(str(base_url or "").strip())
+    is_ollama = p == "ollama" or parsed.port == 11434
+    cands = [mid, f"{p}/{mid}" if p else "", f"openai_compat/{mid}"]
+    if is_ollama:
+        cands.extend(["ollama", f"ollama/{mid}"])
+    for cand in cands:
+        cl = cand.strip().lower()
+        if not cl:
+            continue
+        for pat in allowlist:
+            pl = str(pat or "").strip().lower()
+            if pl and fnmatch.fnmatchcase(cl, pl):
+                return True
+    return False
+
+
+def pick_local_text_model(
+    models: list[str],
+    *,
+    preferred: str = "",
+    strict_free_allowlist: list[str] | None = None,
+    preset: str = "",
+    base_url: str = "",
+) -> str:
+    """从本机回环网关（如 Magpie :3425）实测 /models 列表中优选可用文本模型。
+
+    当传入 ``strict_free_allowlist`` 时（auto_batch + free_only 硬锁），严格只允许选出命中白名单的模型，
+    绝不盲选或回退到非白名单付费模型（无合规候选则返回空字符串）。
+    """
     clean = [str(m).strip() for m in (models or []) if str(m).strip()]
+    if strict_free_allowlist is not None:
+        allow = [str(x).strip() for x in strict_free_allowlist if str(x or "").strip()]
+        clean = [m for m in clean if _model_matches_free_allowlist(m, allow, preset=preset, base_url=base_url)]
+        if not clean:
+            return ""
     if not clean:
         return preferred
     pref = (preferred or "").strip()
@@ -282,12 +326,36 @@ class OpenAICompatProvider(LLMProvider):
         timeout = httpx.Timeout(float(self.cfg.get("timeout_sec") or 120), connect=10)
         t0 = time.perf_counter()
         # 本机回环网关（如 Magpie :3425 / Ollama）强制 trust_env=False，避免系统代理劫持回环请求
+        raw_strict = self.cfg.get("strict_free_allowlist")
+        strict_allowlist = [str(x).strip() for x in raw_strict if str(x or "").strip()] if isinstance(raw_strict, (list, tuple)) else None
         async with httpx.AsyncClient(timeout=timeout, transport=self.transport, trust_env=self.is_cloud) as client:
             discovered_models: list[str] | None = None
             if not self.is_cloud and self.preset_name == "magpie" and not explicit_model:
                 discovered_models = await _fetch_local_models(client, self.base_url, headers)
                 if discovered_models:
-                    active_model = pick_local_text_model(discovered_models, preferred=active_model)
+                    picked = pick_local_text_model(
+                        discovered_models,
+                        preferred=active_model,
+                        strict_free_allowlist=strict_allowlist,
+                        preset=self.preset_name,
+                        base_url=self.base_url,
+                    )
+                    if strict_allowlist is not None and not picked:
+                        raise LLMError(
+                            "本地网关未发现命中免费白名单的可用模型，已拦截非白名单模型回退",
+                            hint="请检查本机免费号池状态或确认 llm.free_model_allowlist 配置",
+                            retryable=False,
+                        )
+                    if picked:
+                        active_model = picked
+            if strict_allowlist is not None and not _model_matches_free_allowlist(
+                active_model, strict_allowlist, preset=self.preset_name, base_url=self.base_url
+            ):
+                raise LLMError(
+                    f"零付费硬锁已拦截非白名单模型调用：{active_model}",
+                    hint="后台自动批跑仅允许命中 llm.free_model_allowlist 的免费模型",
+                    retryable=False,
+                )
             body: dict[str, Any] = {"model": active_model, "temperature": temperature, "max_tokens": max_tokens,
                                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
             if self.cfg.get("json_mode", True):
@@ -302,7 +370,19 @@ class OpenAICompatProvider(LLMProvider):
                         and ("knows no model" in resp.text.lower() or "model" in resp.text.lower())):
                     if discovered_models is None:
                         discovered_models = await _fetch_local_models(client, self.base_url, headers)
-                    fallback_model = pick_local_text_model(discovered_models or [], preferred="")
+                    fallback_model = pick_local_text_model(
+                        discovered_models or [],
+                        preferred="",
+                        strict_free_allowlist=strict_allowlist,
+                        preset=self.preset_name,
+                        base_url=self.base_url,
+                    )
+                    if strict_allowlist is not None and (not fallback_model or fallback_model == body["model"]):
+                        raise LLMError(
+                            f"免费白名单模型 {body['model']} 不可用（HTTP 404），且本地网关无其他免费白名单模型，已拦截付费模型回退",
+                            hint="零付费守护已阻止 404 自动切向付费模型，系统将安全保留基础元数据",
+                            retryable=False,
+                        )
                     if fallback_model and fallback_model != body["model"]:
                         active_model = fallback_model
                         body["model"] = active_model

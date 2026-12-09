@@ -253,6 +253,13 @@ class PipelineRunner:
             self._rc = None
             self._task = None
             self._lock.release()
+            if self._background and not rc.demo and not rc.dry_run and status in ("success", "partial"):
+                try:
+                    from bureau.research.link_enricher import schedule_lightweight_l1_enrich
+
+                    schedule_lightweight_l1_enrich(app, reason="daily_collect")
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def _run_stage(self, rc: RunContext, name: str) -> tuple[str, str]:
         store = self.app.store
