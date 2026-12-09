@@ -178,8 +178,96 @@ def _tidy(text: str) -> str:
     return s.strip()
 
 
-_WX_VARS = {"msg_title": "wx:msg_title", "msg_desc": "wx:msg_desc", "nickname": "wx:nickname",
-            "author": "wx:author"}
+_WX_VARS = {
+    "msg_title": "wx:msg_title",
+    "msg_desc": "wx:msg_desc",
+    "nickname": "wx:nickname",
+    "author": "wx:author",
+    "msg_source_url": "wx:msg_source_url",
+}
+
+_WX_SOURCE_URL_PATTERNS = (
+    re.compile(r"\bvar\s+msg_source_url\s*=\s*(?:htmlDecode\()?\s*[\"']([^\"'\n]{1,2000})[\"']", re.I),
+    re.compile(r"[\"']?msg_source_url[\"']?\s*[:=]\s*(?:htmlDecode\()?\s*[\"']([^\"'\n]{1,2000})[\"']", re.I),
+)
+_ANCHOR_DATA_ATTRS = ("data-href", "data-url", "data-link", "data-src-url")
+
+
+def _clean_js_url(raw: str) -> str:
+    """清理 HTML/微信内联 JS 字符串中的转义序列，严格保留 Base62 路径与参数大小写。"""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    # 微信内联脚本常见转义：\x26amp; / \x26 / \/
+    s = s.replace("\\x26amp;", "&").replace("\\x26", "&").replace("\\/", "/")
+    s = html.unescape(s).strip()
+    return s
+
+
+def _is_http_url(u: str) -> bool:
+    low = u.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        return False
+    rest = u.split("://", 1)[1]
+    host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+    return bool(host and "." in host)
+
+
+class _AnchorCollector(HTMLParser):
+    """独立全量锚点提取器：无视 <img> 包裹、跨多行或超长正文，完整收集 <a href> 与 data-href。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.urls: list[str] = []
+
+    def _collect(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag in ("a", "area"):
+            href = a.get("href")
+            if href:
+                self.urls.append(href)
+        for attr in _ANCHOR_DATA_ATTRS:
+            val = a.get(attr)
+            if val:
+                self.urls.append(val)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._collect(tag, attrs)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._collect(tag, attrs)
+
+
+def extract_all_anchors(html_str: str) -> list[str]:
+    """提取 HTML 正文全部外链锚点（包含包裹 <img>、跨多行、超 200 字的 <a>）、data-href 及微信 msg_source_url。
+
+    不改变现有 html_to_markdown 行为；保序去重且严保原始 URL 大小写（兼容 Base62 网盘路径）。
+    """
+    src = (html_str or "")[:MAX_HTML_CHARS]
+    if not src:
+        return []
+    collector = _AnchorCollector()
+    try:
+        collector.feed(src)
+        collector.close()
+    except Exception:  # noqa: BLE001 — 极端畸形 HTML 兜底保留已收集链接
+        pass
+
+    raw_candidates = list(collector.urls)
+    for pat in _WX_SOURCE_URL_PATTERNS:
+        for m in pat.finditer(src):
+            raw_candidates.append(m.group(1))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        cleaned = _clean_js_url(raw)
+        if not cleaned or not _is_http_url(cleaned):
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
 
 
 def html_to_markdown(source: str, *, root_id: str | None = None) -> HtmlDoc:
@@ -194,10 +282,24 @@ def html_to_markdown(source: str, *, root_id: str | None = None) -> HtmlDoc:
     root_text = "".join(s for s, in_root in conv.segs if in_root)
     body = root_text if conv.root_found and root_text.strip() else "".join(s for s, _ in conv.segs)
     meta = dict(conv.meta)
-    # 公众号页面把标题、作者等写在内联脚本变量里
+    # 公众号页面把标题、作者、阅读原文链接等写在内联脚本变量里
     for var, key in _WX_VARS.items():
-        m = re.search(r"\bvar\s+" + var + r"\s*=\s*(?:htmlDecode\()?\s*[\"']([^\"'\n]{1,300})[\"']", src)
+        max_len = 2000 if var == "msg_source_url" else 300
+        m = re.search(
+            r"\bvar\s+" + var + r"\s*=\s*(?:htmlDecode\()?\s*[\"']([^\"'\n]{1," + str(max_len) + r"})[\"']",
+            src,
+        )
         if m and key not in meta:
-            meta[key] = html.unescape(m.group(1)).strip()
+            val = _clean_js_url(m.group(1)) if var == "msg_source_url" else html.unescape(m.group(1)).strip()
+            if val:
+                meta[key] = val
+    if "wx:msg_source_url" not in meta:
+        for pat in _WX_SOURCE_URL_PATTERNS:
+            m = pat.search(src)
+            if m:
+                val = _clean_js_url(m.group(1))
+                if val:
+                    meta["wx:msg_source_url"] = val
+                    break
     title = re.sub(r"\s+", " ", "".join(conv.title_parts)).strip() or None
     return HtmlDoc(title=title, markdown=_tidy(body), meta=meta)

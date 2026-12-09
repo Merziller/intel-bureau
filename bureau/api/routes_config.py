@@ -24,10 +24,14 @@ from bureau.llm.openai_compat import PRESETS, fetch_openai_models
 from bureau.llm.prompts import PROMPT_NAMES, load_prompt, save_prompt, validate_prompt
 
 router = APIRouter(prefix="/api")
-SECTIONS = ("app", "llm", "pipeline", "interests", "privacy", "research", "media", "delivery", "remote")
+SECTIONS = (
+    "app", "llm", "pipeline", "interests", "privacy", "research",
+    "media", "delivery", "remote", "link_enrich", "connectors",
+)
 SECRET_KEYS = {"openai_compat": ("api_key",), "anthropic": ("api_key",)}
 # v2：联网研究及扩展连接器的密钥（绝不落明文到 settings.yaml）
 RESEARCH_SECRET_KEYS = ("deepseek_api_key", "github_token", "pan_access_token")
+CONNECTOR_SECRET_KEYS = {"pan_workbench": ("pan_access_token",)}
 REMOTE_SECRET_KEYS = ("access_password_hash", "share_signing_key", "confidential_key")
 # 出现在 settings.yaml 里就算泄露的键名（真正的密钥只能走上面的 SECRET_KEYS 进 secrets.yaml）
 SECRET_LIKE = {
@@ -89,6 +93,21 @@ def settings_view(ctx: AppContext) -> dict[str, Any]:
     rem["share_signing_key"] = mask_secret(rem_sec.get("share_signing_key"))
     rem["confidential_key"] = mask_secret(rem_sec.get("confidential_key"))
     out["remote"] = rem
+    le_cfg = dict(out.get("link_enrich") or {})
+    le_cfg.setdefault("max_ai_items_per_day", 25)
+    le_cfg.setdefault("max_tokens_per_day", 60000)
+    out["link_enrich"] = le_cfg
+    llm.setdefault("auto_batch_policy", "free_only")
+    llm.setdefault("free_model_allowlist", ["offline", "ollama/*", "gptfree-pool/*", "free/*"])
+    connectors = dict(out.get("connectors") or {})
+    pw_cfg = dict(connectors.get("pan_workbench") or {}) if isinstance(connectors.get("pan_workbench"), dict) else {}
+    pw_cfg.setdefault("enabled", False)
+    pw_cfg.setdefault("base_url", "http://127.0.0.1:43120")
+    pw_sec = ctx.config.secret("connectors.pan_workbench", {}) or {}
+    eff_pan_tok = pw_sec.get("pan_access_token") or rsec.get("pan_access_token")
+    pw_cfg["pan_access_token"] = mask_secret(eff_pan_tok)
+    connectors["pan_workbench"] = pw_cfg
+    out["connectors"] = connectors
     out["llm_providers"] = provider_schemas()
     out["llm_status"] = llm_status(ctx)
     return out
@@ -174,6 +193,22 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
             else:
                 deletes.append("research.proxy_url")
                 research["proxy_url"] = p_str
+
+    connectors = patch.get("connectors") or {}
+    connector_secrets: dict[str, Any] = {}
+    for cname, ckeys in CONNECTOR_SECRET_KEYS.items():
+        cblock = connectors.get(cname)
+        if not isinstance(cblock, dict):
+            continue
+        for k in ckeys:
+            if k in cblock:
+                v = cblock.pop(k)
+                if v is None:
+                    deletes.append(f"connectors.{cname}.{k}")
+                    if cname == "pan_workbench" and k == "pan_access_token":
+                        deletes.append("research.pan_access_token")
+                elif not is_unchanged_secret(v):
+                    connector_secrets.setdefault(cname, {})[k] = str(v).strip()
 
     remote = patch.get("remote") or {}
     remote_secrets: dict[str, Any] = {}
@@ -291,6 +326,8 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
         ctx.config.update_secrets({"llm": secrets_patch})
     if research_secrets:
         ctx.config.update_secrets({"research": research_secrets})
+    if connector_secrets:
+        ctx.config.update_secrets({"connectors": connector_secrets})
     if remote_secrets:
         ctx.config.update_secrets({"remote": remote_secrets})
     ctx.config.update_settings({k: v for k, v in patch.items() if v})
@@ -324,6 +361,12 @@ def _validate_v2(patch: dict[str, Any]) -> None:
         if key in pipe:
             _num("pipeline", key, pipe[key], lo, hi, integer=integer)
     llm = patch.get("llm") or {}
+    if "auto_batch_policy" in llm and llm["auto_batch_policy"] not in ("free_only", "budget_capped"):
+        raise ApiError(400, "invalid_settings", "llm.auto_batch_policy 只能是 free_only / budget_capped")
+    if "free_model_allowlist" in llm:
+        al = llm["free_model_allowlist"]
+        if not isinstance(al, list) or not all(isinstance(x, str) and x.strip() for x in al):
+            raise ApiError(400, "invalid_settings", "llm.free_model_allowlist 必须是非空字符串列表")
     for key, lo, hi, integer in (("max_tokens_per_run", 0, 50_000_000, True), ("max_duration_sec", 0, 86400, True)):
         if key in llm:
             _num("llm", key, llm[key], lo, hi, integer=integer)
@@ -367,6 +410,7 @@ def _validate_v2(patch: dict[str, Any]) -> None:
             raise ApiError(400, "invalid_settings", "delivery.mobile_html.enabled 必须是 true / false")
         if "max_size_kb" in mh:
             _num("delivery.mobile_html", "max_size_kb", mh["max_size_kb"], 128, 10240)
+
     remote = patch.get("remote") or {}
     if "mode" in remote and remote["mode"] not in _REMOTE_MODES:
         raise ApiError(400, "invalid_settings", f"remote.mode 只能是 {' / '.join(_REMOTE_MODES)}")
@@ -389,6 +433,56 @@ def _validate_v2(patch: dict[str, Any]) -> None:
         _num("remote", "share_link_ttl_hours", remote["share_link_ttl_hours"], 0, 720)
     if "allow_confidential_remote" in remote and not isinstance(remote["allow_confidential_remote"], bool):
         raise ApiError(400, "invalid_settings", "remote.allow_confidential_remote 必须是 true / false")
+    le = patch.get("link_enrich") or {}
+    for key, lo, hi, integer in (
+        ("max_ai_items_per_day", 0, 5000, True),
+        ("max_tokens_per_day", 0, 50_000_000, True),
+        ("wechat_daily_limit", 0, 500, True),
+        ("wechat_max_per_day", 0, 500, True),
+        ("wechat_recent_days", 1, 90, True),
+        ("wechat_jitter_min_sec", 0, 120, False),
+        ("wechat_jitter_max_sec", 0, 300, False),
+        ("wechat_cooldown_hours", 1, 168, True),
+        ("github_hourly_limit_no_pat", 1, 5000, True),
+        ("github_rpm_no_token", 1, 5000, True),
+        ("github_rpm_with_token", 1, 15000, True),
+        ("max_hop_depth", 0, 1, True),
+        ("ai_batch_size", 1, 20, True),
+    ):
+        if key in le:
+            _num("link_enrich", key, le[key], lo, hi, integer=integer)
+    for bkey in ("enabled", "github_releases_enabled", "github_readme_scan", "wechat_enabled", "x_enabled", "sites_enabled"):
+        if bkey in le and not isinstance(le[bkey], bool):
+            raise ApiError(400, "invalid_settings", f"link_enrich.{bkey} 必须是 true / false")
+    conns = patch.get("connectors") or {}
+    if "pan_workbench" in conns:
+        pw = conns["pan_workbench"]
+        if not isinstance(pw, dict):
+            raise ApiError(400, "invalid_settings", "connectors.pan_workbench 必须是对象")
+        if "enabled" in pw and not isinstance(pw["enabled"], bool):
+            raise ApiError(400, "invalid_settings", "connectors.pan_workbench.enabled 必须是 true / false")
+        if "inspect_tree" in pw and not isinstance(pw["inspect_tree"], bool):
+            raise ApiError(400, "invalid_settings", "connectors.pan_workbench.inspect_tree 必须是 true / false")
+        if "timeout_sec" in pw:
+            _num("connectors.pan_workbench", "timeout_sec", pw["timeout_sec"], 1, 120, integer=False)
+        if "default_target_providers" in pw:
+            dtp = pw["default_target_providers"]
+            if not isinstance(dtp, list) or not all(isinstance(x, str) and x.strip() for x in dtp):
+                raise ApiError(400, "invalid_settings", "connectors.pan_workbench.default_target_providers 必须是字符串列表")
+        if "base_url" in pw:
+            burl = pw["base_url"]
+            if not isinstance(burl, str):
+                raise ApiError(400, "invalid_settings", "connectors.pan_workbench.base_url 必须是字符串")
+            bstr = burl.strip()
+            if bstr:
+                from bureau.connectors.pan_workbench import ConnectorError, validate_connector_base_url
+
+                try:
+                    pw["base_url"] = validate_connector_base_url(bstr)
+                except ConnectorError as exc:
+                    raise ApiError(400, exc.code, exc.message, exc.hint) from None
+            else:
+                pw["base_url"] = "http://127.0.0.1:43120"
 
 
 @router.get("/settings")

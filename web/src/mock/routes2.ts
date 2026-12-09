@@ -1,5 +1,5 @@
 /** mock 路由（二）：报告、情报、通道、设置、模型、提示词、日志、体检、演示数据 */
-import type { ChannelDTO, ContextMsg, DeliverySettings, LogDTO, RemoteSettings, ReportDTO, SettingsDTO } from '@/api/types'
+import type { ChannelDTO, ConnectorsSettings, ContextMsg, DeliverySettings, LinkEnrichSettings, LogDTO, RemoteSettings, ReportDTO, SettingsDTO } from '@/api/types'
 import { deepMerge } from '@/api/settingsPaths'
 import { escapeHtml } from '@/utils/markdown'
 import { SPEAKERS } from './data/groups'
@@ -33,16 +33,41 @@ const DEFAULT_REMOTE: RemoteSettings = {
   confidential_key: '••••9f1c',
 }
 
+const DEFAULT_LINK_ENRICH: LinkEnrichSettings = {
+  enabled: true,
+  max_ai_items_per_day: 25,
+  max_tokens_per_day: 60000,
+}
+
+const DEFAULT_CONNECTORS: ConnectorsSettings = {
+  pan_workbench: {
+    enabled: false,
+    base_url: 'http://127.0.0.1:43120',
+    pan_access_token: '',
+    timeout_sec: 20,
+  },
+}
+
 function ensureMobileSettings(s: SettingsDTO): void {
   s.delivery = deepMerge(structuredClone(DEFAULT_DELIVERY) as unknown as Record<string, unknown>, (s.delivery ?? {}) as Record<string, unknown>) as Partial<DeliverySettings>
   s.remote = deepMerge(structuredClone(DEFAULT_REMOTE) as unknown as Record<string, unknown>, (s.remote ?? {}) as Record<string, unknown>) as Partial<RemoteSettings>
+  s.research = deepMerge({ allow_tun_fake_ip: false, proxy_url: '' }, (s.research ?? {}) as Record<string, unknown>)
+  s.llm = deepMerge({
+    auto_batch_policy: 'free_only',
+    free_model_allowlist: ['offline', 'ollama/*', 'gptfree-pool/*', 'free/*'],
+  }, (s.llm ?? {}) as Record<string, unknown>)
+  s.link_enrich = deepMerge(structuredClone(DEFAULT_LINK_ENRICH) as unknown as Record<string, unknown>, (s.link_enrich ?? {}) as Record<string, unknown>) as Partial<LinkEnrichSettings>
+  s.connectors = deepMerge(structuredClone(DEFAULT_CONNECTORS) as unknown as Record<string, unknown>, (s.connectors ?? {}) as Record<string, unknown>) as Partial<ConnectorsSettings>
 }
 
 function maskDeep(cur: Record<string, unknown>, next: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(next)) {
     if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = maskDeep((cur[k] ?? {}) as Record<string, unknown>, v as Record<string, unknown>)
-    else if (SECRET_KEY.test(k) && typeof v === 'string') { if (v && !v.startsWith('••')) out[k] = maskSecret(v) }
+    else if (SECRET_KEY.test(k)) {
+      if (v === null) out[k] = ''
+      else if (typeof v === 'string' && v && !v.startsWith('••')) out[k] = maskSecret(v)
+    }
     else out[k] = v
   }
   return out
@@ -171,6 +196,44 @@ export const ROUTES_B: Route[] = [
       }
       if (nextMode !== 'local_only' && !nextHasPw) {
         return err(400, 'remote_password_required', '开启远程访问前必须设置至少 10 位的访问口令')
+      }
+    }
+    const llmPatch = rawBody.llm && typeof rawBody.llm === 'object' && !Array.isArray(rawBody.llm)
+      ? rawBody.llm as Record<string, unknown>
+      : null
+    if (llmPatch && 'auto_batch_policy' in llmPatch) {
+      const pol = String(llmPatch.auto_batch_policy ?? '')
+      if (!['free_only', 'budget_capped'].includes(pol)) {
+        return err(400, 'invalid_settings', 'llm.auto_batch_policy 只能是 free_only / budget_capped')
+      }
+    }
+    const researchPatch = rawBody.research && typeof rawBody.research === 'object' && !Array.isArray(rawBody.research)
+      ? rawBody.research as Record<string, unknown>
+      : null
+    if (researchPatch && 'proxy_url' in researchPatch) {
+      const p = researchPatch.proxy_url
+      if (p === null || (typeof p === 'string' && !p.trim())) {
+        researchPatch.proxy_url = ''
+      } else if (typeof p === 'string' && !p.startsWith('••')) {
+        if (!/^(https?|socks5h?):\/\/\S+/i.test(p.trim())) {
+          return err(400, 'invalid_settings', 'research.proxy_url 必须使用 http / https / socks5 / socks5h 协议')
+        }
+        researchPatch.proxy_url = p.trim()
+      } else if (typeof p === 'string' && p.startsWith('••')) {
+        delete researchPatch.proxy_url
+      }
+    }
+    const connPatch = rawBody.connectors && typeof rawBody.connectors === 'object' && !Array.isArray(rawBody.connectors)
+      ? rawBody.connectors as Record<string, unknown>
+      : null
+    if (connPatch?.pan_workbench && typeof connPatch.pan_workbench === 'object' && !Array.isArray(connPatch.pan_workbench)) {
+      const pw = connPatch.pan_workbench as Record<string, unknown>
+      if ('base_url' in pw) {
+        const bu = String(pw.base_url ?? '').trim()
+        if (!bu) pw.base_url = 'http://127.0.0.1:43120'
+        else if (!/^https?:\/\/\S+/i.test(bu)) {
+          return err(400, 'invalid_settings', 'connectors.pan_workbench.base_url 必须是合法的 http:// 或 https:// 地址')
+        } else pw.base_url = bu.replace(/\/+$/, '')
       }
     }
     const patch = maskDeep(S.settings as unknown as Record<string, unknown>, rawBody)

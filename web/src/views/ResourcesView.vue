@@ -9,13 +9,22 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, request } from '@/api/client'
 import type {
+  ArticleCardDTO,
   GroupDTO,
   HandledState,
+  LinkEnrichBatchResultDTO,
+  LinkEnrichResultDTO,
+  LinkLicenseNoticeDTO,
   LinksBackfillResultDTO,
   LinksCountsDTO,
   LinksExportFormat,
   LinksListDTO,
   Paged,
+  PanCheckAndRelayResultDTO,
+  PanImportSourcesResultDTO,
+  PanWorkbenchStatusDTO,
+  SettingsDTO,
+  SiteProfileDTO,
   TodayGoldDTO,
   TodayGoldStatsDTO,
   VaultLinkDTO,
@@ -103,6 +112,7 @@ function formatSourceField(sf?: string | null): string {
   if (SOURCE_FIELD_LABELS[raw]) return SOURCE_FIELD_LABELS[raw]
   if (raw.startsWith('report:')) return '历史报告回填'
   if (raw.startsWith('kb:')) return '知识库回填'
+  if (raw.startsWith('enrich_2hop:')) return '二跳正文挖链'
   return raw
 }
 
@@ -165,6 +175,43 @@ const selectedIds = ref<Set<number>>(new Set())
 const writeLocalManifest = ref(false)
 const markExportedAfter = ref(true)
 const batchBusy = ref(false)
+
+// ── M3：批量/单条深度解析与可选外部网盘连接器状态 ──
+const enrichBatchBusy = ref(false)
+const enrichSingleBusyId = ref<number | null>(null)
+const drawerCostNote = ref('')
+const autoBatchPolicy = ref<'free_only' | 'budget_capped'>('free_only')
+
+const panStatus = ref<PanWorkbenchStatusDTO>({
+  ok: false,
+  enabled: false,
+  online: false,
+  base_url: 'http://127.0.0.1:43120',
+})
+const connectorEnabled = computed(() => panStatus.value.enabled === true)
+
+const CORE_PAN_PROVIDERS = new Set(['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'alipan', 'caiyun'])
+const EXTENDED_PAN_PROVIDERS = new Set(['123pan', 'lanzou', 'tianyi', '115', 'guangya', 'wukong', 'pikpak', 'google_drive', 'other_netdisk'])
+const TARGET_PROVIDER_OPTIONS: { value: string; label: string }[] = [
+  { value: 'quark', label: '夸克网盘' },
+  { value: 'baidu', label: '百度网盘' },
+  { value: 'uc', label: 'UC 网盘' },
+  { value: 'aliyun', label: '阿里云盘' },
+  { value: 'xunlei', label: '迅雷云盘' },
+  { value: 'caiyun', label: '移动云盘' },
+]
+
+const panRelayOpen = ref(false)
+const panRelayBusy = ref(false)
+const panRelayDryOnly = ref(false)
+const panRelayTargets = ref<string[]>([])
+const panRelayResult = ref<PanCheckAndRelayResultDTO | null>(null)
+
+const sourceImportOpen = ref(false)
+const sourceImportProbing = ref(false)
+const sourceImportCommitting = ref(false)
+const sourceImportIds = ref<number[]>([])
+const sourceImportData = ref<PanImportSourcesResultDTO | null>(null)
 
 // ── 右侧详情抽屉 ──
 const drawerItem = ref<VaultLinkDTO | null>(null)
@@ -264,8 +311,88 @@ function isTwoHop(item: VaultLinkDTO): boolean {
 
 function getReadmeWarnings(item: VaultLinkDTO): string[] {
   const m = parseMeta(item)
-  const arr = item.readme_warnings ?? (Array.isArray(m.readme_warnings) ? (m.readme_warnings as string[]) : [])
-  return Array.isArray(arr) ? arr.map(String).filter(Boolean) : []
+  const raw = [
+    ...(Array.isArray(item.warnings) ? item.warnings : []),
+    ...(Array.isArray(item.readme_warnings) ? item.readme_warnings : []),
+    ...(Array.isArray(m.warnings) ? (m.warnings as unknown[]) : []),
+    ...(Array.isArray(m.readme_warnings) ? (m.readme_warnings as unknown[]) : []),
+  ]
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const x of raw) {
+    const s = String(x ?? '').trim()
+    if (s && !seen.has(s)) {
+      seen.add(s)
+      out.push(s)
+    }
+  }
+  return out
+}
+
+const ARTICLE_CARD_LABELS: Record<string, string> = {
+  tutorial_workflow: '教程与工作流',
+  resource_roundup: '资源盘点合集',
+  tool_review: '工具与项目评测',
+  industry_insight: '行业趋势洞察',
+  case_study: '实战案例复盘',
+}
+
+function getArticleCard(item: VaultLinkDTO): {
+  label: string
+  summary: string
+  points: string[]
+  tips: string[]
+} | null {
+  const m = parseMeta(item)
+  const raw = (item.article_card ?? (m.article_card as ArticleCardDTO | undefined) ?? null)
+  if (!raw || typeof raw !== 'object') return null
+  const c = raw as ArticleCardDTO
+  const rawType = String(c.card_type ?? c.category ?? '').trim()
+  const label = String(c.card_label ?? ARTICLE_CARD_LABELS[rawType] ?? (rawType || '干货卡片')).trim()
+  const summary = String(c.summary_cn ?? c.summary ?? '').trim()
+  const rawPoints = c.key_points ?? c.points ?? c.takeaways ?? []
+  const points = Array.isArray(rawPoints) ? rawPoints.map((x) => String(x ?? '').trim()).filter(Boolean) : []
+  const rawTips = c.actionable_tips ?? c.action_items ?? c.tools ?? []
+  const tips = Array.isArray(rawTips) ? rawTips.map((x) => String(x ?? '').trim()).filter(Boolean) : []
+  if (!summary && !points.length && !tips.length) return null
+  return { label, summary, points, tips }
+}
+
+function getSiteProfile(item: VaultLinkDTO): {
+  categoryLabel: string
+  coreFunction: string
+  targetUsers: string
+  pricingHint: string
+  highlights: string[]
+} | null {
+  const m = parseMeta(item)
+  const raw = (item.site_profile ?? (m.site_profile as SiteProfileDTO | undefined) ?? null)
+  if (!raw || typeof raw !== 'object') {
+    const role = String(m.site_role ?? '').trim()
+    if (!role && !SITE_SITE_CHECK(item.kind)) return null
+    if (!role) return null
+    return {
+      categoryLabel: KIND_LABELS[role] ?? role,
+      coreFunction: item.summary_cn || '',
+      targetUsers: '',
+      pricingHint: '',
+      highlights: m.searchable ? ['支持站内检索'] : [],
+    }
+  }
+  const sp = raw as SiteProfileDTO
+  const rawCat = String(sp.site_category ?? sp.role ?? sp.site_role ?? sp.category ?? item.kind).trim()
+  const categoryLabel = String(sp.category_label ?? KIND_LABELS[rawCat] ?? rawCat).trim()
+  const coreFunction = String(sp.core_function ?? sp.positioning ?? sp.summary ?? '').trim()
+  const targetUsers = String(sp.target_users ?? '').trim()
+  const pricingHint = String(sp.pricing_hint ?? sp.pricing ?? '').trim()
+  const rawHl = sp.highlights ?? sp.features ?? sp.capabilities ?? []
+  const highlights = Array.isArray(rawHl) ? rawHl.map((x) => String(x ?? '').trim()).filter(Boolean) : []
+  if (!coreFunction && !highlights.length && !targetUsers && !pricingHint) return null
+  return { categoryLabel, coreFunction, targetUsers, pricingHint, highlights }
+}
+
+function SITE_SITE_CHECK(kind: string): boolean {
+  return ['pan_search', 'tool_site', 'tech_site', 'tg_channel', 'web'].includes(kind)
 }
 
 function getGroupName(item: VaultLinkDTO): string {
@@ -307,16 +434,26 @@ function buildAttributionText(item: VaultLinkDTO): string {
 }
 
 async function copyAttribution(item: VaultLinkDTO): Promise<void> {
-  const ok = await copyText(buildAttributionText(item))
+  let content = ''
+  try {
+    const res = await request<LinkLicenseNoticeDTO>('GET', `/links/${item.id}/license-notice`, { silent: true })
+    if (res?.content) content = res.content
+  } catch { /* fallback below */ }
+  const ok = await copyText(content || buildAttributionText(item))
   if (ok) notify.ok('已复制来源声明.txt 内容')
   else notify.warn('复制失败，请手动复制')
 }
 
-function downloadAttribution(item: VaultLinkDTO): void {
+async function downloadAttribution(item: VaultLinkDTO): Promise<void> {
   const safeName = (item.title || `repo-${item.id}`).replace(/[^\w.-]+/g, '_')
-  const blob = new Blob([buildAttributionText(item)], { type: 'text/plain;charset=utf-8' })
-  saveBlob(blob, `${safeName}-来源声明.txt`)
-  notify.ok(`已下载 ${safeName}-来源声明.txt`)
+  try {
+    const res = await request<LinkLicenseNoticeDTO>('GET', `/links/${item.id}/license-notice`)
+    const text = res.content || buildAttributionText(item)
+    const fname = res.filename && res.filename !== '来源声明.txt' ? res.filename : `${safeName}-来源声明.txt`
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
+    saveBlob(blob, fname)
+    notify.ok(`已下载 ${fname}`)
+  } catch { /* toast handled by client */ }
 }
 
 // ── 加载逻辑 ──
@@ -445,6 +582,8 @@ watch(searchQ, () => {
 onMounted(() => {
   void loadTodayGold()
   void loadVault(true)
+  void loadConnectorStatus()
+  void loadBatchPolicyHint()
 })
 
 // ── 状态切换与沉底 ──
@@ -706,10 +845,228 @@ function toggleBwGroup(key: string): void {
     : [...bwSelectedGroups.value, key]
 }
 
+// ── M3：批量 / 单条 AI 深度解析与可选外部连接器 ──
+async function loadConnectorStatus(): Promise<void> {
+  try {
+    const res = await request<PanWorkbenchStatusDTO>('GET', '/links/connectors/pan-workbench/status', { silent: true })
+    if (res && typeof res.enabled === 'boolean') panStatus.value = res
+  } catch {
+    panStatus.value = { ok: false, enabled: false, online: false, base_url: 'http://127.0.0.1:43120' }
+  }
+}
+
+async function loadBatchPolicyHint(): Promise<void> {
+  try {
+    const s = await request<SettingsDTO>('GET', '/settings', { silent: true })
+    const pol = String((s?.llm as Record<string, unknown> | undefined)?.auto_batch_policy ?? 'free_only')
+    autoBatchPolicy.value = pol === 'budget_capped' ? 'budget_capped' : 'free_only'
+  } catch { /* ignore */ }
+}
+
+const enrichSingleTooltip = computed(() =>
+  autoBatchPolicy.value === 'free_only'
+    ? '显式触发单条 AI 深度解析（当前策略：仅限免费白名单模型 free_only，不自动扣费；GitHub 仓核验协议与 README 隐雷，文章/站点生成干货卡与画像）'
+    : '显式触发单条 AI 深度解析（当前策略：按日预算上限放行 budget_capped；单条解析将计入日配额，解析后会展示费率提示）',
+)
+
+function patchLinkInLists(updated: VaultLinkDTO): void {
+  const applyPatch = (arr: VaultLinkDTO[]) => {
+    const idx = arr.findIndex((x) => x.id === updated.id)
+    if (idx >= 0) {
+      arr.splice(idx, 1, {
+        ...arr[idx],
+        ...updated,
+        mentions: updated.mentions?.length ? updated.mentions : arr[idx]!.mentions,
+        child_links: updated.child_links?.length ? updated.child_links : arr[idx]!.child_links,
+      })
+    }
+  }
+  applyPatch(vaultItems.value)
+  applyPatch(goldNetdisk.value)
+  applyPatch(goldGithub.value)
+  applyPatch(goldCurated.value)
+}
+
+async function triggerEnrichBatch(): Promise<void> {
+  if (enrichBatchBusy.value) return
+  enrichBatchBusy.value = true
+  try {
+    const res = await request<LinkEnrichBatchResultDTO>('POST', '/links/enrich-batch', {
+      body: { limit: 20 },
+      timeoutMs: 120000,
+    })
+    const enriched = res.enriched ?? res.updated ?? 0
+    const skipped = res.skipped ?? 0
+    const blockedPaid = res.blocked_paid ?? 0
+    const failed = res.failed ?? 0
+    const details: string[] = []
+    if (typeof res.processed === 'number') details.push(`处理 ${res.processed} 条`)
+    if (blockedPaid > 0) details.push(`已拦截付费调用 ${blockedPaid} 次`)
+    if (failed > 0) details.push(`失败 ${failed} 条`)
+    if (typeof res.tokens_used === 'number' && res.tokens_used > 0) details.push(`消耗 ${res.tokens_used} tokens`)
+    notify.ok(`后台异步增强完成：增强 ${enriched} 条，跳过 ${skipped} 条`, {
+      detail: details.length ? details.join(' · ') : '已遵守免费白名单与限流策略',
+    })
+    if (Array.isArray(res.items)) {
+      for (const it of res.items) patchLinkInLists(it)
+    }
+    await refreshActive()
+  } catch {
+    /* toast handled by client */
+  } finally {
+    enrichBatchBusy.value = false
+  }
+}
+
+async function enrichSingle(item: VaultLinkDTO): Promise<void> {
+  if (enrichSingleBusyId.value !== null) return
+  enrichSingleBusyId.value = item.id
+  drawerCostNote.value = ''
+  try {
+    const res = await request<LinkEnrichResultDTO>('POST', `/links/${item.id}/enrich`, {
+      body: { user_explicit: true },
+      timeoutMs: 90000,
+    })
+    const merged: VaultLinkDTO = {
+      ...item,
+      ...(res.item ?? res.link ?? {}),
+      mentions: res.item?.mentions?.length ? res.item.mentions : item.mentions,
+      child_links: res.item?.child_links?.length ? res.item.child_links : item.child_links,
+      warnings: res.warnings ?? res.readme_warnings ?? res.item?.warnings ?? item.warnings,
+      readme_warnings: res.readme_warnings ?? res.warnings ?? res.item?.readme_warnings ?? item.readme_warnings,
+      article_card: res.article_card ?? res.item?.article_card ?? item.article_card,
+      site_profile: res.site_profile ?? res.item?.site_profile ?? item.site_profile,
+      enrich_status: res.enrich_status ?? res.item?.enrich_status ?? 'done',
+    }
+    if (drawerItem.value?.id === item.id) {
+      drawerItem.value = merged
+      drawerCostNote.value = res.estimated_cost_note ?? merged.estimated_cost_note ?? ''
+    }
+    patchLinkInLists(merged)
+    if (res.skipped) {
+      notify.info('已完成核对（本次未消耗额外额度）', { detail: res.reason || res.estimated_cost_note || undefined })
+    } else {
+      notify.ok('AI 深度解析完成', {
+        detail: res.estimated_cost_note || '已刷新协议灯、隐雷提醒与结构化画像',
+      })
+    }
+    void refreshActive()
+  } catch {
+    /* toast handled by client */
+  } finally {
+    enrichSingleBusyId.value = null
+  }
+}
+
+const selectedItems = computed(() => vaultItems.value.filter((x) => selectedIds.value.has(x.id)))
+const selectedCoreNetdisks = computed(() =>
+  selectedItems.value.filter((x) => x.kind === 'netdisk' && CORE_PAN_PROVIDERS.has(String(x.provider ?? '').toLowerCase())),
+)
+const selectedExtendedNetdisks = computed(() =>
+  selectedItems.value.filter((x) => x.kind === 'netdisk' && EXTENDED_PAN_PROVIDERS.has(String(x.provider ?? '').toLowerCase())),
+)
+const selectedRelaySkipped = computed(() =>
+  selectedItems.value.filter((x) => x.kind !== 'netdisk' || x.exportable === false),
+)
+const selectedExpandableSources = computed(() =>
+  selectedItems.value.filter((x) => x.kind === 'pan_search' || x.kind === 'tg_channel'),
+)
+const showExpandSourcesBtn = computed(
+  () => connectorEnabled.value && vaultTab.value === 'sites' && selectedExpandableSources.value.length > 0,
+)
+
+function openPanRelayConfirm(): void {
+  panRelayResult.value = null
+  panRelayDryOnly.value = false
+  panRelayOpen.value = true
+}
+
+function toggleRelayTarget(prov: string): void {
+  panRelayTargets.value = panRelayTargets.value.includes(prov)
+    ? panRelayTargets.value.filter((x) => x !== prov)
+    : [...panRelayTargets.value, prov]
+}
+
+async function confirmPanRelay(): Promise<void> {
+  const ids = [...selectedIds.value]
+  if (!ids.length || panRelayBusy.value) return
+  panRelayBusy.value = true
+  try {
+    const res = await request<PanCheckAndRelayResultDTO>('POST', '/links/connectors/pan-workbench/check-and-relay', {
+      body: {
+        link_ids: ids,
+        target_providers: panRelayTargets.value.length ? panRelayTargets.value : undefined,
+        dry_check_only: panRelayDryOnly.value,
+      },
+      timeoutMs: 90000,
+    })
+    panRelayResult.value = res
+    const coreCnt = res.core_relayed?.length ?? 0
+    const extCnt = res.extended_checked?.length ?? 0
+    const skipCnt = res.skipped_blocked?.length ?? 0
+    notify.ok(
+      `四线分流完成：核心盘 ${coreCnt} 条 · 扩展盘 ${extCnt} 条`,
+      {
+        detail: `${res.task_id ? `任务 ${res.task_id} · ` : ''}跳过/拦截 ${skipCnt} 条`,
+      },
+    )
+    await refreshActive()
+  } catch (e) {
+    if (e instanceof ApiError && e.code === 'nda_export_blocked') {
+      panRelayOpen.value = false
+      ndaModalOpen.value = true
+    }
+  } finally {
+    panRelayBusy.value = false
+  }
+}
+
+async function probeExpandSources(): Promise<void> {
+  const ids = selectedExpandableSources.value.map((x) => x.id)
+  if (!ids.length || sourceImportProbing.value) return
+  sourceImportIds.value = ids
+  sourceImportData.value = null
+  sourceImportOpen.value = true
+  sourceImportProbing.value = true
+  try {
+    const res = await request<PanImportSourcesResultDTO>('POST', '/links/connectors/pan-workbench/import-sources', {
+      body: { link_ids: ids, confirm_register: false },
+      timeoutMs: 60000,
+    })
+    sourceImportData.value = res
+  } catch {
+    sourceImportOpen.value = false
+  } finally {
+    sourceImportProbing.value = false
+  }
+}
+
+async function confirmExpandSources(): Promise<void> {
+  if (!sourceImportIds.value.length || sourceImportCommitting.value) return
+  sourceImportCommitting.value = true
+  try {
+    const res = await request<PanImportSourcesResultDTO>('POST', '/links/connectors/pan-workbench/import-sources', {
+      body: { link_ids: sourceImportIds.value, confirm_register: true },
+      timeoutMs: 60000,
+    })
+    sourceImportData.value = res
+    const panCnt = (res.pan_search ?? []).filter((x) => x.registered).length
+    const tgCnt = res.tg_import_summary?.imported_count ?? (res.tg_channels ?? []).filter((x) => x.imported).length
+    notify.ok(`已扩充外部搜盘源：搜盘站 ${panCnt} 个 · TG 频道 ${tgCnt} 个`)
+    selectedIds.value = new Set()
+    await refreshActive()
+  } catch {
+    /* toast */
+  } finally {
+    sourceImportCommitting.value = false
+  }
+}
+
 // ── 抽屉逻辑 ──
 async function openDrawer(item: VaultLinkDTO): Promise<void> {
   drawerItem.value = item
   drawerChildSel.value = new Set()
+  drawerCostNote.value = item.estimated_cost_note ?? ''
   if (!item.mentions?.length && !getChildLinks(item).length) {
     try {
       const res = await request<{ item?: VaultLinkDTO } & VaultLinkDTO>('GET', `/links/${item.id}`, { silent: true })
@@ -796,6 +1153,16 @@ onBeforeUnmount(() => {
       <div class="rv-tools">
         <button type="button" class="btn sm" @click="pasteModalOpen = true">
           <Icon name="edit" :size="13" />手动贴正文挖链
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          :disabled="enrichBatchBusy"
+          :title="enrichSingleTooltip"
+          @click="triggerEnrichBatch"
+        >
+          <Icon name="bolt" :size="13" :class="{ spin: enrichBatchBusy }" />
+          {{ enrichBatchBusy ? '异步增强中…' : '后台异步增强（免费额度）' }}
         </button>
         <button type="button" class="btn sm" :disabled="backfillingThree" @click="triggerThreeSourceBackfill">
           <Icon name="database" :size="13" :class="{ spin: backfillingThree }" />
@@ -1132,6 +1499,16 @@ onBeforeUnmount(() => {
         </select>
 
         <span class="spacer" />
+        <button
+          v-if="showExpandSourcesBtn"
+          type="button"
+          class="btn sm primary"
+          :disabled="sourceImportProbing"
+          @click="probeExpandSources"
+        >
+          <Icon name="globe" :size="13" />
+          {{ sourceImportProbing ? '正在探测源站…' : `一键扩充外部搜盘源 (${selectedExpandableSources.length})` }}
+        </button>
         <span class="dim num">共 {{ vaultTotal }} 条</span>
       </div>
 
@@ -1296,6 +1673,26 @@ onBeforeUnmount(() => {
           <button type="button" class="btn sm" :disabled="batchBusy" @click="batchExport('csv')">CSV</button>
           <button type="button" class="btn sm" :disabled="batchBusy" @click="batchExport('txt')">TXT</button>
           <button type="button" class="btn sm" :disabled="batchBusy" @click="batchExport('bundle_md')">开源合规整理单 MD</button>
+          <template v-if="connectorEnabled">
+            <span class="sep-v" />
+            <button
+              type="button"
+              class="btn sm primary"
+              :disabled="batchBusy || panRelayBusy"
+              @click="openPanRelayConfirm"
+            >
+              <Icon name="cloud" :size="13" />测活并转存换链（四线分流）
+            </button>
+            <button
+              v-if="showExpandSourcesBtn"
+              type="button"
+              class="btn sm primary"
+              :disabled="batchBusy || sourceImportProbing"
+              @click="probeExpandSources"
+            >
+              <Icon name="globe" :size="13" />一键扩充外部搜盘源
+            </button>
+          </template>
           <span class="sep-v" />
           <button type="button" class="btn sm" :disabled="batchBusy" @click="batchSetState('exported')">标为已导出</button>
           <button type="button" class="btn ghost sm" :disabled="batchBusy" @click="batchSetState('ignored')">忽略</button>
@@ -1312,6 +1709,16 @@ onBeforeUnmount(() => {
       @close="drawerItem = null"
     >
       <template v-if="drawerItem" #actions>
+        <button
+          type="button"
+          class="btn sm"
+          :disabled="enrichSingleBusyId === drawerItem.id"
+          :title="enrichSingleTooltip"
+          @click="enrichSingle(drawerItem)"
+        >
+          <Icon name="bolt" :size="13" :class="{ spin: enrichSingleBusyId === drawerItem.id }" />
+          {{ enrichSingleBusyId === drawerItem.id ? '解析中…' : 'AI 深度解析' }}
+        </button>
         <a
           v-if="safeUrl(drawerItem.norm_url)"
           :href="safeUrl(drawerItem.norm_url)!"
@@ -1332,6 +1739,18 @@ onBeforeUnmount(() => {
           <span class="badge" :class="drawerItem.exportable === false ? 'amber' : 'green'">
             {{ drawerItem.exportable === false ? '未过出口授权闸' : '可安全导出' }}
           </span>
+          <span
+            class="badge"
+            :class="autoBatchPolicy === 'free_only' ? 'green' : 'amber'"
+            :title="enrichSingleTooltip"
+          >
+            {{ autoBatchPolicy === 'free_only' ? '免费白名单模式' : '按日预算上限模式' }}
+          </span>
+        </div>
+
+        <div v-if="drawerCostNote" class="dw-cost-note">
+          <Icon name="info" :size="13" />
+          <span>{{ drawerCostNote }}</span>
         </div>
 
         <div class="dw-url-box">
@@ -1355,8 +1774,41 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="getReadmeWarnings(drawerItem).length" class="callout warn">
-          <b>合规与隐雷提示：</b>
-          {{ getReadmeWarnings(drawerItem).join('；') }}
+          <b>README 隐雷与合规警告：</b>
+          <ul class="warn-list">
+            <li v-for="(w, wi) in getReadmeWarnings(drawerItem)" :key="wi">{{ w }}</li>
+          </ul>
+        </div>
+
+        <!-- 5 类文章干货卡要点 -->
+        <div v-if="getArticleCard(drawerItem)" class="dw-insight-card">
+          <div class="dw-sec-head">
+            <h4>文章干货卡要点</h4>
+            <span class="badge violet">{{ getArticleCard(drawerItem)!.label }}</span>
+          </div>
+          <p v-if="getArticleCard(drawerItem)!.summary" class="dw-p">{{ getArticleCard(drawerItem)!.summary }}</p>
+          <ul v-if="getArticleCard(drawerItem)!.points.length" class="insight-list">
+            <li v-for="(pt, pi) in getArticleCard(drawerItem)!.points" :key="pi">{{ pt }}</li>
+          </ul>
+          <div v-if="getArticleCard(drawerItem)!.tips.length" class="insight-tips">
+            <span v-for="(tp, ti) in getArticleCard(drawerItem)!.tips" :key="ti" class="chip">{{ tp }}</span>
+          </div>
+        </div>
+
+        <!-- 网站功能画像 -->
+        <div v-if="getSiteProfile(drawerItem)" class="dw-insight-card">
+          <div class="dw-sec-head">
+            <h4>网站功能画像</h4>
+            <span class="badge cyan">{{ getSiteProfile(drawerItem)!.categoryLabel }}</span>
+          </div>
+          <p v-if="getSiteProfile(drawerItem)!.coreFunction" class="dw-p">{{ getSiteProfile(drawerItem)!.coreFunction }}</p>
+          <div v-if="getSiteProfile(drawerItem)!.targetUsers || getSiteProfile(drawerItem)!.pricingHint" class="site-meta-row">
+            <span v-if="getSiteProfile(drawerItem)!.targetUsers">适用对象：<b>{{ getSiteProfile(drawerItem)!.targetUsers }}</b></span>
+            <span v-if="getSiteProfile(drawerItem)!.pricingHint">访问说明：<b>{{ getSiteProfile(drawerItem)!.pricingHint }}</b></span>
+          </div>
+          <div v-if="getSiteProfile(drawerItem)!.highlights.length" class="insight-tips">
+            <span v-for="(hl, hi) in getSiteProfile(drawerItem)!.highlights" :key="hi" class="chip">{{ hl }}</span>
+          </div>
         </div>
 
         <div v-if="drawerItem.kind === 'github'" class="dw-sec">
@@ -1528,6 +1980,166 @@ onBeforeUnmount(() => {
         <button type="button" class="btn" @click="windowBackfillOpen = false">关闭</button>
         <button type="button" class="btn primary" :disabled="bwBusy" @click="startWindowBackfill">
           <Icon name="play" :size="13" />{{ bwBusy ? '后台补采中…' : '启动窗口补采' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- 弹窗：可选外部网盘连接器 · 四线测活并转存换链确认 -->
+    <Modal :open="panRelayOpen" title="测活并转存换链（四线分流确认）" code="PAN CONNECTOR" :width="680" @close="panRelayOpen = false">
+      <div class="bw">
+        <div class="callout">
+          将严格遵循实时 NDA 双闸与四线分流规范执行，绝不把未换链外部网盘地址直推资料库：
+        </div>
+
+        <div class="grid-2">
+          <div class="route-card core">
+            <div class="rc-head">
+              <span class="badge cyan">轨 1 · 6 大核心盘</span>
+              <b class="num">{{ selectedCoreNetdisks.length }} 条</b>
+            </div>
+            <p class="rc-desc">6 大核心盘 → 自动测活转存换链（夸克 / 百度 / UC / 迅雷 / 阿里 / 移动）</p>
+            <div v-if="selectedCoreNetdisks.length" class="rc-list">
+              <div v-for="x in selectedCoreNetdisks.slice(0, 6)" :key="x.id" class="rc-item ellipsis">
+                <span class="badge grey">{{ providerLabel(x.provider) }}</span>
+                <span>{{ x.title || x.norm_url }}</span>
+              </div>
+              <div v-if="selectedCoreNetdisks.length > 6" class="dim">另有 {{ selectedCoreNetdisks.length - 6 }} 条核心盘…</div>
+            </div>
+            <div v-else class="dim">当前勾选不含 6 大核心盘</div>
+          </div>
+
+          <div class="route-card ext">
+            <div class="rc-head">
+              <span class="badge amber">轨 2 · 7 种扩展盘</span>
+              <b class="num">{{ selectedExtendedNetdisks.length }} 条</b>
+            </div>
+            <p class="rc-desc">7 种扩展盘 → 仅测活归入拼包池（123 / 蓝奏 / 天翼 / 115 / 光鸭 / 悟空 / PikPak 等）</p>
+            <div v-if="selectedExtendedNetdisks.length" class="rc-list">
+              <div v-for="x in selectedExtendedNetdisks.slice(0, 6)" :key="x.id" class="rc-item ellipsis">
+                <span class="badge grey">{{ providerLabel(x.provider) }}</span>
+                <span>{{ x.title || x.norm_url }}</span>
+              </div>
+              <div v-if="selectedExtendedNetdisks.length > 6" class="dim">另有 {{ selectedExtendedNetdisks.length - 6 }} 条扩展盘…</div>
+            </div>
+            <div v-else class="dim">当前勾选不含 7 种扩展盘</div>
+          </div>
+        </div>
+
+        <div v-if="selectedRelaySkipped.length" class="callout warn">
+          有 <b>{{ selectedRelaySkipped.length }}</b> 条非网盘或未过 NDA 出口授权闸的条目，提交后将被安全跳过拦截。
+        </div>
+
+        <div class="relay-opts">
+          <div class="field">
+            <span class="lbl">目标转存网盘（留空则按连接器默认配置）</span>
+            <div class="bw-groups">
+              <button
+                v-for="tp in TARGET_PROVIDER_OPTIONS"
+                :key="tp.value"
+                type="button"
+                class="t-pill"
+                :class="{ on: panRelayTargets.includes(tp.value) }"
+                @click="toggleRelayTarget(tp.value)"
+              >{{ tp.label }}</button>
+            </div>
+          </div>
+          <HudSwitch v-model="panRelayDryOnly">仅执行测活校验（dry_check_only），暂不触发转存换链</HudSwitch>
+        </div>
+
+        <div v-if="panRelayResult" class="bw-progress">
+          <div class="bw-p-head">
+            <b>四线分流执行回执</b>
+            <span v-if="panRelayResult.task_id" class="badge cyan num">{{ panRelayResult.task_id }}</span>
+          </div>
+          <div class="bw-stats num">
+            <span class="c-cyan">核心盘入队/测活：{{ panRelayResult.core_relayed.length }}</span>
+            <span class="c-amber">扩展盘测活拼包池：{{ panRelayResult.extended_checked.length }}</span>
+            <span class="dim">跳过/拦截：{{ panRelayResult.skipped_blocked.length }}</span>
+          </div>
+          <div v-if="panRelayResult.skipped_blocked.length" class="rc-list">
+            <div v-for="(sk, idx) in panRelayResult.skipped_blocked.slice(0, 5)" :key="idx" class="dim">
+              #{{ sk.link_id }} · {{ sk.detail || sk.reason }}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <template #foot>
+        <span class="dim">连接器：{{ panStatus.online ? '在线' : '待机/离线' }}（{{ panStatus.base_url }}）</span>
+        <span class="spacer" />
+        <button type="button" class="btn" @click="panRelayOpen = false">关闭</button>
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="panRelayBusy || (!selectedCoreNetdisks.length && !selectedExtendedNetdisks.length)"
+          @click="confirmPanRelay"
+        >
+          <Icon name="cloud" :size="13" />
+          {{ panRelayBusy ? '正在分流执行…' : (panRelayDryOnly ? '确认仅测活' : '确认执行四线分流') }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- 弹窗：可选外部网盘连接器 · 一键扩充外部搜盘源（先探测预览，确认后写入） -->
+    <Modal :open="sourceImportOpen" title="一键扩充外部搜盘源（探测与确认）" code="SOURCE EXPAND" :width="680" @close="sourceImportOpen = false">
+      <div class="bw">
+        <div class="callout">
+          先对勾选的搜盘导航站（<code>pan_search</code>）与 Telegram 频道（<code>tg_channel</code>）执行无写入探测预览，核对结构正常后再确认扩充。
+        </div>
+
+        <div v-if="sourceImportProbing" class="empty">正在探测外部搜盘站点结构与频道信息…</div>
+        <template v-else-if="sourceImportData">
+          <div v-if="sourceImportData.pan_search?.length" class="dw-sec">
+            <h4>搜盘聚合站点探测结果（{{ sourceImportData.pan_search.length }} 个）</h4>
+            <div class="rc-list">
+              <div v-for="ps in sourceImportData.pan_search" :key="ps.link_id" class="probe-row">
+                <div class="p-top">
+                  <span class="badge" :class="ps.registered ? 'green' : ps.detected_ok ? 'cyan' : 'amber'">
+                    {{ ps.registered ? '已写入外部源' : ps.detected_ok ? '探测可用' : '需人工复核' }}
+                  </span>
+                  <b>{{ ps.source_name || ps.title || ps.url }}</b>
+                  <span v-if="ps.preview_count !== undefined" class="dim num">试探命中 {{ ps.preview_count }} 条</span>
+                </div>
+                <div class="dim num">{{ ps.search_url_template || ps.url }}</div>
+                <div v-if="ps.message" class="dim">{{ ps.message }}</div>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="sourceImportData.tg_channels?.length" class="dw-sec">
+            <h4>Telegram 公开频道解析结果（{{ sourceImportData.tg_channels.length }} 个）</h4>
+            <div class="rc-list">
+              <div v-for="tg in sourceImportData.tg_channels" :key="tg.link_id" class="probe-row">
+                <div class="p-top">
+                  <span class="badge" :class="tg.imported ? 'green' : 'cyan'">
+                    {{ tg.imported ? '已导入频道' : '待确认导入' }}
+                  </span>
+                  <b>{{ tg.channel || tg.title || tg.url }}</b>
+                  <span v-if="tg.mode" class="badge grey">{{ tg.mode }}</span>
+                </div>
+                <div class="dim num">{{ tg.url }}</div>
+                <div v-if="tg.message" class="dim">{{ tg.message }}</div>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="sourceImportData.skipped_blocked?.length" class="callout warn">
+            已过滤 {{ sourceImportData.skipped_blocked.length }} 条不适用或受限链接。
+          </div>
+        </template>
+      </div>
+
+      <template #foot>
+        <button type="button" class="btn" @click="sourceImportOpen = false">关闭</button>
+        <button
+          v-if="sourceImportData && !sourceImportData.confirm_register && (sourceImportData.pan_search?.length || sourceImportData.tg_channels?.length)"
+          type="button"
+          class="btn primary"
+          :disabled="sourceImportCommitting"
+          @click="confirmExpandSources"
+        >
+          <Icon name="check" :size="13" />
+          {{ sourceImportCommitting ? '正在写入外部源…' : '确认扩充并写入外部搜盘源' }}
         </button>
       </template>
     </Modal>
@@ -1826,6 +2438,61 @@ onBeforeUnmount(() => {
 .bw-stats { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--text-1); }
 
 .spacer { flex: 1; }
+.dw-cost-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 3px;
+  border: 1px solid rgba(34, 228, 255, 0.28);
+  background: rgba(34, 228, 255, 0.06);
+  color: var(--text-0);
+  font-size: 12px;
+}
+.dw-cost-note :deep(svg) { color: var(--cyan); flex: none; }
+.warn-list { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.dw-insight-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: rgba(4, 12, 28, 0.62);
+}
+.dw-insight-card h4 { margin: 0; font-size: 13.5px; color: var(--text-0); }
+.insight-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--text-1); line-height: 1.6; }
+.insight-tips { display: flex; flex-wrap: wrap; gap: 6px; }
+.site-meta-row { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-1); }
+.site-meta-row b { color: var(--text-0); }
+
+.route-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: rgba(4, 12, 28, 0.62);
+}
+.route-card.core { border-color: rgba(34, 228, 255, 0.35); }
+.route-card.ext { border-color: rgba(255, 176, 32, 0.35); }
+.rc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rc-desc { margin: 0; font-size: 12px; color: var(--text-1); line-height: 1.55; }
+.rc-list { display: flex; flex-direction: column; gap: 6px; max-height: 170px; overflow-y: auto; }
+.rc-item { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-0); }
+.relay-opts { display: flex; flex-direction: column; gap: 10px; }
+.probe-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: rgba(4, 12, 28, 0.56);
+}
+.p-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--text-0); }
+
 .fade-enter-active, .fade-leave-active { transition: opacity 0.2s, transform 0.2s; }
 .fade-enter-from, .fade-leave-to { opacity: 0; transform: translateY(8px); }
 </style>

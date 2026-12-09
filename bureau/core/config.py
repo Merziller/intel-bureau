@@ -22,7 +22,10 @@ import yaml
 from bureau.core.paths import Paths
 from bureau.core.security import is_unchanged_secret, mask_secret, mask_tree
 
-SETTINGS_SECTIONS = ("app", "sources", "llm", "pipeline", "interests", "privacy", "research", "media", "delivery", "remote")
+SETTINGS_SECTIONS = (
+    "app", "sources", "llm", "pipeline", "interests", "privacy",
+    "research", "media", "delivery", "remote", "link_enrich", "connectors",
+)
 
 
 def deep_merge(base: Any, patch: Any) -> Any:

@@ -3,17 +3,25 @@
  * 保持 100% 开源中性示范数据，完整模拟实时 NDA 双闸、14 网盘、3 色协议灯、手动贴正文挖链与导出。
  */
 import type {
+  ArticleCardDTO,
   ExportSafeGroupDTO,
   HandledState,
   LinkMentionDTO,
   LinksCountsDTO,
   LinksExportFormat,
+  PanCoreRelayedItem,
+  PanExtendedCheckedItem,
+  PanImportSearchSourceItem,
+  PanImportTgChannelItem,
+  PanSkippedBlockedItem,
+  SiteProfileDTO,
   VaultLinkDTO,
   VaultTrackOption,
   WindowBackfillJobDTO,
 } from '@/api/types'
 import { groupById, groupKey, WHITELIST } from './data/groups'
 import { clone, err, ok, type Route } from './routes'
+import { S } from './state'
 import { HOUR, iso } from './util'
 
 const NOW = Date.now()
@@ -850,7 +858,22 @@ const MOCK_LINKS: VaultLinkDTO[] = [
     risk_flag: 'ok',
     biz_tracks: ['content_ops', 'ai_coding'],
     author: '自动化实验室（示例）',
-    meta: { author: '自动化实验室（示例）', words: 4200, extracted_children: 2 },
+    meta: {
+      author: '自动化实验室（示例）',
+      words: 4200,
+      extracted_children: 2,
+      article_card: {
+        card_type: 'tutorial_workflow',
+        card_label: '教程与工作流',
+        summary_cn: '拆解 n8n 自动抓取与多语种字幕时间轴校对的 4 步可落地流水线。',
+        key_points: [
+          '使用 Webhook + 定时触发器分离内容拉取与重试队列',
+          '字幕分段校对采用滑动窗口，避免长视频上下文截断',
+          '成品工作流 JSON 已通过正文二跳抽链归档至网盘',
+        ],
+        actionable_tips: ['建议直接导入模板 JSON 后替换本地模型接口地址即可开跑'],
+      },
+    },
     enrich_status: 'done',
     handled_state: 'new',
     mention_count: 6,
@@ -908,7 +931,23 @@ const MOCK_LINKS: VaultLinkDTO[] = [
     risk_flag: 'ok',
     biz_tracks: ['ai_coding'],
     author: '@devtools_weekly',
-    meta: { author: '@devtools_weekly', likes: 5320, retweets: 911, replies: 184 },
+    meta: {
+      author: '@devtools_weekly',
+      likes: 5320,
+      retweets: 911,
+      replies: 184,
+      article_card: {
+        card_type: 'case_study',
+        card_label: '案例复盘',
+        summary_cn: '总结多编程智能体共享代码仓库时的 git worktree 目录与分支隔离规范。',
+        key_points: [
+          '每个并发 Agent 独占独立 worktree，避免锁文件与暂存区相互覆盖',
+          '只读审计角色共享只读视图，作者角色独立工作区再统一合并',
+          '配套二跳引用已命中开源项目与官方 Hook 规范文档',
+        ],
+        actionable_tips: ['并发前为每个 Agent 指定独占目录与明确完成条件'],
+      },
+    },
     enrich_status: 'done',
     handled_state: 'new',
     mention_count: 7,
@@ -1006,7 +1045,18 @@ const MOCK_LINKS: VaultLinkDTO[] = [
     commercial_fit: 'unknown',
     risk_flag: 'ok',
     biz_tracks: ['open_data'],
-    meta: { site_role: 'pan_search', searchable: true },
+    meta: {
+      site_role: 'pan_search',
+      searchable: true,
+      site_profile: {
+        site_category: 'pan_search',
+        category_label: '网盘搜索引擎',
+        core_function: '聚合型公开网盘检索导航站，支持多引擎交叉检索与直达分享页。',
+        target_users: '需要快速定位公开盘源与汇总检索入口的用户',
+        pricing_hint: '公开免费访问，免登录直查',
+        highlights: ['多网盘聚合搜索', '无需登录直查', '公开分享页解析友好'],
+      },
+    },
     enrich_status: 'done',
     handled_state: 'new',
     mention_count: 6,
@@ -1042,7 +1092,17 @@ const MOCK_LINKS: VaultLinkDTO[] = [
     commercial_fit: 'unknown',
     risk_flag: 'ok',
     biz_tracks: ['ai_coding', 'dev_tools'],
-    meta: { site_role: 'tg_channel' },
+    meta: {
+      site_role: 'tg_channel',
+      site_profile: {
+        site_category: 'tg_channel',
+        category_label: 'Telegram 公开频道',
+        core_function: '高频搬运开源 Releases 与公开网盘工具包的公开频道源。',
+        target_users: '关注开源桌面工具与即时软件更新的技术爱好者',
+        pricing_hint: '公开频道免费订阅',
+        highlights: ['日更开源工具链', '结构化频道消息流', '支持外部频道同步扩展'],
+      },
+    },
     enrich_status: 'done',
     handled_state: 'new',
     mention_count: 5,
@@ -1482,6 +1542,130 @@ function formatExportPayload(format: LinksExportFormat, items: VaultLinkDTO[], w
   }
 }
 
+const CORE_PAN_PROVIDERS = new Set(['quark', 'baidu', 'uc', 'xunlei', 'aliyun', 'alipan', 'caiyun'])
+const EXTENDED_PAN_PROVIDERS = new Set(['123pan', 'lanzou', 'tianyi', '115', 'guangya', 'wukong', 'pikpak', 'google_drive', 'other_netdisk'])
+
+function getPanConnectorConfig(): { enabled: boolean; baseUrl: string } {
+  const pw = ((S.settings.connectors as Record<string, unknown> | undefined)?.pan_workbench as Record<string, unknown> | undefined) ?? {}
+  return {
+    enabled: Boolean(pw.enabled),
+    baseUrl: typeof pw.base_url === 'string' && pw.base_url.trim() ? pw.base_url.trim().replace(/\/+$/, '') : 'http://127.0.0.1:43120',
+  }
+}
+
+function getBatchPolicy(): 'free_only' | 'budget_capped' {
+  const pol = String((S.settings.llm as Record<string, unknown> | undefined)?.auto_batch_policy ?? 'free_only')
+  return pol === 'budget_capped' ? 'budget_capped' : 'free_only'
+}
+
+function buildMockLicenseNotice(item: VaultLinkDTO): string {
+  const grade = String(item.license_grade ?? 'unknown').toLowerCase()
+  const gradeDesc =
+    grade === 'green'
+      ? '绿灯（可安全参考与合规集成，请保留原作者署名与许可证正文）'
+      : grade === 'yellow'
+        ? '黄灯（传染性开源协议：二次分发或衍生整合须同步提供完整对应源码与许可证）'
+        : grade === 'red'
+          ? '红灯（含非商业限制或未明确开源授权，禁止用于商业打包分发）'
+          : '灰态待核验（尚未取得明确 SPDX 协议字段，请先核实原仓 LICENSE）'
+  const lines = [
+    `项目名称：${item.title || item.norm_url}`,
+    `原仓地址：${item.norm_url}`,
+    `SPDX 协议：${item.license_spdx || '待核验'}`,
+    `合规评级：${gradeDesc}`,
+    item.stars !== undefined && item.stars !== null ? `GitHub Stars：${item.stars}` : null,
+    item.language ? `主要语言：${item.language}` : null,
+    `归档来源：社区公开讨论代为整理归档，非原项目官方出品，请保留原仓链接与版权标识。`,
+  ].filter(Boolean)
+  if (grade === 'yellow') {
+    lines.push('特别提示：如基于该项目分发衍生二进制/打包产物，必须随附完整源码包或对应版本源码获取声明。')
+  }
+  return lines.join('\n')
+}
+
+function enrichMockItem(item: VaultLinkDTO, userExplicit: boolean): {
+  warnings: string[]
+  article_card: ArticleCardDTO | null
+  site_profile: SiteProfileDTO | null
+  estimated_cost_note: string
+} {
+  const meta: Record<string, unknown> = (item.meta && typeof item.meta === 'object') ? { ...item.meta } : {}
+  let warnings: string[] = Array.isArray(item.readme_warnings)
+    ? [...item.readme_warnings]
+    : Array.isArray(meta.readme_warnings)
+      ? (meta.readme_warnings as string[]).map(String)
+      : []
+  let articleCard = (item.article_card ?? (meta.article_card as ArticleCardDTO | undefined) ?? null)
+  let siteProfile = (item.site_profile ?? (meta.site_profile as SiteProfileDTO | undefined) ?? null)
+
+  if (item.kind === 'github') {
+    if (!item.license_spdx || item.license_grade === 'unknown') {
+      item.license_spdx = 'MIT'
+      item.license_grade = 'green'
+      item.commercial_fit = 'green'
+      item.stars = item.stars ?? 1280
+      item.language = item.language ?? 'Rust'
+      item.summary_cn = '已完成 GitHub 协议与 README 扫描：MIT 许可绿灯放行，未见收费外部 API 硬依赖。'
+    }
+    if (item.id === 207 && !warnings.length) {
+      warnings = ['CC-BY-NC 禁止商业用途', 'README 含付费外部 API Key 说明']
+    }
+    if (!warnings.length && item.license_grade === 'yellow') {
+      warnings = ['强传染开源协议：二次分发需附完整源码']
+    }
+    meta.readme_warnings = warnings
+    item.readme_warnings = warnings
+    item.warnings = warnings
+  } else if (item.kind === 'wechat_article' || item.kind === 'x' || item.kind === 'doc') {
+    if (!articleCard) {
+      articleCard = {
+        card_type: item.kind === 'x' ? 'tool_review' : 'case_study',
+        card_label: item.kind === 'x' ? '工具评测' : '案例复盘',
+        summary_cn: item.summary_cn || '已自动提炼核心实操步骤与二跳工具清单。',
+        key_points: [
+          '提炼正文关键实操步骤与环境前置依赖',
+          '已完成正文 2-hop 隐藏链接与网盘口令扫描',
+        ],
+        actionable_tips: ['可结合二跳抽取子链复现文中工作流环境'],
+      }
+    }
+    meta.article_card = articleCard
+    item.article_card = articleCard
+  } else if (SITE_KINDS.has(item.kind)) {
+    if (!siteProfile) {
+      siteProfile = {
+        site_category: item.kind,
+        category_label: item.kind === 'tool_site' ? '在线工具站' : item.kind === 'tech_site' ? '技术文档站' : '综合公开站点',
+        core_function: item.summary_cn || '公开资源站点与垂直工具入口，已识别核心功能画像。',
+        target_users: '开发者与效率工具研究者',
+        pricing_hint: '公开免费访问（免注册或基础功能免费）',
+        highlights: ['无需复杂注册即可浏览', '适合纳入垂直资源导航'],
+      }
+    }
+    meta.site_profile = siteProfile
+    item.site_profile = siteProfile
+  }
+
+  item.meta = meta
+  item.enrich_status = 'done'
+
+  const policy = getBatchPolicy()
+  const costNote = policy === 'free_only'
+    ? (userExplicit
+      ? '当前处于免费白名单模式（free_only）：优先走规则与免费模型池，本次估算费用 ¥0.00'
+      : '后台免费白名单模式（free_only）：仅消耗免费额度，预计费用 ¥0.00')
+    : (userExplicit
+      ? '按日预算上限模式（budget_capped）：单条手动触发估算消耗 ~680 tokens（日上限 25 条 / 60,000 tokens）'
+      : '按日预算上限模式（budget_capped）：受日上限（25 条 / 60,000 tokens）保护')
+
+  return {
+    warnings,
+    article_card: articleCard,
+    site_profile: siteProfile,
+    estimated_cost_note: costNote,
+  }
+}
+
 export const ROUTES_LINKS: Route[] = [
   ['GET', /^\/links$/, ({ q }) => {
     const publicPool = MOCK_LINKS.filter(isPublicVisible)
@@ -1753,11 +1937,214 @@ export const ROUTES_LINKS: Route[] = [
     return ok(formatExportPayload(fmt, pool, Boolean(b.write_local_manifest)))
   }],
 
+  ['POST', /^\/links\/enrich-batch$/, async ({ body }) => {
+    await new Promise((r) => setTimeout(r, 380))
+    const limit = Math.max(1, Math.min(100, Number(((body ?? {}) as { limit?: number }).limit ?? 20)))
+    const publicPool = MOCK_LINKS.filter(isPublicVisible)
+    const candidates = publicPool.filter((x) => x.kind !== 'noise' && x.kind !== 'manual_lead').slice(0, limit)
+    let enriched = 0
+    let skipped = 0
+    const updatedItems: VaultLinkDTO[] = []
+    for (const item of candidates) {
+      if (item.enrich_status === 'done' && item.license_grade !== 'unknown' && (item.kind !== 'tool_site' || item.site_profile)) {
+        skipped++
+        continue
+      }
+      enrichMockItem(item, false)
+      enriched++
+      updatedItems.push(enrichExportFlag(item))
+    }
+    return ok({
+      ok: true,
+      processed: candidates.length,
+      enriched,
+      skipped,
+      failed: 0,
+      blocked_paid: 0,
+      tokens_used: enriched * 420,
+      items: updatedItems,
+    })
+  }],
+
+  ['GET', /^\/links\/connectors\/pan-workbench\/status$/, () => {
+    const cfg = getPanConnectorConfig()
+    return ok({
+      ok: true,
+      enabled: cfg.enabled,
+      online: cfg.enabled,
+      base_url: cfg.baseUrl,
+      version: cfg.enabled ? '1.1.1-mock' : null,
+      detail: cfg.enabled ? '外部网盘连接器运行正常（Mock 在线）' : '外部网盘连接器默认关闭',
+    })
+  }],
+
+  ['POST', /^\/links\/connectors\/pan-workbench\/check-and-relay$/, async ({ body }) => {
+    const cfg = getPanConnectorConfig()
+    if (!cfg.enabled) {
+      return err(400, 'connector_disabled', '可选外部网盘连接器未启用，请先在「系统设置」开启后再操作')
+    }
+    await new Promise((r) => setTimeout(r, 320))
+    const b = (body ?? {}) as { link_ids?: number[]; target_providers?: string[]; dry_check_only?: boolean }
+    const ids = Array.isArray(b.link_ids) ? b.link_ids : []
+    const dryOnly = Boolean(b.dry_check_only)
+    const taskId = `relay-mock-${Date.now().toString(36)}`
+    const coreRelayed: PanCoreRelayedItem[] = []
+    const extendedChecked: PanExtendedCheckedItem[] = []
+    const skippedBlocked: PanSkippedBlockedItem[] = []
+
+    for (const id of ids) {
+      const item = MOCK_LINKS.find((x) => x.id === id)
+      if (!item || isLinkConfidential(item)) {
+        skippedBlocked.push({ link_id: id, reason: 'nda_blocked', detail: '受涉密 NDA 隔离保护或链接不存在' })
+        continue
+      }
+      if (!isLinkExportable(item)) {
+        skippedBlocked.push({ link_id: id, reason: 'nda_export_blocked', detail: '所属公开群尚未开启出口授权闸' })
+        continue
+      }
+      if (item.kind !== 'netdisk') {
+        skippedBlocked.push({ link_id: id, reason: 'not_netdisk', detail: '非网盘资源，已跳过网盘四线分流' })
+        continue
+      }
+      const prov = (item.provider ?? '').toLowerCase()
+      if (CORE_PAN_PROVIDERS.has(prov)) {
+        coreRelayed.push({
+          link_id: item.id,
+          title: item.title || item.norm_url,
+          url: item.norm_url,
+          provider: prov,
+          check_status: 'alive',
+          relay_status: dryOnly ? 'dry_checked' : 'queued',
+          task_id: dryOnly ? null : taskId,
+          ad_shell_suspected: false,
+        })
+      } else if (EXTENDED_PAN_PROVIDERS.has(prov)) {
+        extendedChecked.push({
+          link_id: item.id,
+          title: item.title || item.norm_url,
+          url: item.norm_url,
+          provider: prov,
+          check_status: 'alive',
+          bundle_role: 'manual_bundle_candidate',
+          source_deleted: false,
+        })
+      } else {
+        skippedBlocked.push({ link_id: id, reason: 'unsupported_provider', detail: `未归入核心/扩展盘分流表（${prov || '未知'}）` })
+      }
+    }
+
+    return ok({
+      ok: true,
+      dry_check_only: dryOnly,
+      task_id: coreRelayed.length && !dryOnly ? taskId : null,
+      core_relayed: coreRelayed,
+      extended_checked: extendedChecked,
+      skipped_blocked: skippedBlocked,
+    })
+  }],
+
+  ['POST', /^\/links\/connectors\/pan-workbench\/import-sources$/, async ({ body }) => {
+    const cfg = getPanConnectorConfig()
+    if (!cfg.enabled) {
+      return err(400, 'connector_disabled', '可选外部网盘连接器未启用，请先在「系统设置」开启后再操作')
+    }
+    await new Promise((r) => setTimeout(r, 320))
+    const b = (body ?? {}) as { link_ids?: number[]; confirm_register?: boolean }
+    const ids = Array.isArray(b.link_ids) ? b.link_ids : []
+    const confirmRegister = Boolean(b.confirm_register)
+    const panSearch: PanImportSearchSourceItem[] = []
+    const tgChannels: PanImportTgChannelItem[] = []
+    const skippedBlocked: PanSkippedBlockedItem[] = []
+
+    for (const id of ids) {
+      const item = MOCK_LINKS.find((x) => x.id === id)
+      if (!item || isLinkConfidential(item)) {
+        skippedBlocked.push({ link_id: id, reason: 'nda_blocked', detail: '受涉密 NDA 隔离保护或链接不存在' })
+        continue
+      }
+      if (item.kind === 'pan_search') {
+        panSearch.push({
+          link_id: item.id,
+          title: item.title || item.host || item.norm_url,
+          url: item.norm_url,
+          detected_ok: true,
+          source_name: item.title || item.host || '外部搜盘站点',
+          search_url_template: `${item.norm_url.replace(/\/+$/, '')}/search?q={keyword}`,
+          preview_count: 12,
+          registered: confirmRegister,
+          source_id: confirmRegister ? `src-pan-${item.id}` : null,
+          message: confirmRegister ? '已写入外部搜盘源列表' : '探测通过：已识别搜索表单与公开网盘结果条目',
+        })
+      } else if (item.kind === 'tg_channel') {
+        const handle = item.norm_url.split('t.me/')[1]?.split('/')[0] || 'channel'
+        tgChannels.push({
+          link_id: item.id,
+          title: item.title || `@${handle}`,
+          url: item.norm_url,
+          channel: `@${handle}`,
+          imported: confirmRegister,
+          mode: 'merge',
+          message: confirmRegister ? '已合入 Telegram 频道订阅列表' : '已解析频道标识，待确认导入',
+        })
+      } else {
+        skippedBlocked.push({ link_id: id, reason: 'unsupported_kind', detail: '仅支持 pan_search 与 tg_channel 类型扩充源' })
+      }
+    }
+
+    return ok({
+      ok: true,
+      confirm_register: confirmRegister,
+      pan_search: panSearch,
+      tg_channels: tgChannels,
+      tg_import_summary: {
+        channels: tgChannels.map((c) => c.channel || c.url),
+        mode: 'merge',
+        executed: confirmRegister && tgChannels.length > 0,
+        imported_count: confirmRegister ? tgChannels.length : 0,
+        skipped_count: 0,
+      },
+      skipped_blocked: skippedBlocked,
+    })
+  }],
+
   ['GET', /^\/links\/(\d+)$/, ({ m }) => {
     const id = Number(m[1])
     const item = MOCK_LINKS.find((x) => x.id === id)
     if (!item || isLinkConfidential(item)) return err(404, 'not_found', '链接记录不存在或受 NDA 隔离保护')
     return ok({ ok: true, item: enrichExportFlag(item) })
+  }],
+
+  ['POST', /^\/links\/(\d+)\/enrich$/, async ({ m, body }) => {
+    const id = Number(m[1])
+    const item = MOCK_LINKS.find((x) => x.id === id)
+    if (!item || isLinkConfidential(item)) return err(404, 'link_not_found', '链接记录不存在或受 NDA 隔离保护')
+    await new Promise((r) => setTimeout(r, 260))
+    const userExplicit = Boolean((body ?? {}) && ((body as { user_explicit?: boolean }).user_explicit ?? true))
+    const info = enrichMockItem(item, userExplicit)
+    return ok({
+      ok: true,
+      item: enrichExportFlag(item),
+      warnings: info.warnings,
+      estimated_cost_note: info.estimated_cost_note,
+      article_card: info.article_card,
+      site_profile: info.site_profile,
+      child_count: Array.isArray(item.child_links) ? item.child_links.length : (item.child_count ?? 0),
+      enrich_status: item.enrich_status ?? 'done',
+    })
+  }],
+
+  ['GET', /^\/links\/(\d+)\/license-notice$/, ({ m }) => {
+    const id = Number(m[1])
+    const item = MOCK_LINKS.find((x) => x.id === id)
+    if (!item || isLinkConfidential(item)) return err(404, 'link_not_found', '链接记录不存在或受 NDA 隔离保护')
+    const safeName = (item.title || `repo-${item.id}`).replace(/[^\w.-]+/g, '_')
+    return ok({
+      ok: true,
+      filename: `${safeName}-来源声明.txt`,
+      content: buildMockLicenseNotice(item),
+      license_spdx: item.license_spdx ?? null,
+      license_grade: item.license_grade ?? 'unknown',
+    })
   }],
 
   ['POST', /^\/links\/(\d+)\/state$/, ({ m, body }) => {

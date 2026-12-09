@@ -261,8 +261,9 @@ export interface LlmModelsResult { ok: boolean; base_url: string; endpoint: stri
 export interface SettingsDTO { app: Record<string, unknown>; llm: Record<string, unknown>;
   pipeline: Record<string, unknown>; interests: Record<string, unknown>; privacy: Record<string, unknown>;
   delivery?: Partial<DeliverySettings>; remote?: Partial<RemoteSettings>;
+  link_enrich?: Partial<LinkEnrichSettings>; connectors?: Partial<ConnectorsSettings>;
   llm_providers: LlmProviderDTO[]; llm_status?: LlmStatusDTO; [section: string]: unknown }
-export type SettingsPatch = Partial<Record<'app' | 'llm' | 'pipeline' | 'interests' | 'privacy' | 'sources' | 'research' | 'media' | 'delivery' | 'remote',
+export type SettingsPatch = Partial<Record<'app' | 'llm' | 'pipeline' | 'interests' | 'privacy' | 'sources' | 'research' | 'media' | 'delivery' | 'remote' | 'link_enrich' | 'connectors',
   Record<string, unknown>>>
 export interface LlmTestResult { ok: boolean; provider: string; model: string; latency_ms: number; detail: string }
 export type PromptName = 'extract' | 'compose' | 'merge' | 'extract_v2' | 'article' | 'digest' | 'research_queries'
@@ -380,9 +381,51 @@ export interface VaultLinkDTO {
   exportable?: boolean
   author?: string | null
   readme_warnings?: string[]
+  warnings?: string[]
+  article_card?: ArticleCardDTO | null
+  site_profile?: SiteProfileDTO | null
+  estimated_cost_note?: string | null
+  external_sync?: Record<string, unknown> | null
   mentions?: LinkMentionDTO[]
   child_links?: VaultLinkDTO[]
   sub_links?: VaultLinkDTO[]
+}
+
+export interface ArticleCardDTO {
+  card_type?: 'tutorial_workflow' | 'resource_roundup' | 'tool_review' | 'industry_insight' | 'case_study' | string
+  card_label?: string
+  category?: string
+  title?: string
+  summary_cn?: string
+  summary?: string
+  key_points?: string[]
+  actionable_tips?: string[]
+  points?: string[]
+  takeaways?: string[]
+  tools?: string[]
+  action_items?: string[]
+  target_audience?: string
+  [k: string]: unknown
+}
+
+export interface SiteProfileDTO {
+  site_category?: string
+  category_label?: string
+  core_function?: string
+  target_users?: string
+  pricing_hint?: string
+  highlights?: string[]
+  role?: string
+  site_role?: string
+  category?: string
+  positioning?: string
+  summary?: string
+  features?: string[]
+  capabilities?: string[]
+  searchable?: boolean
+  auth_required?: boolean
+  pricing?: string
+  [k: string]: unknown
 }
 
 export interface VaultTrackOption {
@@ -542,4 +585,174 @@ export interface WindowBackfillJobDTO {
   errors?: string[]
   error?: string | null
   detail?: string | null
+}
+
+// ── M3：深度解析、协议声明、费用策略与可选外部连接器 DTO ──
+
+export type AutoBatchPolicy = 'free_only' | 'budget_capped'
+
+export interface LinkEnrichSettings {
+  enabled?: boolean
+  max_ai_items_per_day?: number
+  max_tokens_per_day?: number
+  [k: string]: unknown
+}
+
+export interface PanWorkbenchConnectorSettings {
+  enabled?: boolean
+  base_url?: string
+  pan_access_token?: string
+  timeout_sec?: number
+  [k: string]: unknown
+}
+
+export interface ConnectorsSettings {
+  pan_workbench?: Partial<PanWorkbenchConnectorSettings>
+  [k: string]: unknown
+}
+
+export interface LinkEnrichRequest {
+  user_explicit?: boolean
+}
+
+export interface LinkEnrichResultDTO {
+  ok: boolean
+  item?: VaultLinkDTO
+  link?: VaultLinkDTO
+  link_id?: number
+  skipped?: boolean
+  reason?: string
+  policy?: string
+  estimated_cost_note?: string | null
+  warnings?: string[]
+  readme_warnings?: string[]
+  article_card?: ArticleCardDTO | null
+  site_profile?: SiteProfileDTO | null
+  child_count?: number
+  enrich_status?: string | null
+  tokens_used?: number
+}
+
+export interface LinkEnrichBatchRequest {
+  limit?: number
+}
+
+export interface LinkEnrichBatchResultDTO {
+  ok: boolean
+  processed?: number
+  enriched?: number
+  updated?: number
+  skipped?: number
+  failed?: number
+  blocked_paid?: number
+  tokens_used?: number
+  items?: VaultLinkDTO[]
+  warnings?: string[]
+  detail?: string
+}
+
+export interface LinkLicenseNoticeDTO {
+  ok: boolean
+  filename: string
+  content: string
+  license_spdx?: string | null
+  license_grade?: LicenseGrade | string | null
+}
+
+export interface PanWorkbenchStatusDTO {
+  ok: boolean
+  enabled: boolean
+  online: boolean
+  base_url: string
+  version?: string | null
+  detail?: string | null
+}
+
+export interface PanCheckAndRelayRequest {
+  link_ids: number[]
+  target_providers?: string[]
+  dry_check_only?: boolean
+}
+
+export interface PanCoreRelayedItem {
+  link_id: number
+  title?: string
+  url?: string
+  norm_url?: string
+  provider?: string
+  check_status?: string
+  relay_status?: string
+  task_id?: string | null
+  ad_shell_suspected?: boolean
+}
+
+export interface PanExtendedCheckedItem {
+  link_id: number
+  title?: string
+  url?: string
+  norm_url?: string
+  provider?: string
+  check_status?: string
+  bundle_role?: string
+  source_deleted?: boolean
+}
+
+export interface PanSkippedBlockedItem {
+  link_id: number
+  reason: string
+  detail?: string
+}
+
+export interface PanCheckAndRelayResultDTO {
+  ok: boolean
+  dry_check_only?: boolean
+  task_id?: string | null
+  core_relayed: PanCoreRelayedItem[]
+  extended_checked: PanExtendedCheckedItem[]
+  skipped_blocked: PanSkippedBlockedItem[]
+  detail?: string
+}
+
+export interface PanImportSourcesRequest {
+  link_ids: number[]
+  confirm_register?: boolean
+}
+
+export interface PanImportSearchSourceItem {
+  link_id: number
+  title?: string
+  url: string
+  detected_ok?: boolean
+  source_name?: string
+  search_url_template?: string
+  preview_count?: number
+  registered?: boolean
+  source_id?: string | null
+  message?: string
+}
+
+export interface PanImportTgChannelItem {
+  link_id: number
+  title?: string
+  url: string
+  channel?: string
+  imported?: boolean
+  mode?: string
+  message?: string
+}
+
+export interface PanImportSourcesResultDTO {
+  ok: boolean
+  confirm_register: boolean
+  pan_search: PanImportSearchSourceItem[]
+  tg_channels: PanImportTgChannelItem[]
+  tg_import_summary?: {
+    channels?: string[]
+    mode?: string
+    executed?: boolean
+    imported_count?: number
+    skipped_count?: number
+  }
+  skipped_blocked: PanSkippedBlockedItem[]
+  detail?: string
 }

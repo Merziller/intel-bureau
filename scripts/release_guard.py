@@ -36,6 +36,7 @@ SKIP_DIRS = frozenset({
 FORBIDDEN_REL_PATHS = frozenset({
     "config/secrets.yaml",
     "config/settings.yaml",
+    "config/tracks.yaml",
     "data/bureau.db",
 })
 
@@ -98,6 +99,27 @@ TEST_DUMMY_HINTS = ("test", "fake", "dummy", "mock", "example", "abcd", "1234", 
 
 # 默认额外阻断词（可通过环境变量 RELEASE_GUARD_EXTRA_TERMS 逗号扩展真实群名/人名）
 DEFAULT_BLOCKED_TERMS: tuple[str, ...] = ()
+
+# M3 开源纯净门禁：作者个人/私有部门代号、私有数据路径与私域站点硬编码（绝不误杀 禾杨情报局 / Merziller）
+OSS_PERSONAL_TERMS: tuple[str, ...] = (
+    "小盘",
+    "小盟",
+    "小漫",
+    "小知",
+    "小纺",
+    "禾杨智绘软件工坊",
+)
+OSS_CHANNEL_TERMS: tuple[str, ...] = (
+    "闲鱼",
+)
+# 仅对历史既有通用行业分类词典与纯虚构合成演示语料放行“闲鱼”，业务源码/前端/配置示例/文档/测试一律硬拦截
+OSS_CHANNEL_TERM_ALLOW_FILES = frozenset({
+    "config/taxonomy.yaml",
+    "bureau/demo/model.py",
+    "bureau/demo/threads_biz.py",
+})
+PRIVATE_PATH_RE = re.compile(r"(?:opc-data|private-finance|private-study)", re.I)
+PRIVATE_DOMAIN_RE = re.compile(r"\bso\.heyangai\.com\b", re.I)
 
 
 @dataclass
@@ -197,6 +219,19 @@ def scan_repository(root: Path, *, extra_blocked_terms: Iterable[str] = ()) -> l
             for term in blocked_terms:
                 if term in line:
                     findings.append(Finding("blocked_real_entity", rel, lineno, f"命中敏感真实群名/人名阻断词：{term[:2]}***"))
+
+            # 7. 开源纯净门禁：个人/私有部门代号、私有路径、私域站点硬编码
+            for term in OSS_PERSONAL_TERMS:
+                if term in line:
+                    findings.append(Finding("oss_purity_personal_term", rel, lineno, f"禁止在开源仓库硬编码个人/私有业务代号：{term}"))
+            if rel not in OSS_CHANNEL_TERM_ALLOW_FILES:
+                for term in OSS_CHANNEL_TERMS:
+                    if term in line:
+                        findings.append(Finding("oss_purity_personal_term", rel, lineno, f"禁止在开源仓库硬编码个人业务渠道词：{term}"))
+            for m in PRIVATE_PATH_RE.finditer(line):
+                findings.append(Finding("oss_purity_private_path", rel, lineno, f"禁止在开源仓库硬编码私有目录路径：{m.group(0)}"))
+            for m in PRIVATE_DOMAIN_RE.finditer(line):
+                findings.append(Finding("oss_purity_private_domain", rel, lineno, f"禁止在开源仓库硬编码私域站点：{m.group(0)}"))
 
     return findings
 

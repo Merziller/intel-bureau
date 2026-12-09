@@ -138,6 +138,10 @@ def _is_high_risk(obj: Any) -> bool:
     flags = set(_field(obj, "risk_flags", None) or ())
     if flags & _HIGH_RISK_FLAGS:
         return True
+    if str(_field(obj, "risk_flag", "") or "").strip().lower() == "blocked":
+        return True
+    if str(_field(obj, "license_grade", "") or "").strip().lower() == "red":
+        return True
     meta = _field(obj, "meta", None)
     if isinstance(meta, dict):
         if str(meta.get("license_grade") or "").lower() == "red":
@@ -145,6 +149,79 @@ def _is_high_risk(obj: Any) -> bool:
         if str(meta.get("risk_level") or "").lower() == "high":
             return True
     return False
+
+
+_VAULT_HIGHLIGHT_LABELS: dict[str, str] = {
+    "github": "GitHub",
+    "netdisk": "网盘",
+    "wechat_article": "公众号",
+    "x": "X",
+    "pan_search": "搜盘站",
+    "tool_site": "工具站",
+    "tech_site": "技术站",
+    "tg_channel": "频道",
+    "doc": "文档",
+    "web": "精选站",
+}
+
+
+def _extract_vault_highlights(raw_items: list[Any] | None, *, max_items: int = 3) -> list[dict[str, Any]]:
+    """安全抽取可选 3 行链接金库高价值亮点（强滤涉密、高危、red 协议与回环死链）。"""
+    lim = max(0, int(max_items))
+    if not raw_items or lim == 0:
+        return []
+    ranked: list[tuple[int, int, int, int, dict[str, Any]]] = []
+    seen: set[str] = set()
+    for idx, r in enumerate(raw_items):
+        if _is_conf(r) or _is_high_risk(r):
+            continue
+        kind = str(_field(r, "kind", "web") or "web").strip().lower()
+        if kind in ("noise", "manual_lead"):
+            continue
+        raw_url = str(_field(r, "final_url", "") or _field(r, "norm_url", "") or _field(r, "url", "") or "").strip()
+        if raw_url and _is_loopback_url(raw_url):
+            continue
+        pub_url = _public_http_url(raw_url)
+        meta = _field(r, "meta", None)
+        meta = dict(meta) if isinstance(meta, dict) else {}
+        code = str(_field(r, "passcode", "") or _field(r, "code", "") or meta.get("code") or _extract_pwd_from_url(pub_url or "")).strip()
+        passphrase = str(_field(r, "share_token", "") or _field(r, "passphrase", "") or meta.get("passphrase") or "").strip()
+        if not pub_url and not (kind == "netdisk" and passphrase):
+            continue
+        dkey = _dedupe_url_key(pub_url) if pub_url else passphrase
+        if dkey in seen:
+            continue
+        seen.add(dkey)
+        lgrade = str(_field(r, "license_grade", "") or meta.get("license_grade") or "").strip().lower()
+        stars = _safe_int(_field(r, "stars", None) if _field(r, "stars", None) is not None else meta.get("stars"), 0)
+        mentions = _safe_int(_field(r, "mention_count", 0), 0)
+        provider = _infer_provider(pub_url or "", meta) if kind == "netdisk" else ""
+        label = provider if provider else _VAULT_HIGHLIGHT_LABELS.get(kind, "精选")
+        title = _short(str(_field(r, "title", "") or pub_url or label), 40)
+        summary = _short(str(_field(r, "summary_cn", "") or _field(r, "summary", "") or _field(r, "note", "") or ""), 54)
+        if kind == "github" and lgrade == "green":
+            pri = 4
+        elif kind == "netdisk" and (code or passphrase):
+            pri = 3
+        elif kind == "github":
+            pri = 2
+        elif kind in ("netdisk", "wechat_article", "x", "tool_site", "pan_search"):
+            pri = 1
+        else:
+            pri = 0
+        ranked.append((pri, stars, mentions, -idx, {
+            "kind": kind,
+            "label": label,
+            "title": title,
+            "url": pub_url or "",
+            "summary": summary,
+            "code": code,
+            "passphrase": passphrase,
+            "stars": stars,
+            "license_grade": lgrade,
+        }))
+    ranked.sort(key=lambda t: (-t[0], -t[1], -t[2], -t[3]))
+    return [t[4] for t in ranked[:lim]]
 
 
 def _infer_provider(url: str, meta: dict[str, Any]) -> str:
@@ -308,6 +385,7 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
             "github": [],
             "articles_links": [],
             "links": [],
+            "vault_highlights": [],
             "fallback_notes": [],
             "dashboard_url": None,
             "doc_links": {},
@@ -514,7 +592,15 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
     snr_val = float(stats.get("snr") or 0.0)
     doc_links = _normalize_doc_links(report)
     dash_url = _public_http_url(_field(report, "dashboard_url", None))
-    has_structured = bool(summary_line or trends or netdisk or combined_links or articles)
+    raw_vh = _field(report, "vault_highlights", None)
+    if raw_vh is None:
+        raw_vh = v2.get("vault_highlights")
+    if raw_vh is None and isinstance(v2.get("summary_meta"), dict):
+        raw_vh = v2["summary_meta"].get("vault_highlights")
+    if raw_vh is None:
+        raw_vh = stats.get("vault_highlights")
+    vault_highlights = _extract_vault_highlights(list(raw_vh) if isinstance(raw_vh, list) else [], max_items=3)
+    has_structured = bool(summary_line or trends or netdisk or combined_links or articles or vault_highlights)
     fallback_notes = [] if has_structured else _extract_fallback_notes(title, summary_md, summary_text)
 
     return {
@@ -540,6 +626,7 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
         "github": github_list,
         "articles_links": art_links_list,
         "links": combined_links,
+        "vault_highlights": vault_highlights,
         "fallback_notes": fallback_notes,
         "dashboard_url": dash_url,
         "doc_links": doc_links,
@@ -639,6 +726,26 @@ def render_feishu_card(
             lk_lines.append(f"{i}. [{_esc_md(_short(item['title'], 40))}]({item['url']}){badge}{note}")
         elements.append({"tag": "markdown", "content": "\n".join(lk_lines)})
 
+    # 可选 3 行链接金库亮点（仅当报告含非涉密高价值链接摘要时渲染）
+    vh_items = sec.get("vault_highlights") or []
+    if vh_items:
+        elements.append({"tag": "hr"})
+        vh_lines = ["**💎 链接金库精选亮点**"]
+        for i, item in enumerate(vh_items[:3], 1):
+            star_txt = f" ⭐{item['stars']}" if item.get("stars") else ""
+            sum_txt = f" — {_esc_md(_short(item['summary'], 44))}" if item.get("summary") else ""
+            code_txt = f" · 提取码 `{item['code']}`" if item.get("code") else ""
+            if item.get("url"):
+                vh_lines.append(
+                    f"{i}. **[{_esc_md(item['label'])}]** [{_esc_md(_short(item['title'], 36))}]({item['url']}){star_txt}{sum_txt}{code_txt}"
+                )
+            elif item.get("passphrase"):
+                vh_lines.append(
+                    f"{i}. **[{_esc_md(item['label'])}]** {_esc_md(_short(item['title'], 36))} 口令：`{item['passphrase']}`{sum_txt}"
+                )
+        if len(vh_lines) > 1:
+            elements.append({"tag": "markdown", "content": "\n".join(vh_lines)})
+
     # 专题要点折叠卡
     if sec["articles"]:
         art_lines = [
@@ -732,6 +839,7 @@ def _wechat_html_doc(
     doc_url: str | None,
     remote_url: str | None,
     strip_urls: bool,
+    vh_items: list[dict[str, Any]] | None = None,
 ) -> str:
     e = html.escape
     clean_t = _scrub_for_wechat if strip_urls else (lambda x: str(x or ""))
@@ -809,6 +917,24 @@ def _wechat_html_doc(
                     f'{title_txt}</a>{stars}{note_txt}</li>'
                 )
         parts.append("</ul>")
+    if vh_items:
+        parts.append(
+            '<h2 style="margin:14px 0 8px;font-size:16px;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:4px;">'
+            '链接金库精选亮点</h2><ul style="margin:0 0 12px;padding-left:18px;font-size:14px;">'
+        )
+        for item in vh_items[:3]:
+            lbl = e(item["label"])
+            title_txt = e(_short(clean_t(item["title"]), 40))
+            sum_txt = f' — <span style="color:#334155;">{e(_short(clean_t(item["summary"]), 48))}</span>' if item.get("summary") else ""
+            code_txt = f' · 提取码 <code>{e(item["code"])}</code>' if item.get("code") else ""
+            if strip_urls or not item.get("url"):
+                parts.append(f'<li style="margin:5px 0;"><strong>[{lbl}] {title_txt}</strong>{code_txt}{sum_txt}</li>')
+            else:
+                parts.append(
+                    f'<li style="margin:5px 0;">[{lbl}] <a href="{e(item["url"])}" style="color:#1d4ed8;text-decoration:none;font-weight:600;">'
+                    f'{title_txt}</a>{code_txt}{sum_txt}</li>'
+                )
+        parts.append("</ul>")
     if art_items:
         parts.append(
             '<h2 style="margin:14px 0 8px;font-size:16px;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:4px;">专题一句话</h2>'
@@ -851,6 +977,7 @@ def _wechat_markdown_doc(
     doc_url: str | None,
     remote_url: str | None,
     strip_urls: bool,
+    vh_items: list[dict[str, Any]] | None = None,
 ) -> str:
     clean_t = _scrub_for_wechat if strip_urls else (lambda x: str(x or ""))
     k = sec["kpis"]
@@ -895,6 +1022,17 @@ def _wechat_markdown_doc(
                 lines.append(f"- {i}. **{title_txt}**{stars}")
             else:
                 lines.append(f"- {i}. [{title_txt}]({item['url']}){stars}")
+        lines.append("")
+    if vh_items:
+        lines.append("### 链接金库精选亮点")
+        for i, item in enumerate(vh_items[:3], 1):
+            title_txt = _short(clean_t(item["title"]), 40)
+            sum_txt = f" — {_short(clean_t(item['summary']), 44)}" if item.get("summary") else ""
+            code_txt = f" · 提取码 `{item['code']}`" if item.get("code") else ""
+            if strip_urls or not item.get("url"):
+                lines.append(f"- {i}. **[{item['label']}] {title_txt}**{code_txt}{sum_txt}")
+            else:
+                lines.append(f"- {i}. [{item['label']}] [{title_txt}]({item['url']}){code_txt}{sum_txt}")
         lines.append("")
     if art_items:
         lines.append("### 专题要点")
@@ -944,21 +1082,22 @@ def render_wechat_rich(
     lk_all = sec["links"]
     art_all = sec["articles"]
     tr_all = sec["trends"]
+    vh_all = sec.get("vault_highlights") or []
 
     # 渐进裁剪，确保单条严格 <= max_bytes（保住 Server酱 Turbo 日额 5 条与 PushPlus 单条限制）
     schedules = [
-        (len(nd_all), len(lk_all), len(art_all), len(tr_all)),
-        (len(nd_all), min(6, len(lk_all)), min(6, len(art_all)), min(4, len(tr_all))),
-        (min(6, len(nd_all)), min(5, len(lk_all)), min(4, len(art_all)), min(3, len(tr_all))),
-        (min(5, len(nd_all)), min(4, len(lk_all)), min(2, len(art_all)), min(3, len(tr_all))),
-        (min(3, len(nd_all)), min(3, len(lk_all)), 0, min(2, len(tr_all))),
-        (min(2, len(nd_all)), min(1, len(lk_all)), 0, 1),
-        (1 if nd_all else 0, 0, 0, 0),
-        (0, 0, 0, 0),
+        (len(nd_all), len(lk_all), len(art_all), len(tr_all), len(vh_all)),
+        (len(nd_all), min(6, len(lk_all)), min(6, len(art_all)), min(4, len(tr_all)), min(3, len(vh_all))),
+        (min(6, len(nd_all)), min(5, len(lk_all)), min(4, len(art_all)), min(3, len(tr_all)), min(2, len(vh_all))),
+        (min(5, len(nd_all)), min(4, len(lk_all)), min(2, len(art_all)), min(3, len(tr_all)), min(1, len(vh_all))),
+        (min(3, len(nd_all)), min(3, len(lk_all)), 0, min(2, len(tr_all)), 0),
+        (min(2, len(nd_all)), min(1, len(lk_all)), 0, 1, 0),
+        (1 if nd_all else 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0),
     ]
     builder = _wechat_html_doc if is_html else _wechat_markdown_doc
     out = ""
-    for n_nd, n_lk, n_art, n_tr in schedules:
+    for n_nd, n_lk, n_art, n_tr, n_vh in schedules:
         candidate = builder(
             sec,
             nd_items=nd_all[:n_nd],
@@ -968,6 +1107,7 @@ def render_wechat_rich(
             doc_url=d_url,
             remote_url=r_url,
             strip_urls=strip_urls,
+            vh_items=vh_all[:n_vh],
         )
         out = candidate
         if len(candidate.encode("utf-8")) <= budget:
@@ -1059,19 +1199,20 @@ def render_wecom_chunks(
     lk_all = sec["links"]
     art_all = sec["articles"]
     tr_all = sec["trends"]
+    vh_all = sec.get("vault_highlights") or []
     k = sec["kpis"]
 
     best_chunks: list[str] = []
     plans = [
-        (len(nd_all), len(lk_all), min(6, len(art_all)), min(4, len(tr_all))),
-        (len(nd_all), min(5, len(lk_all)), min(3, len(art_all)), min(3, len(tr_all))),
-        (min(6, len(nd_all)), min(4, len(lk_all)), 0, min(2, len(tr_all))),
-        (min(4, len(nd_all)), min(3, len(lk_all)), 0, 1),
-        (min(2, len(nd_all)), min(1, len(lk_all)), 0, 0),
-        (1 if nd_all else 0, 0, 0, 0),
-        (0, 0, 0, 0),
+        (len(nd_all), len(lk_all), min(6, len(art_all)), min(4, len(tr_all)), len(vh_all)),
+        (len(nd_all), min(5, len(lk_all)), min(3, len(art_all)), min(3, len(tr_all)), min(2, len(vh_all))),
+        (min(6, len(nd_all)), min(4, len(lk_all)), 0, min(2, len(tr_all)), 0),
+        (min(4, len(nd_all)), min(3, len(lk_all)), 0, 1, 0),
+        (min(2, len(nd_all)), min(1, len(lk_all)), 0, 0, 0),
+        (1 if nd_all else 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0),
     ]
-    for n_nd, n_lk, n_art, n_tr in plans:
+    for n_nd, n_lk, n_art, n_tr, n_vh in plans:
         blocks: list[str] = []
         head = f"# {_esc_md(_short(sec['title'], 56))}\n> {_esc_md(sec['date_label'])} · 专题 {k['articles']} · 网盘 {k['netdisk']} · 精选 {k['links']}"
         if sec["summary_line"]:
@@ -1094,6 +1235,18 @@ def render_wecom_chunks(
                 stars = f"（⭐{item['stars']}）" if item.get("stars") else ""
                 lk_lines.append(f"{i}. [{_esc_md(_short(item['title'], 40))}]({item['url']}){stars}")
             blocks.append("\n".join(lk_lines))
+
+        if n_vh and vh_all[:n_vh]:
+            vh_lines = ["### 💎 链接金库精选亮点"]
+            for i, item in enumerate(vh_all[:n_vh], 1):
+                sum_t = f" — {_esc_md(_short(item['summary'], 40))}" if item.get("summary") else ""
+                code_t = f" · 提取码 `{item['code']}`" if item.get("code") else ""
+                if item.get("url"):
+                    vh_lines.append(f"{i}. [{_esc_md(item['label'])}] [{_esc_md(_short(item['title'], 34))}]({item['url']}){code_t}{sum_t}")
+                elif item.get("passphrase"):
+                    vh_lines.append(f"{i}. [{_esc_md(item['label'])}] {_esc_md(_short(item['title'], 34))} 口令：`{item['passphrase']}`{sum_t}")
+            if len(vh_lines) > 1:
+                blocks.append("\n".join(vh_lines))
 
         if n_art and art_all[:n_art]:
             art_lines = ["### 📌 专题要点"] + [
@@ -1208,6 +1361,32 @@ def render_email_mobile_html(
         sections_html.append(
             '<h2 style="margin:18px 0 8px;font-size:16px;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:6px;">'
             '精选 GitHub 与绿灯外链</h2>' + "".join(lk_rows)
+        )
+
+    if sec.get("vault_highlights"):
+        vh_rows: list[str] = []
+        for idx, item in enumerate(sec["vault_highlights"][:3], 1):
+            code_badge = (
+                f' <span style="display:inline-block;padding:1px 6px;background-color:#dbeafe;color:#1e40af;'
+                f'border-radius:4px;font-family:Consolas,monospace;font-size:11px;">提取码 {e(item["code"])}</span>'
+                if item.get("code") else ""
+            )
+            sum_html = f'<div style="font-size:13px;color:#334155;margin-top:3px;">{e(_short(item["summary"], 72))}</div>' if item.get("summary") else ""
+            if item.get("url"):
+                title_part = (
+                    f'<a href="{e(item["url"])}" style="color:#1d4ed8;font-weight:600;text-decoration:none;word-break:break-all;">'
+                    f'{e(item["title"])}</a>'
+                )
+            else:
+                title_part = f'<strong>{e(item["title"])}</strong>'
+            vh_rows.append(
+                '<div style="padding:10px 0;border-bottom:1px solid #f1f5f9;">'
+                f'<div style="font-size:14px;line-height:1.5;">{idx}. [{e(item["label"])}] {title_part}{code_badge}</div>'
+                f'{sum_html}</div>'
+            )
+        sections_html.append(
+            '<h2 style="margin:18px 0 8px;font-size:16px;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:6px;">'
+            '链接金库精选亮点</h2>' + "".join(vh_rows)
         )
 
     if sec["articles"]:

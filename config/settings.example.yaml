@@ -62,6 +62,12 @@ sources:
 
 llm:
   provider: auto           # auto / claude_code / codex_cli / agy_cli / openai_compat / anthropic / offline
+  auto_batch_policy: free_only  # 后台批量任务费用策略：free_only（仅显式免费白名单，禁自动扣费） / budget_capped（按预算放行）
+  free_model_allowlist:    # auto_batch_policy=free_only 显式免费模型白名单（绝不以 price_in_per_m=0 推断免费）
+    - offline
+    - "ollama/*"
+    - "gptfree-pool/*"
+    - "free/*"
   temperature: 0.2
   max_tokens: 8192
   concurrency: 3
@@ -195,3 +201,24 @@ remote:                    # 可选远程访问工作台（默认仅本机；切
   share_link_ttl_hours: 72 # 单篇公开报告只读签名短链有效期（小时；0 表示关闭）
   allow_confidential_remote: false # 默认禁止通过远程接口访问涉密签约群内参
   # 密钥在 secrets.yaml：remote.access_password_hash、remote.share_signing_key、remote.confidential_key
+
+link_enrich:               # 链接金库深度增强（GitHub 3 色版权灯 / 公众号与 X 2-hop 挖链 / 精品站画像）
+  enabled: true
+  github_rpm_no_token: 45  # 无 GitHub PAT 时的每小时请求上限（默认 45 req/h 防触发 60 req/h 硬限流）
+  github_rpm_with_token: 5000 # 配置免费只读 GitHub PAT 时的每小时请求上限
+  wechat_max_per_day: 20   # 公众号正文抓取每日上限（仅针对近 7 天高热文章）
+  wechat_recent_days: 7    # 公众号抓取近 N 天窗口
+  wechat_jitter_min_sec: 10 # 公众号抓取随机抖动下限（秒）
+  wechat_jitter_max_sec: 20 # 公众号抓取随机抖动上限（秒）
+  wechat_cooldown_hours: 24 # 撞公众号反爬/验证页后的熔断冷却小时数
+  max_hop_depth: 1         # 2-hop 挖链最大深度（硬封顶 1，绝不递归抓取子链）
+  max_ai_items_per_day: 25 # 后台免费 LLM 深度提炼每日最多条数
+  max_tokens_per_day: 60000 # 后台免费 LLM 深度提炼每日 token 上限
+  ai_batch_size: 8         # 后台免费 LLM 合并批处理条数（5~10 条合并 1 批 JSON）
+
+connectors:                # 可选外部连接器（开源默认全部关闭，不依赖任何第三方私有服务）
+  pan_workbench:
+    enabled: false         # 默认关闭；启用后可联动本地网盘资源整理工具实现测活与分流
+    base_url: http://127.0.0.1:43120
+    timeout_sec: 20
+    # 访问令牌请保存在 secrets.yaml 的 connectors.pan_workbench.pan_access_token（兼容回退 research.pan_access_token）

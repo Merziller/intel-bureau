@@ -81,6 +81,10 @@ def _is_high_risk(res: Any) -> bool:
     flags = set(_field(res, "risk_flags", None) or ())
     if flags & _HIGH_RISK_FLAGS:
         return True
+    if str(_field(res, "risk_flag", "") or "").strip().lower() == "blocked":
+        return True
+    if str(_field(res, "license_grade", "") or "").strip().lower() == "red":
+        return True
     meta = _field(res, "meta", None)
     if isinstance(meta, dict):
         if str(meta.get("license_grade") or "").lower() == "red":
@@ -88,6 +92,86 @@ def _is_high_risk(res: Any) -> bool:
         if str(meta.get("risk_level") or "").lower() == "high":
             return True
     return False
+
+
+_VAULT_KIND_LABELS: dict[str, str] = {
+    "github": "GitHub",
+    "netdisk": "网盘",
+    "wechat_article": "公众号",
+    "x": "X",
+    "pan_search": "搜盘站",
+    "tool_site": "工具站",
+    "tech_site": "技术站",
+    "tg_channel": "频道",
+    "doc": "文档",
+    "web": "精选站",
+}
+
+
+def format_vault_highlights(links: list[Any] | None, *, max_items: int = 3) -> list[dict[str, Any]]:
+    """从非涉密链接金库条目中精炼至多 max_items（默认 3）条高价值资源亮点，强滤涉密/高危/回环死链。"""
+    lim = max(0, int(max_items))
+    if not links or lim == 0:
+        return []
+    ranked: list[tuple[int, int, int, int, dict[str, Any]]] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(links):
+        if _is_confidential(item) or _is_high_risk(item):
+            continue
+        kind = str(_field(item, "kind", "web") or "web").strip().lower()
+        if kind in ("noise", "manual_lead"):
+            continue
+        raw_url = _field(item, "final_url") or _field(item, "norm_url") or _field(item, "url") or ""
+        url = _public_http_url(raw_url)
+        meta = _field(item, "meta", None)
+        meta = meta if isinstance(meta, dict) else {}
+        code = str(_field(item, "passcode", "") or _field(item, "code", "") or meta.get("code") or "").strip()
+        passphrase = str(_field(item, "share_token", "") or _field(item, "passphrase", "") or meta.get("passphrase") or "").strip()
+        if not url and not (kind == "netdisk" and passphrase):
+            continue
+        dedupe_key = (url or passphrase).strip()
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        lgrade = str(_field(item, "license_grade", "") or meta.get("license_grade") or "").strip().lower()
+        raw_stars = _field(item, "stars", None)
+        if raw_stars is None:
+            raw_stars = meta.get("stars")
+        try:
+            stars = int(raw_stars or 0)
+        except (TypeError, ValueError):
+            stars = 0
+        try:
+            mentions = int(_field(item, "mention_count", 0) or 0)
+        except (TypeError, ValueError):
+            mentions = 0
+        provider = str(_field(item, "provider", "") or meta.get("provider") or "").strip()
+        label = provider if (kind == "netdisk" and provider) else _VAULT_KIND_LABELS.get(kind, "精选")
+        title = _short(str(_field(item, "title", "") or url or label), 34)
+        summary_cn = _short(str(_field(item, "summary_cn", "") or _field(item, "summary", "") or _field(item, "note", "") or ""), 44)
+        if kind == "github" and lgrade == "green":
+            pri = 4
+        elif kind == "netdisk" and (code or passphrase):
+            pri = 3
+        elif kind == "github":
+            pri = 2
+        elif kind in ("netdisk", "wechat_article", "x", "tool_site", "pan_search"):
+            pri = 1
+        else:
+            pri = 0
+        ranked.append((pri, stars, mentions, -idx, {
+            "kind": kind,
+            "label": label,
+            "title": title,
+            "url": url or "",
+            "summary": summary_cn,
+            "code": code,
+            "passphrase": passphrase,
+            "stars": stars,
+            "license_grade": lgrade,
+        }))
+    ranked.sort(key=lambda t: (-t[0], -t[1], -t[2], -t[3]))
+    return [t[4] for t in ranked[:lim]]
 
 
 def _short(text: str, limit: int) -> str:
@@ -152,7 +236,8 @@ def _extract_highlights(resources: list[Any], *, max_netdisk: int = 5, max_links
 
 def summary_meta(*, groups: list[str], date_label: str, titles: list[str], resources: list[dict[str, Any]],
                  risky: int, dashboard_url: str, dashboard_base: str, demo: bool,
-                 warnings: list[str] | None = None, confidential: bool | int = 0) -> dict[str, Any]:
+                 warnings: list[str] | None = None, confidential: bool | int = 0,
+                 vault_highlights: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     if confidential:
         return {
             "groups": [],
@@ -186,6 +271,10 @@ def summary_meta(*, groups: list[str], date_label: str, titles: list[str], resou
         "netdisk_highlights": nd_hi,
         "link_highlights": lk_hi,
     }
+    if vault_highlights:
+        vh = format_vault_highlights(vault_highlights, max_items=3)
+        if vh:
+            out["vault_highlights"] = vh
     clean_warnings = [str(w).strip() for w in (warnings or []) if str(w).strip()]
     if clean_warnings:
         out["warnings"] = clean_warnings
@@ -200,7 +289,8 @@ def _scope(groups: list[str]) -> str:
 
 
 def render_summary(meta: dict[str, Any], doc_links: dict[str, str] | None = None, *, title_len: int = 40,
-                   max_titles: int | None = None, max_netdisk: int = 3, max_links: int = 3) -> str:
+                   max_titles: int | None = None, max_netdisk: int = 3, max_links: int = 3,
+                   max_vault_highlights: int = 3) -> str:
     if _is_confidential(meta):
         return "🔒 涉密签约群内参已保存至本机工作台（严禁外传）。"
     links = doc_links or {}
@@ -257,6 +347,23 @@ def render_summary(meta: dict[str, Any], doc_links: dict[str, str] | None = None
     if valid_lk:
         L += ["", "🔗 精选绿灯外链：", *valid_lk]
 
+    raw_vh = meta.get("vault_highlights")
+    if raw_vh and max_vault_highlights > 0:
+        vh_items = format_vault_highlights(list(raw_vh), max_items=max_vault_highlights)
+        vh_lines: list[str] = []
+        for item in vh_items:
+            target = item["url"] or item["passphrase"]
+            if not target:
+                continue
+            label = md_inline(item["label"])
+            title_t = md_inline(_short(item["title"], 28))
+            star_t = f"（⭐{item['stars']}）" if item.get("stars") else ""
+            sum_t = f" — {md_inline(_short(item['summary'], 36))}" if item.get("summary") else ""
+            code_t = f" · 提取码 `{item['code']}`" if item.get("code") else ""
+            vh_lines.append(f"- [{label}] {title_t}{star_t}{sum_t}：{target}{code_t}")
+        if vh_lines:
+            L += ["", "💎 链接金库精选亮点：", *vh_lines]
+
     if meta.get("risky"):
         L += ["", f"⚠️ {meta['risky']} 条带风险提示（详见风险板块）"]
     for warn in (meta.get("warnings") or [])[:3]:
@@ -287,10 +394,10 @@ def render_summary(meta: dict[str, Any], doc_links: dict[str, str] | None = None
 def build_summary(meta: dict[str, Any], doc_links: dict[str, str] | None = None) -> tuple[str, str]:
     md = render_summary(meta, doc_links)
     for kw in (
-        {"title_len": 28, "max_netdisk": 3, "max_links": 2},
-        {"title_len": 20, "max_titles": 10, "max_netdisk": 2, "max_links": 2},
-        {"title_len": 16, "max_titles": 6, "max_netdisk": 2, "max_links": 1},
-        {"title_len": 14, "max_titles": 5, "max_netdisk": 0, "max_links": 0},
+        {"title_len": 28, "max_netdisk": 3, "max_links": 2, "max_vault_highlights": 2},
+        {"title_len": 20, "max_titles": 10, "max_netdisk": 2, "max_links": 2, "max_vault_highlights": 1},
+        {"title_len": 16, "max_titles": 6, "max_netdisk": 2, "max_links": 1, "max_vault_highlights": 0},
+        {"title_len": 14, "max_titles": 5, "max_netdisk": 0, "max_links": 0, "max_vault_highlights": 0},
     ):
         if len(md) <= SUMMARY_LIMIT:
             break

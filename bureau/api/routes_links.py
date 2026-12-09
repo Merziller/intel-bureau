@@ -156,14 +156,69 @@ def _call_compatible(fn: Any, *pos_candidates: Any, **kw_candidates: Any) -> Any
     return fn(**kwargs)
 
 
+def _ensure_link_enricher() -> Any:
+    try:
+        from bureau.research import link_enricher  # type: ignore[import-not-found]
+    except ImportError:
+        raise ApiError(
+            501,
+            "not_implemented",
+            "链接深度解析模块尚未安装（bureau.research.link_enricher）",
+            "请等待 M3 链接增强模块落盘后再试",
+        ) from None
+    return link_enricher
+
+
+def _is_paid_model_blocked(exc: BaseException) -> bool:
+    if exc.__class__.__name__ == "PaidModelBlockedError":
+        return True
+    try:
+        from bureau.llm import factory as llm_factory  # type: ignore[import-not-found]
+
+        cls = getattr(llm_factory, "PaidModelBlockedError", None)
+        if isinstance(cls, type) and isinstance(exc, cls):
+            return True
+    except ImportError:
+        pass
+    return False
+
+
+def _parse_positive_link_ids(raw_ids: Any, *, required: bool = True) -> list[int]:
+    if raw_ids is None:
+        if required:
+            raise ApiError(400, "invalid_link_ids", "link_ids 不能为空，必须是正整数数组")
+        return []
+    if not isinstance(raw_ids, list):
+        raise ApiError(400, "invalid_link_ids", "link_ids 必须是正整数数组")
+    out: list[int] = []
+    for x in raw_ids:
+        if isinstance(x, bool) or not isinstance(x, int) or x <= 0:
+            raise ApiError(400, "invalid_link_ids", "link_ids 中的每一项都必须是正整数")
+        if x not in out:
+            out.append(x)
+    if required and not out:
+        raise ApiError(400, "invalid_link_ids", "link_ids 至少包含一条链接 ID")
+    return out
+
+
+async def _call_maybe_async(fn: Any, *pos_candidates: Any, **kw_candidates: Any) -> Any:
+    res = _call_compatible(fn, *pos_candidates, **kw_candidates)
+    if inspect.isawaitable(res):
+        return await res
+    return res
+
+
 def _normalize_link_item(raw: dict[str, Any]) -> dict[str, Any]:
     item = dict(raw)
     tracks = _as_list(item.get("biz_tracks"))
     meta = _as_dict(item.get("meta") if item.get("meta") is not None else item.get("meta_json"))
+    ext_sync = _as_dict(item.get("external_sync") if item.get("external_sync") is not None else item.get("external_sync_json"))
     item["biz_tracks"] = tracks
+    if ext_sync:
+        item.setdefault("external_sync", ext_sync)
     if meta:
         item.setdefault("meta", meta)
-        for mk in ("stars", "language", "has_win_release", "readme_warnings"):
+        for mk in ("stars", "language", "has_win_release", "readme_warnings", "article_card", "site_profile"):
             if item.get(mk) is None and mk in meta:
                 item[mk] = meta[mk]
     if not item.get("source_group"):
@@ -763,6 +818,159 @@ async def export_links(request: Request, ctx: AppContext = Depends(get_ctx)) -> 
     return payload
 
 
+@router.post("/links/enrich-batch")
+async def enrich_links_batch(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """M3：后台异步增强一批公开链接（严守免费白名单与日预算硬闸，涉密链接自动跳过）。"""
+    _ensure_store_links(ctx)
+    enricher = _ensure_link_enricher()
+    body = await json_body(request)
+
+    raw_limit = body.get("limit", 20)
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1 or raw_limit > 200:
+        raise ApiError(400, "invalid_limit", "limit 必须是 1~200 之间的正整数")
+
+    fn = getattr(enricher, "enrich_batch", None)
+    if not callable(fn):
+        raise ApiError(501, "not_implemented", "缺少 link_enricher.enrich_batch 实现")
+
+    try:
+        res = await _call_maybe_async(fn, ctx.store, ctx, limit=raw_limit)
+    except Exception as exc:  # noqa: BLE001
+        if _is_paid_model_blocked(exc):
+            raise ApiError(
+                403,
+                "paid_model_blocked",
+                str(exc) or "自动批跑策略为 free_only，已拦截付费模型调用",
+                "可在系统设置中保持免费白名单模型，或手动对单条链接发起显式深度解析",
+            ) from None
+        raise
+
+    data = dict(res) if isinstance(res, dict) else {}
+    raw_items = data.get("items") if isinstance(data.get("items"), list) else []
+    enriched_cnt = int(data.get("enriched") or 0)
+    skipped_cnt = int(data.get("skipped") or 0)
+    failed_cnt = int(data.get("failed") or 0)
+    blocked_paid_cnt = int(data.get("blocked_paid") or 0)
+    processed_cnt = int(data.get("processed") if data.get("processed") is not None else (enriched_cnt + skipped_cnt + failed_cnt))
+    tokens_used = int(data.get("tokens_used") or 0)
+
+    return {
+        "ok": True,
+        "processed": processed_cnt,
+        "enriched": enriched_cnt,
+        "skipped": skipped_cnt,
+        "failed": failed_cnt,
+        "blocked_paid": blocked_paid_cnt,
+        "tokens_used": tokens_used,
+        "items": [_normalize_link_item(x) if isinstance(x, dict) and "norm_url" in x else x for x in raw_items],
+    }
+
+
+@router.get("/links/connectors/pan-workbench/status")
+async def pan_workbench_status(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """M3：查询可选外部网盘连接器启用态与在线健康状态（开源默认关闭，不打扰社区用户）。"""
+    from bureau.connectors.pan_workbench import ConnectorError, check_health
+
+    try:
+        health = await check_health(ctx)
+    except ConnectorError as exc:
+        raise ApiError(exc.status_code, exc.code, exc.message, exc.hint) from None
+    return {"ok": True, **health}
+
+
+@router.post("/links/connectors/pan-workbench/check-and-relay")
+async def pan_workbench_check_and_relay(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """M3：可选外部网盘连接器测活并四线分流（6 核心盘异步转存换链 / 7 扩展盘仅测活归拼包池）。"""
+    from bureau.connectors.pan_workbench import ConnectorError, check_and_relay, resolve_connector_config
+
+    _ensure_store_links(ctx)
+    if not resolve_connector_config(ctx)["enabled"]:
+        raise ApiError(
+            400,
+            "connector_disabled",
+            "可选外部网盘连接器尚未启用",
+            "请先在「系统设置 → 链接拓展与可选连接器」中开启后再试",
+        )
+
+    body = await json_body(request)
+    link_ids = _parse_positive_link_ids(body.get("link_ids"), required=True)
+
+    raw_targets = body.get("target_providers")
+    target_providers: list[str] | None = None
+    if raw_targets is not None:
+        if not isinstance(raw_targets, list) or not all(isinstance(x, str) and x.strip() for x in raw_targets):
+            raise ApiError(400, "invalid_target_providers", "target_providers 必须是非空字符串数组")
+        target_providers = [x.strip().lower() for x in raw_targets]
+
+    dry_check_only = bool(body.get("dry_check_only", False))
+    inspect_tree = body.get("inspect_tree")
+    if inspect_tree is not None and not isinstance(inspect_tree, bool):
+        raise ApiError(400, "invalid_request", "inspect_tree 必须是布尔值")
+    force = bool(body.get("force", False))
+
+    try:
+        res = await check_and_relay(
+            ctx.store,
+            ctx,
+            link_ids=link_ids,
+            target_providers=target_providers,
+            dry_check_only=dry_check_only,
+            inspect_tree=inspect_tree,
+            force=force,
+        )
+    except ConnectorError as exc:
+        raise ApiError(exc.status_code, exc.code, exc.message, exc.hint) from None
+    return res
+
+
+@router.post("/links/connectors/pan-workbench/import-sources")
+async def pan_workbench_import_sources(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """M3 轨 3：扩充外部搜盘聚合站（pan_search）与 Telegram 频道（tg_channel），支持先探测预览后确认注册。"""
+    from bureau.connectors.pan_workbench import ConnectorError, import_sources, resolve_connector_config
+
+    _ensure_store_links(ctx)
+    if not resolve_connector_config(ctx)["enabled"]:
+        raise ApiError(
+            400,
+            "connector_disabled",
+            "可选外部网盘连接器尚未启用",
+            "请先在「系统设置 → 链接拓展与可选连接器」中开启后再试",
+        )
+
+    body = await json_body(request)
+    link_ids = _parse_positive_link_ids(body.get("link_ids"), required=True)
+    confirm_register = bool(body.get("confirm_register", False))
+
+    try:
+        res = await import_sources(
+            ctx.store,
+            ctx,
+            link_ids=link_ids,
+            confirm_register=confirm_register,
+        )
+    except ConnectorError as exc:
+        raise ApiError(exc.status_code, exc.code, exc.message, exc.hint) from None
+    return res
+
+
+@router.post("/links/connectors/pan-workbench/github-bundle")
+async def pan_workbench_github_bundle(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """M3 轨 4：为已授权公开且绿灯合规的 GitHub 项目生成开源打包清单（含 来源声明.txt 与 Release 直链）。"""
+    from bureau.connectors.pan_workbench import build_github_bundle_manifest
+
+    _ensure_store_links(ctx)
+    body = await json_body(request)
+    raw_ids = body.get("link_ids")
+    link_ids = _parse_positive_link_ids(raw_ids, required=False) if raw_ids is not None else None
+    allow_review = bool(body.get("allow_review", False))
+    return await asyncio.to_thread(
+        build_github_bundle_manifest,
+        ctx.store,
+        link_ids=link_ids,
+        allow_review=allow_review,
+    )
+
+
 @router.get("/links/{link_id:int}")
 async def get_link_detail(
     link_id: int,
@@ -808,3 +1016,105 @@ async def update_link_state(link_id: int, request: Request, ctx: AppContext = De
     if res is False or res is None:
         raise ApiError(404, "link_not_found", f"链接不存在：{link_id}")
     return {"ok": True, "link_id": link_id, "handled_state": state}
+
+
+@router.post("/links/{link_id:int}/enrich")
+async def enrich_single_link_route(
+    link_id: int,
+    request: Request,
+    confidential: str | None = None,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    """M3：触发单条公开链接的深度解析（涉密返回 404，严禁外发请求）。"""
+    assert_public_only(confidential, "公开链接深度解析接口严禁访问涉密数据")
+    _ensure_store_links(ctx)
+    existing = await asyncio.to_thread(_call_compatible, ctx.store.get_link, link_id, public_only=True)
+    if existing is None:
+        raise ApiError(404, "link_not_found", f"链接不存在或受 NDA 隔离保护：{link_id}")
+
+    enricher = _ensure_link_enricher()
+    fn = getattr(enricher, "enrich_single_link", None)
+    if not callable(fn):
+        raise ApiError(501, "not_implemented", "缺少 link_enricher.enrich_single_link 实现")
+
+    body = await json_body(request)
+    user_explicit = bool(body.get("user_explicit", False))
+
+    try:
+        res = await _call_maybe_async(fn, ctx.store, ctx, link_id, user_explicit=user_explicit)
+    except Exception as exc:  # noqa: BLE001
+        if _is_paid_model_blocked(exc):
+            raise ApiError(
+                403,
+                "paid_model_blocked",
+                str(exc) or "当前策略仅允许免费白名单模型，已拦截付费模型调用",
+                "请手动勾选显式单条解析并确认费率，或切换至免费白名单模型",
+            ) from None
+        raise
+
+    res_dict = dict(res) if isinstance(res, dict) else {}
+    refreshed = await asyncio.to_thread(_call_compatible, ctx.store.get_link, link_id, public_only=True)
+    raw_item = refreshed or (res_dict.get("item") if isinstance(res_dict.get("item"), dict) else existing)
+    normed = _normalize_link_item(raw_item)
+    meta = _as_dict(normed.get("meta"))
+
+    warnings = _as_list(res_dict.get("warnings") or res_dict.get("readme_warnings") or meta.get("readme_warnings"))
+    article_card = res_dict.get("article_card") if res_dict.get("article_card") is not None else meta.get("article_card")
+    site_profile = res_dict.get("site_profile") if res_dict.get("site_profile") is not None else meta.get("site_profile")
+    if warnings and "readme_warnings" not in meta:
+        meta["readme_warnings"] = warnings
+    if article_card is not None and "article_card" not in meta:
+        meta["article_card"] = article_card
+    if site_profile is not None and "site_profile" not in meta:
+        meta["site_profile"] = site_profile
+    normed["meta"] = meta
+    if warnings:
+        normed["readme_warnings"] = warnings
+    if article_card is not None:
+        normed["article_card"] = article_card
+    if site_profile is not None:
+        normed["site_profile"] = site_profile
+
+    get_children = getattr(ctx.store, "get_child_links", None)
+    if callable(get_children):
+        children = [_normalize_link_item(c) for c in await asyncio.to_thread(_call_compatible, get_children, link_id, public_only=True)]
+        normed["child_links"] = children
+        normed["sub_links"] = children
+        child_count = len(children)
+    else:
+        child_count = int(res_dict.get("child_count") or normed.get("child_count") or 0)
+
+    return {
+        "ok": True,
+        "item": normed,
+        "warnings": warnings,
+        "estimated_cost_note": str(res_dict.get("estimated_cost_note") or ""),
+        "article_card": article_card,
+        "site_profile": site_profile,
+        "child_count": child_count,
+        "enrich_status": str(res_dict.get("enrich_status") or normed.get("enrich_status") or "done"),
+    }
+
+
+@router.get("/links/{link_id:int}/license-notice")
+async def get_link_license_notice(
+    link_id: int,
+    confidential: str | None = None,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    """M3：为公开链接生成规范的开源协议与非官方免责声明 `来源声明.txt`（涉密返回 404）。"""
+    from bureau.connectors.pan_workbench import build_fallback_license_notice
+
+    assert_public_only(confidential, "公开协议声明接口严禁访问涉密数据")
+    _ensure_store_links(ctx)
+    item = await asyncio.to_thread(_call_compatible, ctx.store.get_link, link_id, public_only=True)
+    if item is None:
+        raise ApiError(404, "link_not_found", f"链接不存在或受 NDA 隔离保护：{link_id}")
+    normed = _normalize_link_item(item)
+    content = build_fallback_license_notice(normed)
+    return {
+        "ok": True,
+        "link_id": link_id,
+        "filename": "来源声明.txt",
+        "content": content,
+    }
