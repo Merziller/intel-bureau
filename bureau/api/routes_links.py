@@ -1,0 +1,810 @@
+"""全量链接金库 API：查询、今日金矿、手动贴正文挖链、三源回填、NDA 出口群授权与合规导出。"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import inspect
+import io
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, Request
+
+from bureau.api.deps import as_bool, assert_public_only, get_ctx, json_body, page
+from bureau.api.errors import ApiError
+from bureau.core.app import AppContext
+from bureau.core.timeutil import iso
+
+router = APIRouter(prefix="/api")
+
+_ALLOWED_EXPORT_FILTERS = frozenset(
+    {"kind", "provider", "track", "license_grade", "commercial_fit", "handled", "q", "since_days"}
+)
+_VALID_HANDLED = frozenset({"all", "new", "exported", "ignored"})
+_VALID_SORTS = frozenset({"recent", "mentions", "stars"})
+_VALID_STATES = frozenset({"new", "exported", "ignored"})
+_VALID_FORMATS = frozenset({"manifest_json", "csv", "txt", "bundle_md"})
+_FORBIDDEN_BULK_KEYS = frozenset({"all", "select_all", "allow_all", "enable_all", "export_all", "set_all"})
+_FORBIDDEN_EXPORT_PATH_KEYS = frozenset({"manifest_path", "local_manifest_path", "output_path", "target_path", "path", "file_path"})
+
+_HIGH_RISK_WORDS: tuple[str, ...] = (
+    "vip",
+    "付费",
+    "签约",
+    "训练营",
+    "内部",
+    "星球",
+    "私密",
+    "保密",
+    "机密",
+    "nda",
+    "会员",
+    "内训",
+    "核心群",
+    "高管",
+    "法务",
+    "财务",
+    "闭门",
+)
+
+# 清洗 CSV 字段中可能被下游误判为纯文本粘贴的“链接：”字样
+_LINK_PREFIX_RE = re.compile(r"链接\s*[:：]")
+
+_CSV_HEADERS = [
+    "title",
+    "share_url",
+    "passcode",
+    "provider",
+    "category",
+    "tags",
+    "aliases",
+    "summary",
+    "source_group",
+    "license_grade",
+    "discovered_at",
+]
+
+
+def _as_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except ValueError:
+            pass
+        return [p.strip() for p in s.split(",") if p.strip()]
+    if isinstance(val, (list, tuple, set)):
+        return [str(x).strip() for x in val if str(x).strip()]
+    return []
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    if isinstance(val, dict):
+        return dict(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return {}
+
+
+def _clean_csv_cell(val: Any) -> str:
+    text = _LINK_PREFIX_RE.sub("", str(val or ""))
+    return " ".join(text.splitlines()).strip()
+
+
+def _detect_high_risk_reasons(name: str, alias: str | None = None) -> list[str]:
+    hay = f"{name or ''} {alias or ''}".lower()
+    hits = [w for w in _HIGH_RISK_WORDS if w in hay]
+    if not hits:
+        return []
+    return [f"群名包含高敏警示词（{'/'.join(dict.fromkeys(hits))}），授权导出前请人工核实版权与合规范围"]
+
+
+def _backfill_lock(ctx: AppContext) -> asyncio.Lock:
+    lock = getattr(ctx, "_vault_backfill_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        setattr(ctx, "_vault_backfill_lock", lock)
+    return lock
+
+
+def _ensure_link_vault() -> Any:
+    try:
+        from bureau.pipeline import link_vault  # type: ignore[import-not-found]
+    except ImportError:
+        raise ApiError(
+            501,
+            "not_implemented",
+            "链接金库提取模块尚未安装（bureau.pipeline.link_vault）",
+            "请等待数据库与提取层落盘后再试",
+        ) from None
+    return link_vault
+
+
+def _ensure_store_links(ctx: AppContext) -> None:
+    if not hasattr(ctx.store, "query_links"):
+        raise ApiError(
+            501,
+            "not_implemented",
+            "链接金库存取接口尚未就绪（bureau.core.store.links）",
+            "请等待存储层落盘后再试",
+        )
+
+
+def _call_compatible(fn: Any, *pos_candidates: Any, **kw_candidates: Any) -> Any:
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs = {k: v for k, v in kw_candidates.items() if accepts_varkw or k in params}
+    if pos_candidates:
+        return fn(*pos_candidates, **kwargs)
+    return fn(**kwargs)
+
+
+def _normalize_link_item(raw: dict[str, Any]) -> dict[str, Any]:
+    item = dict(raw)
+    tracks = _as_list(item.get("biz_tracks"))
+    meta = _as_dict(item.get("meta") if item.get("meta") is not None else item.get("meta_json"))
+    item["biz_tracks"] = tracks
+    if meta:
+        item.setdefault("meta", meta)
+        for mk in ("stars", "language", "has_win_release", "readme_warnings"):
+            if item.get(mk) is None and mk in meta:
+                item[mk] = meta[mk]
+    if not item.get("source_group"):
+        mentions = item.get("mentions")
+        if isinstance(mentions, list) and mentions:
+            item["source_group"] = mentions[0].get("group_name") or ""
+    return item
+
+
+def _resolve_track_options(ctx: AppContext, raw_tracks: Any = None) -> list[dict[str, Any]]:
+    if isinstance(raw_tracks, list) and raw_tracks:
+        return list(raw_tracks)
+    try:
+        from bureau.pipeline import link_vault  # type: ignore[import-not-found]
+
+        cfg_fn = getattr(link_vault, "load_tracks_config", None) or getattr(link_vault, "get_tracks_config", None)
+        if callable(cfg_fn):
+            cfg = cfg_fn(ctx.paths.config if hasattr(ctx, "paths") else None)
+            tracks = cfg.get("tracks") if isinstance(cfg, dict) else cfg
+            if isinstance(tracks, list) and tracks:
+                return [
+                    {"key": str(t.get("id") or t.get("key") or ""), "label": str(t.get("name") or t.get("label") or t.get("id") or "")}
+                    for t in tracks
+                    if isinstance(t, dict) and (t.get("id") or t.get("key"))
+                ]
+    except Exception:  # noqa: BLE001
+        pass
+    if hasattr(ctx, "paths"):
+        for fname in ("tracks.yaml", "tracks.example.yaml"):
+            fp = ctx.paths.config / fname
+            if fp.is_file():
+                try:
+                    import yaml
+
+                    data = yaml.safe_load(fp.read_text(encoding="utf-8")) or {}
+                    tracks = data.get("tracks") or []
+                    if isinstance(tracks, list) and tracks:
+                        return [
+                            {"key": str(t.get("id") or t.get("key") or ""), "label": str(t.get("name") or t.get("label") or t.get("id") or "")}
+                            for t in tracks
+                            if isinstance(t, dict) and (t.get("id") or t.get("key"))
+                        ]
+                except Exception:  # noqa: BLE001
+                    pass
+    return []
+
+
+def _normalize_counts(raw: Any) -> dict[str, int]:
+    c = dict(raw) if isinstance(raw, dict) else {}
+    return {
+        "all": int(c.get("all") or 0),
+        "netdisk": int(c.get("netdisk") or 0),
+        "github": int(c.get("github") or 0),
+        "x": int(c.get("x") or 0),
+        "wechat_article": int(c.get("wechat_article") or 0),
+        "sites": int(c.get("sites") or 0),
+        "manual_lead": int(c.get("manual_lead") or 0),
+        "noise": int(c.get("noise") or 0),
+    }
+
+
+def _atomic_write_json(target: Path, payload: dict[str, Any], *, allowed_root: Path | None = None) -> Path:
+    resolved_target = target.resolve()
+    if allowed_root is not None:
+        try:
+            resolved_target.relative_to(allowed_root.resolve())
+        except ValueError:
+            raise ApiError(400, "invalid_export_path", "导出目标路径越界，仅允许写入受控 data/exports 目录") from None
+    resolved_target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{resolved_target.stem}.", suffix=".tmp", dir=str(resolved_target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, resolved_target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return resolved_target
+
+
+def _format_manifest_json(
+    items: list[dict[str, Any]],
+    exported_at: str,
+    *,
+    write_local: bool,
+    export_target: Path,
+    allowed_root: Path | None = None,
+) -> tuple[dict[str, Any], list[int]]:
+    manifest_items = []
+    exported_ids: list[int] = []
+    for raw in items:
+        x = _normalize_link_item(raw)
+        if x.get("id") is not None:
+            exported_ids.append(int(x["id"]))
+        meta = _as_dict(x.get("meta") if x.get("meta") is not None else x.get("meta_json"))
+        tracks = _as_list(x.get("biz_tracks"))
+        aliases = _as_list(x.get("aliases") or meta.get("aliases"))
+        tags = _as_list(x.get("tags")) or tracks
+        manifest_items.append(
+            {
+                "title": str(x.get("title") or x.get("norm_url") or ""),
+                "shareUrl": str(x.get("norm_url") or ""),
+                "passcode": str(x.get("passcode") or ""),
+                "provider": str(x.get("provider") or x.get("kind") or ""),
+                "category": str(x.get("category") or (tracks[0] if tracks else "general")),
+                "aliases": aliases,
+                "tags": tags,
+                "summary": str(x.get("summary_cn") or x.get("summary") or ""),
+                "sourceGroup": str(x.get("source_group") or ""),
+                "mentionCount": int(x.get("mention_count") or 1),
+                "licenseGrade": str(x.get("license_grade") or "unknown"),
+                "discoveredAt": str(x.get("first_seen_at") or exported_at),
+            }
+        )
+    manifest = {
+        "schema": "intel-bureau-netdisk-manifest/v1",
+        "exportedAt": exported_at,
+        "items": manifest_items,
+    }
+    res: dict[str, Any] = {
+        "ok": True,
+        "format": "manifest_json",
+        "count": len(manifest_items),
+        "filename": f"intel-bureau-manifest-{exported_at[:10]}.json",
+        "content": json.dumps(manifest, ensure_ascii=False, indent=2),
+        "manifest": manifest,
+    }
+    if write_local:
+        written = _atomic_write_json(export_target, manifest, allowed_root=allowed_root)
+        rel_or_abs = str(written)
+        res["manifest_path"] = rel_or_abs
+        res["local_manifest_path"] = rel_or_abs
+    return res, exported_ids
+
+
+def _format_csv(items: list[dict[str, Any]], exported_at: str) -> tuple[dict[str, Any], list[int]]:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(_CSV_HEADERS)
+    exported_ids: list[int] = []
+    for raw in items:
+        x = _normalize_link_item(raw)
+        if x.get("id") is not None:
+            exported_ids.append(int(x["id"]))
+        meta = _as_dict(x.get("meta") if x.get("meta") is not None else x.get("meta_json"))
+        tracks = _as_list(x.get("biz_tracks"))
+        aliases = _as_list(x.get("aliases") or meta.get("aliases"))
+        tags = _as_list(x.get("tags")) or tracks
+        writer.writerow(
+            [
+                _clean_csv_cell(x.get("title") or x.get("norm_url")),
+                _clean_csv_cell(x.get("norm_url")),
+                _clean_csv_cell(x.get("passcode")),
+                _clean_csv_cell(x.get("provider") or x.get("kind")),
+                _clean_csv_cell(x.get("category") or (tracks[0] if tracks else "general")),
+                _clean_csv_cell("|".join(tags)),
+                _clean_csv_cell("|".join(aliases)),
+                _clean_csv_cell(x.get("summary_cn") or x.get("summary")),
+                _clean_csv_cell(x.get("source_group")),
+                _clean_csv_cell(x.get("license_grade") or "unknown"),
+                _clean_csv_cell(x.get("first_seen_at") or exported_at),
+            ]
+        )
+    content = buf.getvalue().rstrip("\n")
+    return (
+        {
+            "ok": True,
+            "format": "csv",
+            "count": len(items),
+            "filename": f"intel-bureau-links-{exported_at[:10]}.csv",
+            "content": content,
+        },
+        exported_ids,
+    )
+
+
+def _format_txt(items: list[dict[str, Any]], exported_at: str) -> tuple[dict[str, Any], list[int]]:
+    blocks: list[str] = []
+    exported_ids: list[int] = []
+    for raw in items:
+        x = _normalize_link_item(raw)
+        if x.get("id") is not None:
+            exported_ids.append(int(x["id"]))
+        title = str(x.get("title") or x.get("norm_url") or "").strip()
+        url = str(x.get("norm_url") or "").strip()
+        passcode = str(x.get("passcode") or "").strip()
+        line2 = f"{url} 提取码：{passcode}" if passcode else url
+        blocks.append(f"{title}\n{line2}")
+    return (
+        {
+            "ok": True,
+            "format": "txt",
+            "count": len(blocks),
+            "filename": f"intel-bureau-links-{exported_at[:10]}.txt",
+            "content": "\n\n".join(blocks),
+        },
+        exported_ids,
+    )
+
+
+def _format_bundle_md(items: list[dict[str, Any]], exported_at: str) -> tuple[dict[str, Any], list[int]]:
+    compliant: list[dict[str, Any]] = []
+    exported_ids: list[int] = []
+    for raw in items:
+        x = _normalize_link_item(raw)
+        if str(x.get("license_grade") or "").lower() == "green" and str(x.get("commercial_fit") or "").lower() == "green":
+            compliant.append(x)
+            if x.get("id") is not None:
+                exported_ids.append(int(x["id"]))
+
+    lines = [
+        f"# 开源合规资源整理单（{exported_at[:10]}）",
+        "",
+        "> 合规声明：本整理单仅包含已核验为绿灯开源协议且绿灯可商用的公开项目，属于开源代整理非官方出品；二次使用与分发请严格保留原仓地址并遵守对应 SPDX 开源协议。",
+        "",
+    ]
+    if not compliant:
+        lines.append("（当前所选或已授权公开资源中暂无同时满足 `license_grade == green` 与 `commercial_fit == green` 的条目。）")
+    else:
+        for idx, x in enumerate(compliant, start=1):
+            spdx = str(x.get("license_spdx") or "MIT / Apache-2.0")
+            url = str(x.get("final_url") or x.get("norm_url") or "")
+            summary = str(x.get("summary_cn") or "公开绿灯开源项目")
+            lines.extend(
+                [
+                    f"## {idx}. {x.get('title') or url}",
+                    f"- 原仓 URL：{url}",
+                    f"- SPDX 协议：`{spdx}`",
+                    "- 归属声明：开源代整理非官方出品，版权归原仓库作者所有",
+                    f"- 项目简介：{summary}",
+                    "",
+                ]
+            )
+    return (
+        {
+            "ok": True,
+            "format": "bundle_md",
+            "count": len(compliant),
+            "skipped_non_green": len(items) - len(compliant),
+            "filename": f"intel-bureau-open-source-bundle-{exported_at[:10]}.md",
+            "content": "\n".join(lines).rstrip() + "\n",
+        },
+        exported_ids,
+    )
+
+
+@router.get("/links")
+async def list_links(
+    kind: str | None = None,
+    provider: str | None = None,
+    track: str | None = None,
+    license_grade: str | None = None,
+    exportable_only: str | None = None,
+    handled: str | None = None,
+    q: str | None = None,
+    since_days: int | None = None,
+    sort: str | None = None,
+    limit: int | None = None,
+    offset: int | None = None,
+    confidential: str | None = None,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    assert_public_only(confidential, "公开链接金库接口严禁请求涉密签约群数据")
+    _ensure_store_links(ctx)
+
+    handled_val = (handled or "all").strip().lower()
+    if handled_val not in _VALID_HANDLED:
+        raise ApiError(400, "invalid_handled", f"handled 必须是 all / new / exported / ignored，收到：{handled_val}")
+
+    sort_val = (sort or "recent").strip().lower()
+    if sort_val not in _VALID_SORTS:
+        raise ApiError(400, "invalid_sort", f"sort 必须是 recent / mentions / stars，收到：{sort_val}")
+
+    if since_days is not None and since_days < 1:
+        raise ApiError(400, "invalid_since_days", "since_days 必须是大于 0 的整数")
+
+    lim, off = page(limit, offset, default=50, cap=500)
+    exp_only = bool(as_bool(exportable_only))
+
+    res = await asyncio.to_thread(
+        ctx.store.query_links,
+        kind=(kind or "").strip() or None,
+        provider=(provider or "").strip() or None,
+        track=(track or "").strip() or None,
+        license_grade=(license_grade or "").strip() or None,
+        exportable_only=exp_only,
+        handled=handled_val,
+        q=(q or "").strip() or None,
+        since_days=since_days,
+        sort=sort_val,
+        limit=lim,
+        offset=off,
+    )
+
+    if isinstance(res, dict):
+        raw_items = res.get("items") or []
+        total = int(res.get("total") or 0)
+        counts = _normalize_counts(res.get("counts"))
+        tracks = _resolve_track_options(ctx, res.get("tracks"))
+    else:
+        raw_items, total = res
+        counts = _normalize_counts(None)
+        tracks = _resolve_track_options(ctx)
+
+    return {
+        "ok": True,
+        "items": [_normalize_link_item(x) for x in raw_items],
+        "total": total,
+        "counts": counts,
+        "tracks": tracks,
+    }
+
+
+@router.get("/links/today-gold")
+async def today_gold(
+    include_handled: str | None = None,
+    confidential: str | None = None,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    assert_public_only(confidential, "公开今日金矿接口严禁请求涉密签约群数据")
+    _ensure_store_links(ctx)
+
+    inc = bool(as_bool(include_handled))
+    data = await asyncio.to_thread(_call_compatible, ctx.store.get_today_gold, include_handled=inc)
+    stats_raw = dict(data.get("stats") or {})
+    return {
+        "ok": True,
+        "netdisk_top10": [_normalize_link_item(x) for x in (data.get("netdisk_top10") or [])],
+        "github_top5": [_normalize_link_item(x) for x in (data.get("github_top5") or [])],
+        "sites_and_articles_top5": [_normalize_link_item(x) for x in (data.get("sites_and_articles_top5") or [])],
+        "stats": {
+            "total_links": int(stats_raw.get("total_links") or 0),
+            "public_netdisk": int(stats_raw.get("public_netdisk") or 0),
+            "exportable_netdisk": int(stats_raw.get("exportable_netdisk") or 0),
+            "unauthorized_netdisk_groups": int(stats_raw.get("unauthorized_netdisk_groups") or 0),
+        },
+    }
+
+
+@router.post("/links/backfill")
+async def backfill_links(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    _ensure_store_links(ctx)
+    link_vault = _ensure_link_vault()
+    body = await json_body(request)
+
+    batch_size = body.get("batch_size", 200)
+    sleep_sec = body.get("sleep_sec", 0.05)
+    try:
+        bs = max(10, min(int(batch_size), 500))
+        sl = max(0.0, min(float(sleep_sec), 1.0))
+    except (TypeError, ValueError):
+        raise ApiError(400, "invalid_request", "batch_size 与 sleep_sec 必须为有效数值") from None
+
+    fn = getattr(link_vault, "backfill_three_sources", None)
+    if not callable(fn):
+        raise ApiError(501, "not_implemented", "缺少 link_vault.backfill_three_sources 实现")
+
+    async with _backfill_lock(ctx):
+        stats = await asyncio.to_thread(
+            _call_compatible,
+            fn,
+            ctx.store,
+            batch_size=bs,
+            sleep_sec=sl,
+            config_dir=ctx.paths.config,
+        )
+    ctx.bus.publish("overview.dirty", {})
+    return {"ok": True, "stats": dict(stats or {})}
+
+
+@router.post("/links/manual-paste")
+async def manual_paste_links(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    _ensure_store_links(ctx)
+    link_vault = _ensure_link_vault()
+    body = await json_body(request)
+
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise ApiError(400, "empty_text", "请先粘贴需要提取链接的正文文本")
+
+    source_title = str(body.get("source_title") or "").strip() or None
+    raw_surl = str(body.get("source_url") or "").strip()
+    if raw_surl and not raw_surl.lower().startswith(("http://", "https://")):
+        raise ApiError(400, "invalid_source_url", "source_url 必须以 http:// 或 https:// 开头")
+    source_url = raw_surl or None
+
+    fn = getattr(link_vault, "extract_manual_paste", None) or getattr(link_vault, "ingest_manual_paste", None)
+    if callable(fn):
+        res = await asyncio.to_thread(
+            _call_compatible,
+            fn,
+            ctx.store,
+            text=text,
+            source_title=source_title or "",
+            source_url=source_url or "",
+            source_field="manual_paste",
+            confidential=0,
+            config_dir=ctx.paths.config,
+        )
+        extracted = list(res.get("extracted") if isinstance(res, dict) else res or [])
+    else:
+        extract_fn = getattr(link_vault, "extract_from_text", None)
+        if not callable(extract_fn):
+            raise ApiError(501, "not_implemented", "缺少 link_vault 手动贴正文提取接口")
+        res = await asyncio.to_thread(
+            _call_compatible,
+            extract_fn,
+            ctx.store,
+            text=text,
+            source_title=source_title,
+            source_url=source_url,
+            source_field="manual_paste",
+            confidential=0,
+        )
+        extracted = list(res or [])
+
+    items = [_normalize_link_item(x) for x in extracted]
+    return {"ok": True, "extracted": items, "count": len(items)}
+
+
+@router.get("/links/export-safe-groups")
+async def list_export_safe_groups(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    _ensure_store_links(ctx)
+    rows = await asyncio.to_thread(ctx.store.list_export_safe_groups)
+    enriched: list[dict[str, Any]] = []
+    for raw in rows or []:
+        g = dict(raw)
+        gname = str(g.get("group_name") or g.get("name") or g.get("group_key") or "")
+        alias = g.get("alias")
+        reasons = list(g.get("risk_reasons") or [])
+        matched = [str(m) for m in (g.get("high_risk_matched") or []) if str(m)]
+        if matched and not reasons:
+            reasons.append(f"群名包含高敏警示词（{'/'.join(matched)}），授权导出前请人工核实版权与合规范围")
+        auto_reasons = _detect_high_risk_reasons(gname, alias)
+        for r in auto_reasons:
+            if r not in reasons:
+                reasons.append(r)
+        is_conf = bool(g.get("confidential"))
+        high_risk = bool(g.get("high_risk_hint")) or bool(auto_reasons) or is_conf
+        netdisk_cnt = int(g.get("netdisk_count") or 0)
+        raw_link_cnt = g.get("link_count") if g.get("link_count") is not None else g.get("total_link_count")
+        enriched.append(
+            {
+                **g,
+                "group_key": str(g.get("group_key") or g.get("key") or ""),
+                "group_name": gname,
+                "confidential": is_conf,
+                "export_safe": False if is_conf else bool(g.get("export_safe")),
+                "netdisk_count": netdisk_cnt,
+                "link_count": int(raw_link_cnt if raw_link_cnt is not None else netdisk_cnt),
+                "high_risk_hint": high_risk,
+                "risk_reasons": reasons,
+            }
+        )
+    enriched.sort(key=lambda x: (-int(x.get("netdisk_count") or 0), str(x.get("group_name") or "")))
+    return {"ok": True, "groups": enriched, "items": enriched}
+
+
+@router.put("/links/export-safe-groups")
+async def update_export_safe_groups(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    _ensure_store_links(ctx)
+    body = await json_body(request)
+
+    if any(k in body for k in _FORBIDDEN_BULK_KEYS):
+        raise ApiError(
+            400,
+            "bulk_export_safe_forbidden",
+            "严禁一键全选放行出口授权，请逐群显式确认",
+        )
+
+    updates = body.get("updates")
+    if not isinstance(updates, list) or not updates:
+        raise ApiError(400, "invalid_request", "请求体必须包含非空 updates 数组：[{group_key, export_safe}]")
+
+    validated: list[tuple[str, bool]] = []
+    for idx, item in enumerate(updates):
+        if not isinstance(item, dict):
+            raise ApiError(400, "invalid_request", f"updates[{idx}] 必须是 JSON 对象")
+        gkey = str(item.get("group_key") or "").strip()
+        exp_safe = item.get("export_safe")
+        if not gkey or not isinstance(exp_safe, bool):
+            raise ApiError(400, "invalid_request", f"updates[{idx}] 必须包含字符串 group_key 与布尔值 export_safe")
+        grp = ctx.store.get_group(gkey)
+        if grp is None:
+            raise ApiError(404, "group_not_found", f"群不存在：{gkey}")
+        if bool(grp.get("confidential")) and exp_safe:
+            raise ApiError(
+                400,
+                "CONFIDENTIAL_EXPORT_FORBIDDEN",
+                f"群「{grp.get('name') or gkey}」为涉密签约群（confidential=1），严禁开启出口放行",
+            )
+        validated.append((gkey, exp_safe))
+
+    updated = 0
+    for gkey, exp_safe in validated:
+        await asyncio.to_thread(ctx.store.set_group_export_safe, gkey, exp_safe)
+        updated += 1
+    return {"ok": True, "updated": updated}
+
+
+@router.post("/links/export")
+async def export_links(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    _ensure_store_links(ctx)
+    body = await json_body(request)
+
+    if any(k in body for k in _FORBIDDEN_EXPORT_PATH_KEYS):
+        raise ApiError(
+            400,
+            "custom_manifest_path_forbidden",
+            "禁止外部指定本地导出路径，仅允许写入受控 data/exports/netdisk_manifest.json",
+        )
+
+    fmt = str(body.get("format") or "manifest_json").strip().lower()
+    if fmt not in _VALID_FORMATS:
+        raise ApiError(400, "invalid_format", "format 只能是 manifest_json / csv / txt / bundle_md")
+
+    raw_ids = body.get("link_ids")
+    link_ids: list[int] | None = None
+    if raw_ids is not None:
+        if not isinstance(raw_ids, list):
+            raise ApiError(400, "invalid_link_ids", "link_ids 必须是整数数组")
+        link_ids = []
+        for x in raw_ids:
+            if isinstance(x, bool) or not isinstance(x, int) or x <= 0:
+                raise ApiError(400, "invalid_link_ids", "link_ids 中的每一项都必须是正整数")
+            link_ids.append(x)
+
+    raw_filters = body.get("filters")
+    if raw_filters is not None and not isinstance(raw_filters, dict):
+        raise ApiError(400, "invalid_filters", "filters 必须是对象")
+    filters = {
+        k: v
+        for k, v in dict(raw_filters or {}).items()
+        if k in _ALLOWED_EXPORT_FILTERS and v not in (None, "")
+    }
+    if "since_days" in filters:
+        try:
+            sd = int(filters["since_days"])
+            if sd < 1:
+                raise ApiError(400, "invalid_filters", "filters.since_days 必须是正整数")
+            filters["since_days"] = sd
+        except (TypeError, ValueError):
+            raise ApiError(400, "invalid_filters", "filters.since_days 必须是正整数") from None
+
+    write_local = bool(body.get("write_local_manifest", False))
+    mark_exported = bool(body.get("mark_exported", False))
+
+    # 强制走 store.links.get_exportable_links(...) 实时 NDA 双闸，绝不信任前端过滤
+    pool = await asyncio.to_thread(
+        _call_compatible,
+        ctx.store.get_exportable_links,
+        link_ids=link_ids,
+        **filters,
+    )
+    items = list(pool or [])
+    if not items:
+        raise ApiError(
+            400,
+            "nda_export_blocked",
+            "当前选中或筛选的条目暂无已授权公开群可导出资源",
+            "请先在「出口群授权（NDA 闸）」中逐群开启公开群授权，涉密群链接会被实时双闸永久拦截",
+        )
+
+    exported_at = iso(ctx.now(), ctx.tz) or ctx.store.now_iso()
+    if fmt == "manifest_json":
+        target = ctx.paths.data / "exports" / "netdisk_manifest.json"
+        payload, exported_ids = await asyncio.to_thread(
+            _format_manifest_json,
+            items,
+            exported_at,
+            write_local=write_local,
+            export_target=target,
+            allowed_root=ctx.paths.data,
+        )
+    elif fmt == "csv":
+        payload, exported_ids = _format_csv(items, exported_at)
+    elif fmt == "txt":
+        payload, exported_ids = _format_txt(items, exported_at)
+    else:
+        payload, exported_ids = _format_bundle_md(items, exported_at)
+
+    if mark_exported and exported_ids:
+        bulk_fn = getattr(ctx.store, "bulk_set_handled_state", None)
+        if callable(bulk_fn):
+            await asyncio.to_thread(_call_compatible, bulk_fn, exported_ids, "exported", public_only=True)
+        else:
+            for lid in exported_ids:
+                await asyncio.to_thread(_call_compatible, ctx.store.set_handled_state, lid, "exported", public_only=True)
+
+    return payload
+
+
+@router.get("/links/{link_id:int}")
+async def get_link_detail(
+    link_id: int,
+    confidential: str | None = None,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    assert_public_only(confidential, "公开链接详情接口严禁访问涉密数据")
+    _ensure_store_links(ctx)
+    getter = getattr(ctx.store, "get_link", None)
+    if callable(getter):
+        item = await asyncio.to_thread(_call_compatible, getter, link_id, public_only=True)
+    else:
+        res = await asyncio.to_thread(ctx.store.query_links, limit=1, offset=0)
+        rows = res.get("items") if isinstance(res, dict) else res[0]
+        item = next((r for r in rows if int(r.get("id") or 0) == link_id), None)
+    if item is None:
+        raise ApiError(404, "link_not_found", f"链接不存在或受 NDA 隔离保护：{link_id}")
+    normed = _normalize_link_item(item)
+    get_mentions = getattr(ctx.store, "get_link_mentions", None)
+    if callable(get_mentions) and not normed.get("mentions"):
+        normed["mentions"] = await asyncio.to_thread(_call_compatible, get_mentions, link_id, public_only=True)
+    get_children = getattr(ctx.store, "get_child_links", None)
+    if callable(get_children) and not normed.get("child_links"):
+        children = [_normalize_link_item(c) for c in await asyncio.to_thread(_call_compatible, get_children, link_id, public_only=True)]
+        normed["child_links"] = children
+        normed["sub_links"] = children
+    return {"ok": True, "item": normed}
+
+
+@router.post("/links/{link_id:int}/state")
+async def update_link_state(link_id: int, request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    _ensure_store_links(ctx)
+    body = await json_body(request)
+    state = str(body.get("handled_state") or "").strip().lower()
+    if state not in _VALID_STATES:
+        raise ApiError(400, "invalid_state", "handled_state 必须是 new / exported / ignored")
+    try:
+        res = await asyncio.to_thread(_call_compatible, ctx.store.set_handled_state, link_id, state, public_only=True)
+    except KeyError:
+        raise ApiError(404, "link_not_found", f"链接不存在或受 NDA 隔离保护：{link_id}") from None
+    except ValueError as exc:
+        raise ApiError(400, "invalid_state", str(exc)) from None
+    if res is False or res is None:
+        raise ApiError(404, "link_not_found", f"链接不存在：{link_id}")
+    return {"ok": True, "link_id": link_id, "handled_state": state}

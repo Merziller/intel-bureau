@@ -19,7 +19,7 @@ import asyncio
 import logging
 import re
 import time
-from datetime import datetime
+from datetime import datetime, time as dt_time, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
@@ -582,6 +582,204 @@ class WdaCollector(Collector):
         if len(msgs) > limit:
             msgs = msgs[-limit:]
             complete = False
+        by_id = {m.native_id: m for m in msgs}
+        for m in msgs:
+            if m.reply_to and not m.quote_text and m.reply_to in by_id:
+                m.quote_text = by_id[m.reply_to].text[:200]
+        return FetchResult(messages=msgs, complete=complete, warnings=warnings)
+
+    def _build_day_slices(self, start_dt: datetime, end_dt: datetime) -> list[tuple[float, float, str]]:
+        """将 [start_dt, end_dt) 按本地日历天倒序切片，返回 [(lo_ts, hi_ts, YYYY-MM-DD), ...]。"""
+        start_local = start_dt.replace(tzinfo=self.tz) if start_dt.tzinfo is None else start_dt.astimezone(self.tz)
+        end_local = end_dt.replace(tzinfo=self.tz) if end_dt.tzinfo is None else end_dt.astimezone(self.tz)
+        if start_local >= end_local:
+            return []
+        slices: list[tuple[float, float, str]] = []
+        cur_end = end_local
+        while cur_end > start_local:
+            midnight = datetime.combine(cur_end.date(), dt_time.min, tzinfo=self.tz)
+            if cur_end <= midnight:
+                prev_day = cur_end.date() - timedelta(days=1)
+                cand_start = datetime.combine(prev_day, dt_time.min, tzinfo=self.tz)
+            else:
+                cand_start = midnight
+            slice_start = max(start_local, cand_start)
+            slices.append((slice_start.timestamp(), cur_end.timestamp(), slice_start.strftime("%Y-%m-%d")))
+            cur_end = slice_start
+        return slices
+
+    async def fetch_window_sliced(
+        self,
+        group_id: str | GroupInfo,
+        start_dt: datetime,
+        end_dt: datetime,
+        *,
+        max_per_day: int = 5000,
+        max_pages_per_day: int = 30,
+        group_name: str | None = None,
+    ) -> FetchResult:
+        """按单日切片倒序扫描任意历史时间窗，提前探测实时状态并自动触发解密兜底，避免跨多日 5,000 条硬截断。"""
+        try:
+            return await self._fetch_window_sliced(
+                group_id,
+                start_dt,
+                end_dt,
+                max_per_day=max_per_day,
+                max_pages_per_day=max_pages_per_day,
+                group_name=group_name,
+            )
+        except WdaError as exc:
+            raise RuntimeError(f"{exc.message}" + (f"（{exc.hint}）" if exc.hint else "")) from None
+
+    async def _fetch_window_sliced(
+        self,
+        group_id: str | GroupInfo,
+        start_dt: datetime,
+        end_dt: datetime,
+        *,
+        max_per_day: int = 5000,
+        max_pages_per_day: int = 30,
+        group_name: str | None = None,
+    ) -> FetchResult:
+        if isinstance(group_id, GroupInfo):
+            native_id = group_id.native_id
+            gname = group_name or group_id.name or native_id
+        else:
+            raw_gid = str(group_id or "").strip()
+            native_id = raw_gid.split(":", 1)[1] if raw_gid.startswith("wechat:") else raw_gid
+            gname = group_name or native_id
+
+        slices = self._build_day_slices(start_dt, end_dt)
+        if not slices:
+            return FetchResult(messages=[], complete=True, warnings=[])
+
+        # 提前探测实时源可用性（实时失效时先自动刷新 /api/decrypt 快照再开始倒序扫描）
+        account, effective_source = await self._ensure_source_ready()
+        warnings: list[str] = []
+        if self.sync_before_fetch and not self._decrypted_refreshed:
+            try:
+                await self._get(
+                    "/api/chat/realtime/sync",
+                    {"username": native_id, "account": account, "max_scan": 2000},
+                    timeout=120.0,
+                    method="POST",
+                )
+            except WdaError as exc:
+                warnings.append(f"拉取前同步失败，继续读取已有数据：{exc.message}")
+
+        per_day_cap = max(1, int(max_per_day))
+        per_day_pages_cap = max(1, int(max_pages_per_day))
+        overall_lo = slices[-1][0]
+        overall_hi = slices[0][1]
+        max_seek_pages = max(200, len(slices) * per_day_pages_cap * 2)
+
+        collected: dict[str, RawMessage] = {}
+        day_counts = [0] * len(slices)
+        day_pages = [0] * len(slices)
+        day_truncated = [False] * len(slices)
+        complete = True
+        offset = 0
+        seek_pages = 0
+
+        while True:
+            data = await self._get(
+                "/api/chat/messages",
+                {
+                    "username": native_id,
+                    "account": account,
+                    "limit": PAGE_SIZE,
+                    "offset": offset,
+                    "order": "desc",
+                    "source": effective_source,
+                },
+                timeout=90.0,
+            )
+            if data.get("status") != "success":
+                raise WdaError(_cn(as_str(data.get("message"))) or "读取消息失败")
+            if effective_source != "decrypted":
+                src_ok, fb_reason, hard = self._check_source_response(data)
+                if not src_ok:
+                    effective_source = await self._activate_decrypted_fallback(account, fb_reason, hard_fallback=hard)
+                    collected.clear()
+                    day_counts = [0] * len(slices)
+                    day_pages = [0] * len(slices)
+                    day_truncated = [False] * len(slices)
+                    complete = True
+                    offset = 0
+                    seek_pages = 0
+                    continue
+
+            page = [m for m in data.get("messages") or [] if isinstance(m, dict)]
+            if not page:
+                break
+
+            reached_start = False
+            all_above_hi = True
+            touched_slices: set[int] = set()
+
+            for m in page:
+                ct = m.get("createTime")
+                try:
+                    ts = float(ct)
+                except (TypeError, ValueError):
+                    continue
+                if ts >= overall_hi:
+                    continue
+                all_above_hi = False
+                if ts < overall_lo:
+                    reached_start = True
+                    continue
+
+                sidx = -1
+                for idx, (slo, shi, _) in enumerate(slices):
+                    if slo <= ts < shi:
+                        sidx = idx
+                        break
+                if sidx < 0:
+                    continue
+
+                touched_slices.add(sidx)
+                if day_counts[sidx] >= per_day_cap:
+                    day_truncated[sidx] = True
+                    complete = False
+                    continue
+
+                raw = wda_message_to_raw(m, group_id=native_id, group_name=gname, tz=self.tz)
+                if raw is not None:
+                    attach_wda_fetch(raw, m, account=account, username=native_id)
+                    if raw.native_id not in collected:
+                        collected[raw.native_id] = raw
+                        day_counts[sidx] += 1
+
+            for sidx in touched_slices:
+                day_pages[sidx] += 1
+
+            if reached_start or not data.get("hasMore"):
+                break
+
+            if all_above_hi:
+                seek_pages += 1
+                if seek_pages >= max_seek_pages:
+                    complete = False
+                    warnings.append(f"定位历史窗口超过安全页数上限（{max_seek_pages} 页），已提前终止")
+                    break
+
+            if touched_slices and all(day_pages[idx] >= per_day_pages_cap for idx in touched_slices):
+                for idx in touched_slices:
+                    day_truncated[idx] = True
+                complete = False
+                break
+
+            offset += len(page)
+
+        for idx, truncated in enumerate(day_truncated):
+            if truncated:
+                label = slices[idx][2]
+                warnings.append(
+                    f"日期 {label} 达到单日采集上限（{day_counts[idx]} 条 / {day_pages[idx]} 页），已截断当天并继续保留其余日期"
+                )
+
+        msgs = sorted(collected.values(), key=lambda r: (r.sent_at, r.native_id))
         by_id = {m.native_id: m for m in msgs}
         for m in msgs:
             if m.reply_to and not m.quote_text and m.reply_to in by_id:

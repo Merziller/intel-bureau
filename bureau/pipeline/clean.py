@@ -12,7 +12,8 @@ import re
 from collections import Counter
 from typing import Any
 
-from bureau.core.textutil import desensitize, extract_urls, info_chars, is_emoji_only, norm_for_dedupe
+from bureau.core.textutil import (canonicalize_url, desensitize, extract_urls, info_chars, is_emoji_only,
+                                  norm_for_dedupe)
 from bureau.pipeline.models import CleanMsg, RunContext, StageResult, StopPipeline
 
 DROP_LABELS = {"kind": "系统 / 撤回 / 红包 / 表情", "low_info": "低信息量", "short": "过短", "emoji": "纯表情",
@@ -47,6 +48,55 @@ def _caption(text: str, name: str) -> str:
     return t.strip(" ：:")
 
 
+def _attachment_urls(attachments: Any) -> list[str]:
+    out: list[str] = []
+    if not isinstance(attachments, list):
+        return out
+    for a in attachments:
+        if not isinstance(a, dict) or a.get("kind") in MEDIA_LABEL:
+            continue
+        u = str(a.get("url") or "").strip()
+        if u:
+            out.append(u)
+        extra = a.get("extra")
+        if isinstance(extra, dict):
+            extra_urls = extra.get("urls")
+            if isinstance(extra_urls, list):
+                for eu in extra_urls:
+                    s = str(eu or "").strip()
+                    if s:
+                        out.append(s)
+    return out
+
+
+def _resolve_truncated_quote_urls(quote_urls: list[str], parent_urls: list[str]) -> list[str]:
+    if not quote_urls or not parent_urls:
+        return quote_urls
+    out: list[str] = []
+    for qu in quote_urls:
+        q_norm = canonicalize_url(qu)
+        expanded = next(
+            (pu for pu in parent_urls if len(pu) > len(qu) and canonicalize_url(pu).startswith(q_norm)),
+            qu,
+        )
+        out.append(expanded)
+    return out
+
+
+def _dedupe_urls(urls: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for u in urls:
+        s = str(u or "").strip()
+        if not s:
+            continue
+        key = canonicalize_url(s) or s
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
+
+
 def clean_rows(rows: list[dict[str, Any]], cfg: dict[str, Any], privacy: dict[str, Any]) -> tuple[list[CleanMsg], dict[str, Any]]:
     """纯函数：原始消息行 → 清洗后的消息与统计。rows 需按时间升序。"""
     drop_kinds = set(cfg.get("drop_kinds") or ["system", "recall", "redpacket", "sticker"])
@@ -56,30 +106,39 @@ def clean_rows(rows: list[dict[str, Any]], cfg: dict[str, Any], privacy: dict[st
     kinds = (privacy.get("desensitize") or []) if cfg.get("desensitize", True) else []
     drops: Counter[str] = Counter()
     seen: dict[tuple[int, str], CleanMsg] = {}
+    urls_by_native: dict[tuple[str, str], list[str]] = {}
     out: list[CleanMsg] = []
     masked = 0
     for r in rows:
         conf = 1 if int(r.get("confidential") or 0) else 0
         raw_text = (r.get("text") or "").strip()
+        quote_text = (r.get("quote_text") or "").strip()
         text = raw_text
         if r.get("kind") in drop_kinds:
             drops["kind"] += 1
             continue
         media = media_of(r)
-        if media is None:
+        # 先提取正文、附件与引用中的全部 URL，防止低信息量/纯表情规则误杀带链消息
+        att_urls = _attachment_urls(r.get("attachments"))
+        quote_urls = extract_urls(quote_text) if quote_text else []
+        reply_to = r.get("reply_to")
+        if quote_urls and reply_to:
+            parent_urls = urls_by_native.get((r["group_key"], str(reply_to))) or []
+            quote_urls = _resolve_truncated_quote_urls(quote_urls, parent_urls)
+        urls = _dedupe_urls([*extract_urls(text), *att_urls, *quote_urls])
+        if urls and r.get("native_id"):
+            urls_by_native[(r["group_key"], str(r["native_id"]))] = urls
+        if media is None and not urls:
             if any(p.search(text) for p in patterns):
                 drops["low_info"] += 1
                 continue
             if is_emoji_only(text):
                 drops["emoji"] += 1
                 continue
-        att_urls = [a.get("url") for a in (r.get("attachments") or [])
-                    if isinstance(a, dict) and a.get("url") and a.get("kind") not in MEDIA_LABEL]
-        urls = list(dict.fromkeys([*extract_urls(text), *att_urls]))
         if media is None and info_chars(text) < min_chars and not urls:
             drops["short"] += 1
             continue
-        key = media["dedupe"] if media else norm_for_dedupe(text)
+        key = media["dedupe"] if media else norm_for_dedupe(text, urls)
         dedupe_key = (conf, key)
         if (media is not None or len(key) >= dedupe_min) and key and dedupe_key in seen:
             first = seen[dedupe_key]

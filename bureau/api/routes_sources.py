@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import re
+import secrets
+import threading
+from datetime import date, datetime, time as dt_time, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -18,6 +23,7 @@ from bureau.core.constants import ALL_LIVE_PLATFORMS
 from bureau.core.dto import group_dto
 from bureau.core.platforms import check_health, create_collector, platform_dto, save_platform_config
 from bureau.core.security import is_loopback
+from bureau.core.timeutil import tzinfo
 from bureau.pipeline.stats import clear_base_cache
 
 router = APIRouter(prefix="/api")
@@ -239,3 +245,369 @@ async def ingest_onebot(request: Request, ctx: AppContext = Depends(get_ctx)) ->
             data.update(sender=msg.sender_name, preview=(msg.text or "")[:30])
         ctx.bus.publish("ingest.message", data, confidential=is_conf)
     return Response(status_code=204)
+
+
+# ---------------- 通用异步历史空白窗补采（不触发发报告、不动正常增量游标） ----------------
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_BACKFILL_CHUNK_SIZE = 500
+_MAX_BACKFILL_DAYS = 366
+
+
+def _backfill_registry(ctx: AppContext) -> tuple[threading.Lock, dict[str, dict[str, Any]], set[asyncio.Task[Any]]]:
+    lock = getattr(ctx, "_backfill_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        setattr(ctx, "_backfill_lock", lock)
+    jobs = getattr(ctx, "_backfill_jobs", None)
+    if jobs is None:
+        jobs = {}
+        setattr(ctx, "_backfill_jobs", jobs)
+    tasks = getattr(ctx, "_backfill_tasks", None)
+    if tasks is None:
+        tasks = set()
+        setattr(ctx, "_backfill_tasks", tasks)
+    return lock, jobs, tasks
+
+
+def _job_snapshot(job: dict[str, Any]) -> dict[str, Any]:
+    snap = dict(job)
+    snap["group_keys"] = list(job.get("group_keys") or [])
+    snap["warnings"] = list(job.get("warnings") or [])
+    snap["errors"] = list(job.get("errors") or [])
+    return snap
+
+
+def _parse_iso_date(raw: Any, field: str) -> date:
+    s = str(raw or "").strip()
+    if not _DATE_RE.match(s):
+        raise ApiError(400, "invalid_date", f"{field} 必须是 YYYY-MM-DD 格式的日期")
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        raise ApiError(400, "invalid_date", f"{field} 不是合法的日历日期：{s}") from None
+
+
+def _extract_links_for_window(ctx: AppContext, group_key: str, start_dt: datetime, end_dt: datetime) -> int:
+    """在补采分片入库后自动触发链接金库 Layer 1 抽链（幂等微批，保护 120s 跨消息绑定），返回窗口内去重链接数。"""
+    try:
+        from bureau.pipeline import link_vault
+    except ImportError:
+        return 0
+    fn = getattr(link_vault, "extract_links_for_message_ids", None)
+    if not callable(fn):
+        return 0
+    from bureau.core.store.base import chunked, placeholders
+    from bureau.core.timeutil import epoch
+
+    rows = ctx.db.query(
+        "SELECT id FROM messages WHERE group_key=? AND ts>=? AND ts<? ORDER BY ts ASC, id ASC",
+        (group_key, epoch(start_dt), epoch(end_dt)),
+    )
+    mids = [int(r["id"]) for r in rows if r.get("id") is not None]
+    if not mids:
+        return 0
+    fn(ctx.store, mids, config_dir=ctx.paths.config, batch_size=200)
+    link_ids: set[int] = set()
+    for part in chunked(mids, 400):
+        lrows = ctx.db.query(
+            f"SELECT DISTINCT link_id FROM link_mentions WHERE message_id IN ({placeholders(len(part))})",
+            list(part),
+        )
+        link_ids.update(int(r["link_id"]) for r in lrows if r.get("link_id") is not None)
+    return len(link_ids)
+
+
+async def _run_backfill_window_job(
+    ctx: AppContext,
+    job_id: str,
+    target_groups: list[dict[str, Any]],
+    start_dt: datetime,
+    end_dt: datetime,
+    *,
+    max_per_day: int = 5000,
+    max_pages_per_day: int = 30,
+) -> None:
+    lock, jobs, _ = _backfill_registry(ctx)
+
+    def _update(**fields: Any) -> dict[str, Any]:
+        with lock:
+            j = jobs[job_id]
+            j.update(fields)
+            return _job_snapshot(j)
+
+    def _append_list(field: str, item: str) -> None:
+        with lock:
+            lst = jobs[job_id].setdefault(field, [])
+            if len(lst) < 100:
+                lst.append(item)
+
+    _update(status="running", started_at=ctx.store.now_iso(), detail="正在初始化采集器并探测数据源")
+
+    try:
+        collector = create_collector(ctx, "wechat", "wechat.wda")
+    except CollectorUnavailable as exc:
+        _update(
+            status="failed",
+            error=f"微信 WDA 采集器不可用：{exc}",
+            detail="请检查微信 WDA 采集器安装与配置",
+            finished_at=ctx.store.now_iso(),
+        )
+        return
+    except Exception as exc:  # noqa: BLE001
+        _update(
+            status="failed",
+            error=f"创建微信 WDA 采集器失败：{exc}",
+            detail="请核查 sources.wechat.wda 配置",
+            finished_at=ctx.store.now_iso(),
+        )
+        return
+
+    fetched_total = 0
+    inserted_total = 0
+    skipped_total = 0
+    links_total = 0
+    done_groups = 0
+    failed_groups = 0
+    total_groups = len(target_groups)
+
+    try:
+        for g in target_groups:
+            is_conf = bool(int(g.get("confidential") or 0))
+            safe_gname = "涉密群" if is_conf else (g.get("alias") or g.get("name") or g["key"])
+            snap = _update(current_group=safe_gname, detail=f"正在补采：{safe_gname}")
+            try:
+                if hasattr(collector, "fetch_window_sliced"):
+                    res = await collector.fetch_window_sliced(
+                        g["native_id"],
+                        start_dt,
+                        end_dt,
+                        max_per_day=max_per_day,
+                        max_pages_per_day=max_pages_per_day,
+                        group_name=g.get("name") or g["native_id"],
+                    )
+                else:
+                    from bureau.contracts import GroupInfo
+
+                    gi = GroupInfo(
+                        platform=Platform.WECHAT,
+                        native_id=g["native_id"],
+                        name=g.get("name") or g["native_id"],
+                    )
+                    res = await collector.fetch_messages(gi, start_dt, end_dt, limit=max_per_day)
+
+                msgs = list(res.messages or [])
+                fetched_total += len(msgs)
+                if res.warnings:
+                    for w in res.warnings:
+                        _append_list("warnings", f"[{safe_gname}] {w}")
+
+                # 500 条分片写库，写完一片主动让出事件循环与 RLock，避免阻塞前台请求
+                supports_ext_flag = "extract_links" in inspect.signature(ctx.store.insert_messages).parameters
+                for i in range(0, len(msgs), _BACKFILL_CHUNK_SIZE):
+                    part = msgs[i : i + _BACKFILL_CHUNK_SIZE]
+                    if supports_ext_flag:
+                        ins, skp = await asyncio.to_thread(
+                            ctx.store.insert_messages, part, source="backfill", extract_links=False
+                        )
+                    else:
+                        ins, skp = await asyncio.to_thread(ctx.store.insert_messages, part, source="backfill")
+                    inserted_total += ins
+                    skipped_total += skp
+                    await asyncio.sleep(0.01)
+
+                # 自动触发 link_vault 抽链（绝不触发发报告、绝不改动正常增量游标 cursors）
+                extracted = await asyncio.to_thread(_extract_links_for_window, ctx, g["key"], start_dt, end_dt)
+                links_total += extracted
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                failed_groups += 1
+                _append_list("errors", f"[{safe_gname}] {exc}")
+            finally:
+                done_groups += 1
+                progress = min(99, int((done_groups / max(1, total_groups)) * 100))
+                snap = _update(
+                    groups_done=done_groups,
+                    failed_groups=failed_groups,
+                    messages_fetched=fetched_total,
+                    messages_inserted=inserted_total,
+                    messages_skipped=skipped_total,
+                    links_extracted=links_total,
+                    progress=progress,
+                )
+                ctx.bus.publish(
+                    "sources.backfill",
+                    {
+                        "job_id": job_id,
+                        "status": snap["status"],
+                        "groups_done": done_groups,
+                        "groups_total": total_groups,
+                        "messages_fetched": fetched_total,
+                        "messages_inserted": inserted_total,
+                        "links_extracted": links_total,
+                        "progress": progress,
+                    },
+                    confidential=1 if is_conf else 0,
+                )
+
+        with lock:
+            cur_errors = list(jobs[job_id].get("errors") or [])
+        if total_groups > 0 and failed_groups >= total_groups:
+            final_status = "failed"
+            final_error = cur_errors[0] if cur_errors else "全部目标群补采失败"
+            final_detail = f"补采失败：{final_error}"
+        else:
+            final_status = "done"
+            final_error = None
+            final_detail = f"补采完成：{done_groups}/{total_groups} 群，拉取 {fetched_total} 条，新入库 {inserted_total} 条，抽链 {links_total} 条"
+
+        final_snap = _update(
+            status=final_status,
+            error=final_error,
+            detail=final_detail,
+            current_group=None,
+            days_done=snap.get("days_total", 0),
+            progress=100,
+            finished_at=ctx.store.now_iso(),
+        )
+        ctx.overview_cache.clear()
+        clear_base_cache()
+        ctx.bus.publish(
+            "sources.backfill",
+            {
+                "job_id": job_id,
+                "status": final_snap["status"],
+                "groups_done": final_snap["groups_done"],
+                "groups_total": final_snap["groups_total"],
+                "messages_fetched": final_snap["messages_fetched"],
+                "messages_inserted": final_snap["messages_inserted"],
+                "links_extracted": final_snap["links_extracted"],
+                "progress": 100,
+                "detail": final_detail,
+            },
+        )
+        ctx.bus.publish("overview.dirty", {})
+    except asyncio.CancelledError:
+        _update(
+            status="failed",
+            error="补采任务已取消",
+            detail="服务关闭或任务被取消",
+            current_group=None,
+            finished_at=ctx.store.now_iso(),
+        )
+        raise
+    finally:
+        try:
+            await collector.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+@router.post("/sources/backfill-window", status_code=202)
+async def start_backfill_window(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """发起通用异步历史时间窗补采（不写死个人日期、不触发报告、不修改正常增量游标）。"""
+    body = await json_body(request)
+    source_type = str(body.get("source_type") or "wechat.wda").strip()
+    if source_type != "wechat.wda":
+        raise ApiError(400, "unsupported_source_type", f"暂不支持的历史补采源：{source_type}", "当前仅支持 wechat.wda")
+
+    start_d = _parse_iso_date(body.get("start_date"), "start_date")
+    end_d = _parse_iso_date(body.get("end_date"), "end_date")
+    if start_d > end_d:
+        raise ApiError(400, "invalid_date_range", "start_date 不能晚于 end_date")
+    days_total = (end_d - start_d).days + 1
+    if days_total > _MAX_BACKFILL_DAYS:
+        raise ApiError(400, "window_too_large", f"单次补采跨度不能超过 {_MAX_BACKFILL_DAYS} 天")
+
+    raw_keys = body.get("group_keys")
+    group_keys: list[str] | None = None
+    if raw_keys is not None:
+        if not isinstance(raw_keys, list):
+            raise ApiError(400, "invalid_group_keys", "group_keys 必须是字符串数组")
+        group_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+
+    max_per_day_raw = body.get("max_per_day", 5000)
+    max_pages_raw = body.get("max_pages_per_day", 30)
+    if isinstance(max_per_day_raw, bool) or isinstance(max_pages_raw, bool):
+        raise ApiError(400, "invalid_request", "max_per_day 和 max_pages_per_day 必须是正整数")
+    try:
+        max_per_day = max(1, min(int(max_per_day_raw), 20000))
+        max_pages_per_day = max(1, min(int(max_pages_raw), 200))
+    except (TypeError, ValueError):
+        raise ApiError(400, "invalid_request", "max_per_day 和 max_pages_per_day 必须是整数") from None
+
+    target_groups = ctx.store.whitelisted_groups(
+        platforms=["wechat"],
+        keys=group_keys if group_keys else None,
+        is_demo=False,
+    )
+    if not target_groups:
+        raise ApiError(400, "no_target_groups", "未找到可补采的白名单微信群", "请先在「情报源」中将微信群加入白名单")
+
+    zone = tzinfo(ctx.tz)
+    start_dt = datetime.combine(start_d, dt_time.min, tzinfo=zone)
+    end_dt = datetime.combine(end_d + timedelta(days=1), dt_time.min, tzinfo=zone)
+
+    job_id = f"bf_{secrets.token_hex(6)}"
+    job: dict[str, Any] = {
+        "ok": True,
+        "job_id": job_id,
+        "source_type": source_type,
+        "start_date": start_d.isoformat(),
+        "end_date": end_d.isoformat(),
+        "group_keys": [g["key"] for g in target_groups],
+        "status": "queued",
+        "progress": 0,
+        "current_date": None,
+        "current_group": None,
+        "days_done": 0,
+        "days_total": days_total,
+        "groups_done": 0,
+        "groups_total": len(target_groups),
+        "failed_groups": 0,
+        "messages_fetched": 0,
+        "messages_inserted": 0,
+        "messages_skipped": 0,
+        "links_extracted": 0,
+        "warnings": [],
+        "errors": [],
+        "cursor_untouched": True,
+        "report_triggered": False,
+        "error": None,
+        "detail": "补采任务已入队，等待后台执行",
+        "created_at": ctx.store.now_iso(),
+        "started_at": None,
+        "finished_at": None,
+    }
+    lock, jobs, tasks = _backfill_registry(ctx)
+    with lock:
+        jobs[job_id] = job
+        snap = _job_snapshot(job)
+
+    task = asyncio.create_task(
+        _run_backfill_window_job(
+            ctx,
+            job_id,
+            target_groups,
+            start_dt,
+            end_dt,
+            max_per_day=max_per_day,
+            max_pages_per_day=max_pages_per_day,
+        ),
+        name=f"backfill-{job_id}",
+    )
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    return snap
+
+
+@router.get("/sources/backfill-window/{job_id}")
+def get_backfill_window_status(job_id: str, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """查询异步历史空白窗补采任务进度。"""
+    lock, jobs, _ = _backfill_registry(ctx)
+    with lock:
+        job = jobs.get(job_id)
+        if job is None:
+            raise ApiError(404, "job_not_found", f"补采任务不存在：{job_id}")
+        return _job_snapshot(job)

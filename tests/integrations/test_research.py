@@ -337,7 +337,10 @@ def test_enrich_x_unreachable_returns_kind_and_link_and_trips_breaker(tmp_path):
     m = run(enrich_link(ctx, "https://x.com/jack/status/20"))
     assert not m.ok and m.kind == "x" and m.url == "https://x.com/jack/status/20" and m.meta["id"] == "20"
     m2 = run(enrich_link(ctx, "https://x.com/someone/status/21"))
-    assert not m2.ok and "跳过" in m2.error and len(http.requests) == 1     # 同一主机本次运行不再尝试
+    m3 = run(enrich_link(ctx, "https://x.com/someone/status/22"))
+    assert not m2.ok and not m3.ok and len(http.requests) == 3              # 连续 3 次可重试失败触发单域 5 分钟退避
+    m4 = run(enrich_link(ctx, "https://x.com/someone/status/23"))
+    assert not m4.ok and "跳过" in m4.error and len(http.requests) == 3     # 退避期内同一主机直接跳过不再尝试
 
 
 WECHAT_HTML = """<html><head><meta property="og:title" content="手绘贴图的 7 个技巧" />

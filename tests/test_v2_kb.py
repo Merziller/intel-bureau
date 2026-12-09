@@ -88,8 +88,8 @@ def test_migration_adds_only_and_v1_code_still_works(tmp_path):
     conn.close()
     db = Database(path, backup_dir=tmp_path / "backups")
     try:
-        assert db.user_version == LATEST_VERSION == 3
-        assert {"kb_articles", "kb_versions"} <= set(db.tables()) and db.kb_fts_enabled
+        assert db.user_version == LATEST_VERSION == 4
+        assert {"kb_articles", "kb_versions", "extracted_links", "link_mentions", "message_media_map"} <= set(db.tables()) and db.kb_fts_enabled
         for tbl in ("groups", "messages", "kb_articles", "reports", "intel_items"):
             cols = {r["name"] for r in db.query(f"PRAGMA table_info({tbl})")}
             assert "confidential" in cols, tbl

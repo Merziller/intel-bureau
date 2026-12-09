@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from collections import Counter
 from collections.abc import Mapping
@@ -18,10 +19,100 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from bureau.contracts import Attachment, MessageKind, Platform, RawMessage
+from bureau.core.textutil import extract_urls as _extract_urls
 from bureau.integrations.common import as_str, from_timestamp, stable_id
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'）)】\]]+")
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+_WX_PLACEHOLDER_HOSTS = {"support.weixin.qq.com"}
+_XML_NS_HOSTS = {"www.w3.org", "w3.org", "schemas.xmlsoap.org", "schemas.microsoft.com"}
+
+_CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
+_XML_URL_TAG_RE = re.compile(r"<(?:url|lowurl|dataurl|link|shareurl|jumpurl)>(.*?)</(?:url|lowurl|dataurl|link|shareurl|jumpurl)>", re.I | re.S)
+_XML_TITLE_TAG_RE = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+_XML_DES_TAG_RE = re.compile(r"<(?:des|desc)>(.*?)</(?:des|desc)>", re.I | re.S)
+_XML_SRC_TAG_RE = re.compile(r"<(?:sourcedisplayname|nickname)>(.*?)</(?:sourcedisplayname|nickname)>", re.I | re.S)
+_XML_REFER_RE = re.compile(r"<refermsg>(.*?)</refermsg>", re.I | re.S)
+_XML_REFER_NAME_RE = re.compile(r"<displayname>(.*?)</displayname>", re.I | re.S)
+_XML_REFER_CONTENT_RE = re.compile(r"<content>(.*?)</content>", re.I | re.S)
+
+
+def _is_weixin_placeholder_url(value: Any) -> bool:
+    """识别微信视频号等卡片携带的无意义 support.weixin.qq.com 升级占位 URL。"""
+    s = as_str(value)
+    if not s:
+        return False
+    try:
+        host = (urlsplit(s).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host in _WX_PLACEHOLDER_HOSTS
+
+
+def _xml_clean(raw: str) -> str:
+    s = _CDATA_RE.sub(r"\1", raw or "")
+    s = html.unescape(s)
+    return s.strip()
+
+
+def _parse_wechat_xml(xml: str) -> dict[str, Any]:
+    """从 WeFlow 原始微信 XML 中抢救标题、摘要、来源、引用与全部外部链接。"""
+    raw = xml or ""
+    low = raw.lower()
+    is_finder = "<finderfeed" in low or "<findernamecard" in low or "<type>51</type>" in low
+
+    title_m = _XML_TITLE_TAG_RE.search(raw)
+    des_m = _XML_DES_TAG_RE.search(raw)
+    src_m = _XML_SRC_TAG_RE.search(raw)
+    title = _xml_clean(title_m.group(1)) if title_m else ""
+    desc = _xml_clean(des_m.group(1)) if des_m else ""
+    source = _xml_clean(src_m.group(1)) if src_m else ""
+
+    quote_text: str | None = None
+    ref_m = _XML_REFER_RE.search(raw)
+    if ref_m:
+        ref_body = ref_m.group(1)
+        rn_m = _XML_REFER_NAME_RE.search(ref_body)
+        rc_m = _XML_REFER_CONTENT_RE.search(ref_body)
+        rn = _xml_clean(rn_m.group(1)) if rn_m else ""
+        rc = _xml_clean(rc_m.group(1)) if rc_m else ""
+        if rc and not rc.startswith("<"):
+            quote_text = f"{rn}：{rc}" if rn else rc
+
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add_url(val: str) -> None:
+        ext = external_url(_xml_clean(val))
+        if not ext:
+            return
+        try:
+            host = (urlsplit(ext).hostname or "").lower().rstrip(".")
+        except ValueError:
+            return
+        if host in _XML_NS_HOSTS:
+            return
+        if is_finder and _is_weixin_placeholder_url(ext):
+            return
+        if ext not in seen:
+            seen.add(ext)
+            urls.append(ext)
+
+    for m in _XML_URL_TAG_RE.finditer(raw):
+        _add_url(m.group(1))
+
+    # 兜底扫描解转义后的 XML 正文（覆盖 <recorditem> 合并转发等内嵌链接），跳过 thumb/cdn 图片字段
+    if not urls or "<recorditem" in low or "<datalist" in low:
+        unescaped = _CDATA_RE.sub(r"\1", html.unescape(raw))
+        for u in _extract_urls(unescaped):
+            try:
+                host = (urlsplit(u).hostname or "").lower().rstrip(".")
+            except ValueError:
+                continue
+            if host in ("mmbiz.qpic.cn", "wx.qlogo.cn", "shp.qpic.cn", "qpic.cn"):
+                continue
+            _add_url(u)
+
+    return {"title": title, "desc": desc, "source": source, "urls": urls, "is_finder": is_finder, "quote_text": quote_text}
 
 
 def external_url(value: Any) -> str | None:
@@ -37,7 +128,7 @@ def external_url(value: Any) -> str | None:
 
 
 def urls_in(text: str) -> list[str]:
-    return list(dict.fromkeys(_URL_RE.findall(text or "")))
+    return _extract_urls(text or "")
 
 
 class StableIdMaker:
@@ -106,11 +197,15 @@ def wda_message_to_raw(m: Mapping[str, Any], *, group_id: str, group_name: str |
         atts.append(Attachment(kind="video", url=external_url(m.get("videoUrl"))))
     elif rt == "link":
         link_type = as_str(m.get("linkType"))
+        if link_type == "finder" and _is_weixin_placeholder_url(url):
+            url = None
         is_card = link_type in ("mini_program", "finder") or not url
         kind = MessageKind.CARD if is_card else MessageKind.LINK
         label = {"mini_program": "[小程序]", "finder": "[视频号]", "music": "[音乐]"}.get(
             link_type, "[卡片]" if is_card else "[链接]")
         desc = content if content and content != title else ""
+        if link_type == "finder" and _is_weixin_placeholder_url(desc):
+            desc = ""
         src = as_str(m.get("from"))
         text = " ".join(x for x in (label, title or desc, f"（{src}）" if src else "", url or "") if x)
         if desc and title:
@@ -268,9 +363,27 @@ def weflow_message_to_raw(m: Mapping[str, Any], *, group_id: str, group_name: st
         return None
     tname = as_str(m.get("type"))
     kind = WEFLOW_TYPE_NAME.get(tname) or wechat_local_type_kind(m.get("localType"))
-    text = as_str(m.get("parsedContent")) or as_str(m.get("content"))
+    raw_parsed = as_str(m.get("parsedContent"))
+    raw_content = as_str(m.get("content"))
+    text = raw_parsed or raw_content
+    xml_info: dict[str, Any] = {"title": "", "desc": "", "source": "", "urls": [], "is_finder": False, "quote_text": None}
     if text.startswith("<") and kind is not MessageKind.TEXT:
+        if kind not in (MessageKind.IMAGE, MessageKind.STICKER, MessageKind.VIDEO, MessageKind.VOICE):
+            xml_info = _parse_wechat_xml(text)
         text = ""
+    elif raw_content.startswith("<") and kind in (MessageKind.LINK, MessageKind.CARD, MessageKind.FORWARD, MessageKind.REPLY):
+        xml_info = _parse_wechat_xml(raw_content)
+
+    # 检测是否为微信视频号卡片（localType 高 32 位 51 / linkType=finder / XML <finderFeed>）
+    lt_sub = 0
+    try:
+        lt_int = int(m.get("localType") or 0)
+        if (lt_int & 0xFFFFFFFF) == 49:
+            lt_sub = lt_int >> 32
+    except (TypeError, ValueError):
+        lt_sub = 0
+    is_finder = bool(xml_info["is_finder"]) or as_str(m.get("linkType")) == "finder" or lt_sub == 51
+
     text = text or _KIND_PLACEHOLDER.get(kind, "")
     uid = as_str(m.get("senderUsername")) or None
     name = (as_str(m.get("senderDisplayName")) or (names or {}).get(uid or "", "") or as_str(m.get("senderNickname"))
@@ -279,18 +392,62 @@ def weflow_message_to_raw(m: Mapping[str, Any], *, group_id: str, group_name: st
     reply_to = as_str(m.get("replyToMessageId")) or as_str(quote.get("platformMessageId")) or None
     q_sender = as_str(m.get("quotedSender")) or as_str(quote.get("accountName"))
     q_body = as_str(m.get("quotedContent")) or as_str(quote.get("content"))
-    quote_text = (f"{q_sender}：{q_body}" if q_sender and q_body else q_body) or None
+    quote_text = (f"{q_sender}：{q_body}" if q_sender and q_body else q_body) or xml_info["quote_text"] or None
     if reply_to and kind is MessageKind.TEXT:
         kind = MessageKind.REPLY
     atts: list[Attachment] = []
     link_url = external_url(m.get("linkUrl")) or external_url(m.get("url"))
+    if is_finder and _is_weixin_placeholder_url(link_url):
+        link_url = None
     if kind in (MessageKind.LINK, MessageKind.CARD):
-        title = as_str(m.get("linkTitle")) or as_str(m.get("appMsgDesc"))
-        found = urls_in(text)
-        link_url = link_url or (found[0] if found else None)
-        atts.append(Attachment(kind="link" if kind is MessageKind.LINK else "card", title=title or None, url=link_url))
-        if link_url and link_url not in text:
-            text = f"{text} {link_url}".strip()
+        title = as_str(m.get("linkTitle")) or as_str(m.get("appMsgDesc")) or xml_info["title"] or xml_info["desc"]
+        src = as_str(m.get("from")) or xml_info["source"]
+        xml_urls = [u for u in xml_info["urls"] if not (is_finder and _is_weixin_placeholder_url(u))]
+        found = [u for u in urls_in(text) if not (is_finder and _is_weixin_placeholder_url(u))]
+        all_urls = list(dict.fromkeys(u for u in (link_url, *xml_urls, *found) if u))
+        link_url = all_urls[0] if all_urls else None
+        if is_finder:
+            kind = MessageKind.CARD
+            if not text:
+                text = " ".join(x for x in ("[视频号]", title, f"（{src}）" if src else "", link_url or "") if x)
+            elif _is_weixin_placeholder_url(text):
+                text = " ".join(x for x in ("[视频号]", title, f"（{src}）" if src else "") if x)
+            extra = {k: v for k, v in (("linkType", "finder"), ("from", src)) if v}
+            atts.append(Attachment(kind="card", title=title or None, url=link_url, extra=extra))
+        else:
+            if not text and (title or all_urls):
+                label = "[链接]" if kind is MessageKind.LINK else "[卡片]"
+                text = " ".join(x for x in (label, title, *all_urls) if x)
+            else:
+                for u in all_urls:
+                    if u not in text:
+                        text = f"{text} {u}".strip()
+            att_kind = "link" if kind is MessageKind.LINK else "card"
+            if all_urls:
+                atts.append(Attachment(kind=att_kind, title=title or None, url=all_urls[0],
+                                       extra={"urls": all_urls} if len(all_urls) > 1 else {}))
+                for extra_u in all_urls[1:]:
+                    atts.append(Attachment(kind="link", url=extra_u))
+            else:
+                atts.append(Attachment(kind=att_kind, title=title or None, url=None))
+    elif kind is MessageKind.FORWARD:
+        xml_urls = xml_info["urls"]
+        if not text:
+            head = f"[聊天记录] {xml_info['title']}" if xml_info["title"] else "[聊天记录]"
+            text = " ".join(x for x in (head, *xml_urls) if x)
+        else:
+            for u in xml_urls:
+                if u not in text:
+                    text = f"{text} {u}".strip()
+        for u in xml_urls:
+            atts.append(Attachment(kind="link", url=u))
+    elif kind is MessageKind.REPLY:
+        if not text and xml_info["title"]:
+            text = xml_info["title"]
+        for u in xml_info["urls"]:
+            if u not in text:
+                text = f"{text} {u}".strip()
+            atts.append(Attachment(kind="link", url=u))
     elif kind in _ATT_KIND:
         atts.append(Attachment(kind=_ATT_KIND[kind], url=external_url(m.get("mediaUrl")),
                                title=as_str(m.get("mediaFileName")) or None))

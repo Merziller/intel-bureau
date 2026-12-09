@@ -297,6 +297,97 @@ CREATE INDEX IF NOT EXISTS ix_kb_confidential ON kb_articles(scope, confidential
 CREATE INDEX IF NOT EXISTS ix_reports_confidential ON reports(confidential, created_at);
 """
 
+# v4：全量链接金库与媒体安全归属 —— groups 增加 export_safe，新增 extracted_links / link_mentions / message_media_map
+SCHEMA_V4 = """
+ALTER TABLE groups ADD COLUMN export_safe INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS ix_groups_export_safe ON groups(export_safe, confidential, whitelisted);
+
+CREATE TABLE IF NOT EXISTS extracted_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    norm_url_hash TEXT NOT NULL UNIQUE,
+    norm_url TEXT NOT NULL,
+    raw_url_first TEXT NOT NULL DEFAULT '',
+    final_url TEXT,
+    host TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'web',
+    sub_kind TEXT,
+    provider TEXT,
+    passcode TEXT,
+    passcode_confidence TEXT NOT NULL DEFAULT 'none',
+    share_token TEXT,
+    parent_link_id INTEGER REFERENCES extracted_links(id) ON DELETE SET NULL,
+    hop_depth INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    summary_cn TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    license_spdx TEXT,
+    license_grade TEXT NOT NULL DEFAULT 'unknown',
+    release_readiness TEXT NOT NULL DEFAULT 'unknown',
+    commercial_fit TEXT NOT NULL DEFAULT 'unknown',
+    risk_flag TEXT NOT NULL DEFAULT 'none',
+    biz_tracks TEXT NOT NULL DEFAULT '[]',
+    external_sync_json TEXT NOT NULL DEFAULT '{}',
+    enrich_status TEXT NOT NULL DEFAULT 'pending',
+    enrich_tier INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
+    handled_state TEXT NOT NULL DEFAULT 'new',
+    mention_count INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_extracted_links_kind_last ON extracted_links(kind, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS ix_extracted_links_handled ON extracted_links(handled_state, kind, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS ix_extracted_links_provider ON extracted_links(provider, kind);
+CREATE INDEX IF NOT EXISTS ix_extracted_links_enrich ON extracted_links(enrich_status, next_retry_at);
+CREATE INDEX IF NOT EXISTS ix_extracted_links_parent ON extracted_links(parent_link_id);
+CREATE INDEX IF NOT EXISTS ix_extracted_links_license ON extracted_links(license_grade, commercial_fit);
+CREATE INDEX IF NOT EXISTS ix_extracted_links_risk ON extracted_links(risk_flag);
+
+CREATE TABLE IF NOT EXISTS link_mentions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    link_id INTEGER NOT NULL REFERENCES extracted_links(id) ON DELETE CASCADE,
+    message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    group_key TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '',
+    sender_masked TEXT NOT NULL DEFAULT '',
+    sent_at TEXT NOT NULL DEFAULT '',
+    source_field TEXT NOT NULL DEFAULT 'text',
+    extract_code TEXT,
+    share_token TEXT,
+    context_snippet TEXT NOT NULL DEFAULT '',
+    confidential INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_link_mentions_msg
+    ON link_mentions(link_id, message_id, source_field)
+    WHERE message_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_link_mentions_backfill
+    ON link_mentions(link_id, group_key, sent_at, source_field)
+    WHERE message_id IS NULL AND (source_field LIKE 'report:%' OR source_field LIKE 'kb:%');
+CREATE INDEX IF NOT EXISTS ix_link_mentions_link_conf ON link_mentions(link_id, confidential, group_key);
+CREATE INDEX IF NOT EXISTS ix_link_mentions_group_conf ON link_mentions(group_key, confidential);
+CREATE INDEX IF NOT EXISTS ix_link_mentions_msg ON link_mentions(message_id);
+CREATE INDEX IF NOT EXISTS ix_link_mentions_sent ON link_mentions(sent_at DESC);
+
+CREATE TABLE IF NOT EXISTS message_media_map (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    group_key TEXT NOT NULL DEFAULT '',
+    media_sha TEXT NOT NULL,
+    file_name TEXT NOT NULL DEFAULT '',
+    media_type TEXT NOT NULL DEFAULT 'file',
+    confidential INTEGER NOT NULL DEFAULT 0,
+    scanned_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_message_media_map_msg_sha
+    ON message_media_map(message_id, media_sha)
+    WHERE message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_message_media_map_sha ON message_media_map(media_sha, confidential);
+CREATE INDEX IF NOT EXISTS ix_message_media_map_group ON message_media_map(group_key, confidential);
+CREATE INDEX IF NOT EXISTS ix_message_media_map_unscanned ON message_media_map(confidential, media_type, scanned_at);
+"""
+
 # 迁移列表：下标 i 对应 user_version 从 i 升到 i+1
-MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3]
+MIGRATIONS: list[str] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4]
 LATEST_VERSION = len(MIGRATIONS)

@@ -480,8 +480,13 @@ def test_p1_2_search_china_fallback_llm_refine_and_github_budget(tmp_path):
     assert llm.calls == 1 and ctx.llm_tokens_in == 180 and ctx.llm_tokens_out == 45
     assert usage_log == [(180, 45, 0.02)]
 
-    # GitHub 提炼记账
-    gh1 = asyncio.run(enrich_link(ctx, "https://github.com/heyang/demo"))
+    # GitHub 增强默认解耦同步 LLM 调用（0 额外调用），显式调用 _summarize_github_with_active_llm 时正常提炼记账
+    from bureau.research.links import _summarize_github_with_active_llm
+
+    gh1_raw = asyncio.run(enrich_link(ctx, "https://github.com/heyang/demo"))
+    assert gh1_raw.ok and gh1_raw.description == "Awesome open source toolkit"
+    assert llm.calls == 1
+    gh1 = asyncio.run(_summarize_github_with_active_llm(ctx, gh1_raw))
     assert gh1.ok and gh1.description == "中文提炼仓库简介"
     assert llm.calls == 2 and ctx.llm_tokens_in == 270 and ctx.llm_tokens_out == 75
     assert usage_log[-1] == (90, 30, 0.01)
@@ -493,7 +498,8 @@ def test_p1_2_search_china_fallback_llm_refine_and_github_budget(tmp_path):
         transport=httpx.MockTransport(handler), resolver=fake_resolver,
         llm_provider=llm, budget_check=lambda: True,
     )
-    gh2 = asyncio.run(enrich_link(ctx_capped, "https://github.com/heyang/demo"))
+    gh2_raw = asyncio.run(enrich_link(ctx_capped, "https://github.com/heyang/demo"))
+    gh2 = asyncio.run(_summarize_github_with_active_llm(ctx_capped, gh2_raw))
     assert gh2.ok and gh2.description == "Awesome open source toolkit"
     assert llm.calls == 2  # 0 新增调用
 

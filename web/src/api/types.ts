@@ -294,3 +294,252 @@ export interface SseEventMap {
 export type SseEventName = keyof SseEventMap
 export const SSE_EVENTS: SseEventName[] = ['hello', 'heartbeat', 'run.started', 'run.stage', 'run.log',
   'run.finished', 'report.created', 'delivery.result', 'ingest.message', 'platform.health', 'overview.dirty']
+
+// ── 资源金库（Link Vault）与异步历史窗口补采 DTO ──
+
+export type VaultLinkKind =
+  | 'netdisk'
+  | 'github'
+  | 'x'
+  | 'wechat_article'
+  | 'pan_search'
+  | 'tool_site'
+  | 'tech_site'
+  | 'tg_channel'
+  | 'doc'
+  | 'video'
+  | 'short'
+  | 'web'
+  | 'manual_lead'
+  | 'noise'
+
+export type LicenseGrade = 'green' | 'yellow' | 'red' | 'unknown'
+export type HandledState = 'new' | 'exported' | 'ignored'
+export type PasscodeConfidence = 'explicit' | 'inferred' | 'none'
+
+export interface LinkMentionDTO {
+  id?: number
+  link_id?: number
+  message_id?: string | number | null
+  group_key?: string
+  group_name?: string
+  platform?: Platform | string
+  sender_masked?: string
+  sent_at?: string
+  source_field?: string
+  extract_code?: string | null
+  share_token?: string | null
+  context_snippet?: string | null
+  confidential?: number | boolean
+}
+
+export interface VaultLinkDTO {
+  id: number
+  norm_url_hash?: string
+  norm_url: string
+  raw_url_first?: string
+  final_url?: string | null
+  host?: string
+  kind: VaultLinkKind | string
+  sub_kind?: string | null
+  provider?: string | null
+  passcode?: string | null
+  passcode_confidence?: PasscodeConfidence | string
+  share_token?: string | null
+  parent_link_id?: number | null
+  hop_depth?: number
+  title?: string | null
+  summary_cn?: string | null
+  meta_json?: Record<string, unknown> | string | null
+  meta?: Record<string, unknown>
+  license_spdx?: string | null
+  license_grade?: LicenseGrade | string | null
+  release_readiness?: string | null
+  commercial_fit?: LicenseGrade | string | null
+  risk_flag?: string | null
+  biz_tracks?: string[] | string
+  external_sync_json?: Record<string, unknown> | string | null
+  enrich_status?: string | null
+  enrich_tier?: number | string | null
+  handled_state: HandledState
+  mention_count: number
+  first_seen_at?: string
+  last_seen_at?: string
+  // 聚合视图可选扩展字段
+  stars?: number | null
+  language?: string | null
+  has_win_release?: boolean
+  source_group?: string | null
+  source_groups?: string[]
+  group_name?: string | null
+  context_snippet?: string | null
+  source_quote?: string | null
+  latest_context?: string | null
+  latest_sender?: string | null
+  child_count?: number
+  exportable?: boolean
+  author?: string | null
+  readme_warnings?: string[]
+  mentions?: LinkMentionDTO[]
+  child_links?: VaultLinkDTO[]
+  sub_links?: VaultLinkDTO[]
+}
+
+export interface VaultTrackOption {
+  key: string
+  label: string
+  count?: number
+}
+
+export interface LinksCountsDTO {
+  all: number
+  netdisk: number
+  github: number
+  x: number
+  wechat_article: number
+  sites: number
+  manual_lead: number
+  noise: number
+}
+
+export interface LinksQuery {
+  kind?: string
+  provider?: string
+  track?: string
+  license_grade?: string
+  exportable_only?: boolean
+  handled?: 'all' | HandledState
+  q?: string
+  since_days?: number
+  sort?: 'recent' | 'mentions' | 'stars'
+  limit?: number
+  offset?: number
+}
+
+export interface LinksListDTO {
+  ok: boolean
+  items: VaultLinkDTO[]
+  total: number
+  counts: LinksCountsDTO
+  tracks: Array<string | VaultTrackOption>
+}
+
+export interface TodayGoldStatsDTO {
+  total_links: number
+  public_netdisk: number
+  exportable_netdisk: number
+  unauthorized_netdisk_groups: number
+}
+
+export interface TodayGoldDTO {
+  ok: boolean
+  netdisk_top10: VaultLinkDTO[]
+  github_top5: VaultLinkDTO[]
+  sites_and_articles_top5: VaultLinkDTO[]
+  stats: TodayGoldStatsDTO
+}
+
+export interface LinkStateUpdateResult {
+  ok: boolean
+  link_id: number
+  handled_state: HandledState
+}
+
+export interface LinksBackfillResultDTO {
+  ok: boolean
+  stats: Record<string, number>
+}
+
+export interface ManualPasteBody {
+  text: string
+  source_title?: string
+  source_url?: string
+}
+
+export interface ManualPasteResultDTO {
+  ok: boolean
+  extracted: VaultLinkDTO[]
+  count: number
+}
+
+export interface ExportSafeGroupDTO {
+  group_key: string
+  group_name: string
+  alias?: string
+  platform: Platform | string
+  whitelisted: boolean | number
+  confidential: boolean | number
+  export_safe: boolean | number
+  netdisk_count: number
+  link_count?: number
+  total_link_count?: number
+  high_risk_hint: boolean
+  high_risk_matched?: string[]
+  risk_reasons?: string[]
+  tags?: string[]
+}
+
+export interface ExportSafeGroupsDTO {
+  ok: boolean
+  groups?: ExportSafeGroupDTO[]
+  items?: ExportSafeGroupDTO[]
+}
+
+export interface ExportSafeGroupUpdate {
+  group_key: string
+  export_safe: boolean
+}
+
+export interface ExportSafeGroupsSaveResult {
+  ok: boolean
+  updated: number
+}
+
+export type LinksExportFormat = 'manifest_json' | 'csv' | 'txt' | 'bundle_md'
+
+export interface LinksExportRequest {
+  format: LinksExportFormat
+  link_ids?: number[]
+  filters?: {
+    kind?: string
+    provider?: string
+    track?: string
+    license_grade?: string
+    handled?: string
+    q?: string
+    since_days?: number
+  }
+  write_local_manifest?: boolean
+  mark_exported?: boolean
+}
+
+export interface WindowBackfillRequest {
+  source_type: string
+  start_date: string
+  end_date: string
+  group_keys?: string[]
+}
+
+export interface WindowBackfillJobDTO {
+  ok?: boolean
+  job_id: string
+  source_type: string
+  start_date: string
+  end_date: string
+  status: 'queued' | 'running' | 'done' | 'success' | 'failed' | 'error'
+  progress?: number
+  current_date?: string
+  current_group?: string | null
+  days_done?: number
+  days_total?: number
+  groups_done?: number
+  groups_total?: number
+  messages_fetched?: number
+  messages_inserted?: number
+  messages_skipped?: number
+  links_extracted?: number
+  warnings?: string[]
+  errors?: string[]
+  error?: string | null
+  detail?: string | null
+}

@@ -10,6 +10,7 @@ __pycache__/
 /data/
 /config/settings.yaml
 /config/secrets.yaml
+/config/tracks.yaml
 
 # 第三方工具与参考源码（由脚本在本地下载，不进仓库）
 /third_party/

@@ -16,15 +16,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
 import logging
 import re
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from bureau.contracts import Attachment, MessageKind, Platform, RawMessage
+from bureau.core.textutil import extract_urls as _extract_urls
 from bureau.integrations.common import DEFAULT_TZ, as_str, clip, from_timestamp, get_tz
 
 log = logging.getLogger("bureau.integrations.onebot")
@@ -208,38 +211,109 @@ def _http_url(value: Any) -> str | None:
     return s if s.lower().startswith(("http://", "https://")) else None
 
 
-def parse_json_card(data: Any) -> tuple[str, str | None, str]:
-    """解析 json 卡片段，返回 (标题, 链接, 类别 "link"|"card")。
+_JSON_URL_KEYS = ("jumpUrl", "qqdocurl", "url", "pcJumpUrl", "targetUrl", "jump_url", "link", "href", "docUrl", "shareUrl")
+_JSON_SKIP_KEYS = frozenset({
+    "preview", "icon", "avatar", "cover", "pic", "picurl", "image", "imageurl", "thumb",
+    "headicon", "tagicon", "source_icon", "iconurl", "qqdocpic", "descicon", "background",
+})
+_XML_ATTR_URL_RE = re.compile(
+    r'(?:^|[\s<])(?:url|actionData|i_actionData|a_actionData|href|jumpUrl)\s*=\s*["\'](https?://[^"\']+)["\']',
+    re.I,
+)
+_XML_TAG_URL_RE = re.compile(r"<url>(?:<!\[CDATA\[)?(https?://[^<\]]+)(?:\]\]>)?</url>", re.I)
+_XML_NS_HOSTS = frozenset({"www.w3.org", "w3.org", "schemas.xmlsoap.org", "schemas.microsoft.com"})
 
-    QQ 的 ark 卡片结构多样：常见的有 ``meta.news``（链接分享）、``meta.detail_1``（小程序）、
-    ``meta.contact``（名片）等；这里按通用规则在 meta 的各子对象里找 title/desc/jumpUrl。
-    """
+
+def _collect_json_card(node: Any, urls: list[str], seen: set[str], titles: list[str], depth: int = 0) -> None:
+    if depth > 6:
+        return
+    if isinstance(node, Mapping):
+        t = as_str(node.get("title")) or as_str(node.get("desc"))
+        if t:
+            titles.append(t)
+        for key in _JSON_URL_KEYS:
+            u = _http_url(node.get(key))
+            if u and u not in seen:
+                seen.add(u)
+                urls.append(u)
+        for k, v in node.items():
+            kl = str(k).lower()
+            if kl in _JSON_SKIP_KEYS:
+                continue
+            if isinstance(v, (Mapping, list)):
+                _collect_json_card(v, urls, seen, titles, depth + 1)
+            elif isinstance(v, str) and kl not in {jk.lower() for jk in _JSON_URL_KEYS} and "http" in v.lower():
+                if kl in ("desc", "content", "summary", "text", "prompt"):
+                    for u in _extract_urls(v):
+                        if u not in seen:
+                            seen.add(u)
+                            urls.append(u)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (Mapping, list)):
+                _collect_json_card(item, urls, seen, titles, depth + 1)
+
+
+def parse_json_card_urls(data: Any) -> tuple[str, list[str], str]:
+    """解析 json 卡片段，提取全部 URL，返回 (标题, 链接列表, 类别 "link"|"card")。"""
     obj: Any = data
     if isinstance(obj, str):
         try:
             obj = json.loads(obj)
         except ValueError:
-            return "", None, "card"
+            return "", [], "card"
     if not isinstance(obj, Mapping):
-        return "", None, "card"
+        return "", [], "card"
     app = as_str(obj.get("app"))
-    title = ""
-    url: str | None = None
+    urls: list[str] = []
+    seen: set[str] = set()
+    titles: list[str] = []
+    # 顶层与 meta 全量递归扫描（去掉首条 break，完整提取多卡片/多链接）
+    for key in _JSON_URL_KEYS:
+        u = _http_url(obj.get(key))
+        if u and u not in seen:
+            seen.add(u)
+            urls.append(u)
     meta = obj.get("meta")
-    if isinstance(meta, Mapping):
-        for sub in meta.values():
-            if not isinstance(sub, Mapping):
-                continue
-            title = title or as_str(sub.get("title")) or as_str(sub.get("desc"))
-            url = url or _http_url(sub.get("jumpUrl")) or _http_url(sub.get("qqdocurl")) or _http_url(sub.get("url"))
-            if title and url:
-                break
+    if isinstance(meta, (Mapping, list)):
+        _collect_json_card(meta, urls, seen, titles, 0)
+    title = titles[0] if titles else ""
     if not title:
         title = re.sub(r"^\[[^\]]{1,8}\]\s*", "", as_str(obj.get("prompt"))) or as_str(obj.get("desc"))
     kind = "link"
-    if "miniapp" in app or "contact" in app or "qun" in app or not url:
+    if "miniapp" in app or "contact" in app or "qun" in app or not urls:
         kind = "card"
-    return title, url, kind
+    return title, urls, kind
+
+
+def parse_json_card(data: Any) -> tuple[str, str | None, str]:
+    """解析 json 卡片段，返回 (标题, 首条链接, 类别 "link"|"card")（兼容旧签名）。"""
+    title, urls, kind = parse_json_card_urls(data)
+    return title, (urls[0] if urls else None), kind
+
+
+def _parse_xml_card(raw_xml: str) -> tuple[str, list[str]]:
+    """提取 XML 卡片标题与全部外部 URL（支持多 url/actionData 属性与 <url> 标签）。"""
+    s = as_str(raw_xml)
+    title_m = re.search(r"<title>([^<]{1,120})</title>", s, re.I)
+    title = html.unescape(title_m.group(1)).strip() if title_m else ""
+    urls: list[str] = []
+    seen: set[str] = set()
+    for pat in (_XML_ATTR_URL_RE, _XML_TAG_URL_RE):
+        for m in pat.finditer(s):
+            u = _http_url(html.unescape(m.group(1)))
+            if not u:
+                continue
+            try:
+                host = (urlsplit(u).hostname or "").lower().rstrip(".")
+            except ValueError:
+                continue
+            if host in _XML_NS_HOSTS:
+                continue
+            if u not in seen:
+                seen.add(u)
+                urls.append(u)
+    return title, urls
 
 
 def _face_text(data: Mapping[str, Any]) -> str:
@@ -249,20 +323,57 @@ def _face_text(data: Mapping[str, Any]) -> str:
     return f"[{label}]" if label else "[表情]"
 
 
-def _forward_preview(data: Mapping[str, Any]) -> str:
+def _forward_preview_with_atts(data: Mapping[str, Any], *, _depth: int = 0) -> tuple[str, list[Attachment]]:
     content = data.get("content")
     if not isinstance(content, list) or not content:
-        return "[合并转发]"
-    items = []
-    for node in content[:3]:
+        return "[合并转发]", []
+    items: list[str] = []
+    fwd_atts: list[Attachment] = []
+    seen_att_urls: set[str] = set()
+    max_plain_nodes = 10
+    max_total_nodes = 50
+    for idx, node in enumerate(content[:max_total_nodes]):
         if not isinstance(node, Mapping):
             continue
         sender = node.get("sender") if isinstance(node.get("sender"), Mapping) else {}
         name = as_str(sender.get("card")) or as_str(sender.get("nickname")) or as_str(node.get("nickname")) or "?"
-        text, *_ = segments_to_text(node.get("message") if "message" in node else node.get("content"))
-        items.append(f"{name}：{clip(text, 30)}")
+        if _depth >= 3:
+            text, sub_atts = "[嵌套合并转发]", []
+        else:
+            text, _kind, sub_atts, *_ = _segments_to_text_impl(
+                node.get("message") if "message" in node else node.get("content"),
+                _depth=_depth + 1,
+            )
+        node_urls = _extract_urls(text)
+        for att in sub_atts:
+            if att.url and att.kind not in ("image", "video", "voice"):
+                if att.url not in node_urls:
+                    node_urls.append(att.url)
+                if att.url not in seen_att_urls:
+                    seen_att_urls.add(att.url)
+                    fwd_atts.append(Attachment(kind="link", title=att.title, url=att.url))
+        for u in node_urls:
+            if u not in seen_att_urls:
+                seen_att_urls.add(u)
+                fwd_atts.append(Attachment(kind="link", url=u))
+        if idx >= max_plain_nodes and not node_urls:
+            continue
+        if node_urls:
+            # 放宽带链节点预览，绝不把 URL 截断在半截
+            snippet = clip(text, 240)
+            missing = [u for u in node_urls if u not in snippet]
+            if missing:
+                snippet = f"{snippet} {' '.join(missing)}".strip()
+            items.append(f"{name}：{snippet}")
+        else:
+            items.append(f"{name}：{clip(text, 120)}")
     head = f"[合并转发] 共 {len(content)} 条"
-    return head + ("：" + "；".join(items) if items else "")
+    return head + ("：" + "；".join(items) if items else ""), fwd_atts
+
+
+def _forward_preview(data: Mapping[str, Any]) -> str:
+    text, _ = _forward_preview_with_atts(data, _depth=0)
+    return text
 
 
 def _fetch_spec(action: str, d: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -300,9 +411,13 @@ def segments_to_text(segments: Any) -> tuple[str, MessageKind, list[Attachment],
     """OneBot 消息段 → (可读文本, 消息类型, 附件, @列表, 被回复的消息 ID)。
 
     支持 text、at、reply、face、mface、image、record、video、file、onlinefile、flashtransfer、
-    json（卡片：解析标题和链接）、xml、markdown、forward、node、music、contact、location、
+    json（卡片：解析标题和全部链接）、xml、markdown、forward、node、music、contact、location、
     poke、dice、rps，以及 CQ 码字符串。
     """
+    return _segments_to_text_impl(segments, _depth=0)
+
+
+def _segments_to_text_impl(segments: Any, *, _depth: int = 0) -> tuple[str, MessageKind, list[Attachment], list[str], str | None]:
     pieces: list[str] = []
     cats: set[str] = set()
     attachments: list[Attachment] = []
@@ -372,19 +487,29 @@ def segments_to_text(segments: Any) -> tuple[str, MessageKind, list[Attachment],
                 extra["fetch"] = fetch
             attachments.append(Attachment(kind="file", title=name or None, url=_http_url(d.get("url")), extra=extra))
         elif t == "json":
-            title, url, kind = parse_json_card(d.get("data"))
+            title, urls, kind = parse_json_card_urls(d.get("data"))
             tag = "[链接]" if kind == "link" else "[卡片]"
-            pieces.append(" ".join(x for x in (tag, title, url) if x))
+            pieces.append(" ".join(x for x in (tag, title, *urls) if x))
             cats.add(kind)
-            attachments.append(Attachment(kind="link" if kind == "link" else "card", title=title or None, url=url))
+            att_kind = "link" if kind == "link" else "card"
+            if urls:
+                attachments.append(Attachment(kind=att_kind, title=title or None, url=urls[0],
+                                              extra={"urls": urls} if len(urls) > 1 else {}))
+                for extra_u in urls[1:]:
+                    attachments.append(Attachment(kind="link", url=extra_u))
+            else:
+                attachments.append(Attachment(kind=att_kind, title=title or None, url=None))
         elif t == "xml":
-            m = re.search(r'(?:url|actionData)="(https?://[^"]+)"', as_str(d.get("data")))
-            title_m = re.search(r"<title>([^<]{1,80})</title>", as_str(d.get("data")))
-            title = title_m.group(1) if title_m else ""
-            url = m.group(1) if m else None
-            pieces.append(" ".join(x for x in ("[卡片]", title, url) if x))
-            cats.add("link" if url else "card")
-            attachments.append(Attachment(kind="link" if url else "card", title=title or None, url=url))
+            title, urls = _parse_xml_card(as_str(d.get("data")))
+            pieces.append(" ".join(x for x in ("[卡片]", title, *urls) if x))
+            cats.add("link" if urls else "card")
+            if urls:
+                attachments.append(Attachment(kind="link", title=title or None, url=urls[0],
+                                              extra={"urls": urls} if len(urls) > 1 else {}))
+                for extra_u in urls[1:]:
+                    attachments.append(Attachment(kind="link", url=extra_u))
+            else:
+                attachments.append(Attachment(kind="card", title=title or None, url=None))
         elif t == "music":
             url = _http_url(d.get("url"))
             title = as_str(d.get("title")) or "音乐分享"
@@ -395,7 +520,9 @@ def segments_to_text(segments: Any) -> tuple[str, MessageKind, list[Attachment],
             pieces.append(str(d.get("content") or ""))
             cats.add("text")
         elif t in ("forward", "node"):
-            pieces.append(_forward_preview(d))
+            fwd_text, fwd_atts = _forward_preview_with_atts(d, _depth=_depth)
+            pieces.append(fwd_text)
+            attachments.extend(fwd_atts)
             cats.add("forward")
         elif t == "contact":
             pieces.append(f"[名片] {as_str(d.get('type'))} {as_str(d.get('id'))}".strip())

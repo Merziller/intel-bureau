@@ -70,9 +70,14 @@ watch(() => route.path, () => { if (contentEl.value) contentEl.value.scrollTop =
   background: linear-gradient(180deg, rgba(8, 18, 40, 0.9), rgba(4, 10, 24, 0.92));
   border-right: 1px solid var(--line);
 }
-.logo { width: 40px; height: 40px; margin-bottom: 14px; filter: drop-shadow(0 0 6px rgba(34, 228, 255, 0.45)); }
+.logo { width: 40px; height: 40px; margin-bottom: 10px; filter: drop-shadow(0 0 6px rgba(34, 228, 255, 0.45)); }
 .logo svg { width: 100%; height: 100%; }
-.nav { position: relative; width: 64px; height: 48px; display: flex; align-items: center; justify-content: center; color: var(--text-2); text-decoration: none; }
+.nav { position: relative; width: 64px; height: 44px; display: flex; align-items: center; justify-content: center; color: var(--text-2); text-decoration: none; }
+@media (max-height: 700px) {
+  .side { padding: 8px 0; gap: 2px; }
+  .logo { margin-bottom: 6px; }
+  .nav { height: 38px; }
+}
 .nav:hover { color: var(--text-0); text-decoration: none; }
 .nav::before {
   content: '';

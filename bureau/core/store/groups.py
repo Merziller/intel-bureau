@@ -7,6 +7,7 @@ from typing import Any
 
 from bureau.contracts import GroupInfo
 from bureau.core.store.base import chunked, jdump, jload, placeholders
+from bureau.core.store.links import LinkMixin
 from bureau.core.timeutil import epoch
 
 
@@ -18,12 +19,21 @@ def _decode_group(row: dict[str, Any] | None) -> dict[str, Any] | None:
     row["whitelisted"] = bool(row.get("whitelisted"))
     row["is_demo"] = bool(row.get("is_demo"))
     row["confidential"] = bool(row.get("confidential"))
+    row["export_safe"] = False if row["confidential"] else bool(row.get("export_safe"))
     return row
 
 
-class GroupMixin:
+class GroupMixin(LinkMixin):
     db: Any
     now_iso: Any
+
+    def _cascade_group_confidential_in_tx(self, group_key: str, cval: int) -> None:
+        """同事务级联刷新群密级到 messages / link_mentions / message_media_map；0→1 时强制重置 export_safe=0。"""
+        self.db.execute("UPDATE messages SET confidential=? WHERE group_key=?", (cval, group_key))
+        self.db.execute("UPDATE link_mentions SET confidential=? WHERE group_key=?", (cval, group_key))
+        self.db.execute("UPDATE message_media_map SET confidential=? WHERE group_key=?", (cval, group_key))
+        if cval == 1:
+            self.db.execute("UPDATE groups SET export_safe=0 WHERE key=?", (group_key,))
 
     def upsert_group(self, g: GroupInfo, *, is_demo: bool = False,
                      whitelisted: bool | None = None,
@@ -35,10 +45,10 @@ class GroupMixin:
             if existing is None:
                 self.db.execute(
                     "INSERT INTO groups(key, platform, native_id, name, member_count, avatar_url, whitelisted, "
-                    "weight, tags, is_demo, confidential, extra, created_at, updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "weight, tags, is_demo, confidential, export_safe, extra, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (key, g.platform.value, g.native_id, g.name or g.native_id, g.member_count, g.avatar_url,
-                     int(bool(whitelisted)), 1.0, "[]", int(is_demo), int(bool(confidential)),
+                     int(bool(whitelisted)), 1.0, "[]", int(is_demo), int(bool(confidential)), 0,
                      jdump(g.extra or {}), ts, ts),
                 )
                 created = True
@@ -55,9 +65,30 @@ class GroupMixin:
                 if confidential is not None:
                     cval = int(bool(confidential))
                     self.db.execute("UPDATE groups SET confidential=? WHERE key=?", (cval, key))
-                    self.db.execute("UPDATE messages SET confidential=? WHERE group_key=?", (cval, key))
+                    self._cascade_group_confidential_in_tx(key, cval)
                 created = False
+        if not created and confidential:
+            self.sync_local_manifest_if_exists()
         return self.get_group(key), created  # type: ignore[return-value]
+
+    def set_group_export_safe(self, group_key: str, export_safe: bool) -> dict[str, Any]:
+        """显式设置单群外发授权开关：涉密群（confidential=1）强拒设 export_safe=1。"""
+        val = 1 if bool(export_safe) else 0
+        with self.db.tx():
+            row = self.db.query_one("SELECT key, confidential FROM groups WHERE key=?", (group_key,))
+            if row is None:
+                raise KeyError(f"群不存在：{group_key}")
+            if val == 1 and int(row.get("confidential") or 0) == 1:
+                raise ValueError(f"涉密群严禁开启出口授权（export_safe）：{group_key}")
+            self.db.execute(
+                "UPDATE groups SET export_safe=?, updated_at=? WHERE key=?",
+                (val, self.now_iso(), group_key),
+            )
+        if val == 0:
+            self.sync_local_manifest_if_exists()
+        updated = self.get_group(group_key)
+        assert updated is not None
+        return updated
 
     def get_group(self, key: str) -> dict[str, Any] | None:
         return _decode_group(self.db.query_one("SELECT * FROM groups WHERE key=?", (key,)))
@@ -93,7 +124,8 @@ class GroupMixin:
     def update_group(self, key: str, **fields: Any) -> dict[str, Any] | None:
         sets, params = [], []
         new_conf: int | None = None
-        for k in ("whitelisted", "weight", "alias", "tags", "confidential"):
+        req_export_safe: int | None = None
+        for k in ("whitelisted", "weight", "alias", "tags", "confidential", "export_safe"):
             if k in fields and fields[k] is not None:
                 v = fields[k]
                 if k == "whitelisted":
@@ -101,6 +133,9 @@ class GroupMixin:
                 elif k == "confidential":
                     v = int(bool(v))
                     new_conf = v
+                elif k == "export_safe":
+                    v = int(bool(v))
+                    req_export_safe = v
                 elif k == "tags":
                     v = jdump([str(t) for t in v])
                 elif k == "weight":
@@ -111,10 +146,18 @@ class GroupMixin:
             sets.append("updated_at=?")
             params += [self.now_iso(), key]
             with self.db.tx():
+                cur_row = self.db.query_one("SELECT key, confidential FROM groups WHERE key=?", (key,))
+                if cur_row is None:
+                    return None
+                effective_conf = new_conf if new_conf is not None else int(cur_row.get("confidential") or 0)
+                if req_export_safe == 1 and effective_conf == 1:
+                    raise ValueError(f"涉密群严禁开启出口授权（export_safe）：{key}")
                 self.db.execute(f"UPDATE groups SET {', '.join(sets)} WHERE key=?", params)
-                # 涉密四闸级联：切换群密级时同步刷新该群全部历史消息密级，防止旧消息漏入公开检索
+                # 涉密级联：切换群密级时同事务刷新 messages / link_mentions / message_media_map，0→1 强制清零 export_safe
                 if new_conf is not None:
-                    self.db.execute("UPDATE messages SET confidential=? WHERE group_key=?", (new_conf, key))
+                    self._cascade_group_confidential_in_tx(key, new_conf)
+            if new_conf == 1 or req_export_safe == 0 or "alias" in fields:
+                self.sync_local_manifest_if_exists()
         return self.get_group(key)
 
     def bulk_whitelist(self, keys: list[str], whitelisted: bool) -> int:
@@ -157,5 +200,22 @@ class GroupMixin:
 
     def delete_demo_groups(self) -> int:
         with self.db.tx():
+            demo_link_ids = [
+                int(r["link_id"])
+                for r in self.db.query(
+                    "SELECT DISTINCT link_id FROM link_mentions WHERE group_key IN (SELECT key FROM groups WHERE is_demo=1)"
+                )
+            ]
+            self.db.execute("DELETE FROM link_mentions WHERE group_key IN (SELECT key FROM groups WHERE is_demo=1)")
+            self.db.execute("DELETE FROM message_media_map WHERE group_key IN (SELECT key FROM groups WHERE is_demo=1)")
+            for part in chunked(demo_link_ids):
+                self.db.execute(
+                    f"DELETE FROM extracted_links WHERE id IN ({placeholders(len(part))}) "
+                    "AND NOT EXISTS (SELECT 1 FROM link_mentions lm WHERE lm.link_id = extracted_links.id)",
+                    list(part),
+                )
             self.db.execute("DELETE FROM messages WHERE group_key IN (SELECT key FROM groups WHERE is_demo=1)")
-            return self.db.execute("DELETE FROM groups WHERE is_demo=1").rowcount
+            deleted = self.db.execute("DELETE FROM groups WHERE is_demo=1").rowcount
+        if deleted:
+            self.sync_local_manifest_if_exists()
+        return deleted

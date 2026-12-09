@@ -232,18 +232,22 @@ def test_item05_github_enrich_og_fallback_and_active_llm(tmp_path):
             "description": "Lightweight multimodal automation engine",
         })
 
+    from bureau.research.links import _summarize_github_with_active_llm
+
     ctx1 = ResearchContext(
         settings={"research": {"github_enrich": True}}, secrets={}, data_dir=tmp_path / "gh1",
         max_searches=10, max_fetches=10,
         transport=httpx.MockTransport(api_ok), resolver=fake_resolver, llm_provider=ActiveLLM(),
     )
-    m1 = asyncio.run(enrich_link(ctx1, "https://github.com/demo/flow"))
-    assert m1.ok and m1.meta["stars"] == 4321 and m1.meta["language"] == "Python"
+    m1_raw = asyncio.run(enrich_link(ctx1, "https://github.com/demo/flow"))
+    assert m1_raw.ok and m1_raw.meta["stars"] == 4321 and m1_raw.meta["language"] == "Python"
+    assert m1_raw.description == "Lightweight multimodal automation engine"
+    m1 = asyncio.run(_summarize_github_with_active_llm(ctx1, m1_raw))
     assert m1.description == "轻量多模态自动化工作流引擎"
     assert m1.meta["highlights"] == ["零依赖", "支持本地号池"]
     assert m1.meta["summarized_by"] == "heyang_active_llm"
 
-    # 2. api.github.com 限流 (403) -> og: 页面元标签兜底 + 激活模型提炼
+    # 2. api.github.com 限流 (403) -> og: 页面元标签兜底 + 可选激活模型提炼
     def api_rate_limited(req: httpx.Request) -> httpx.Response:
         if req.url.host == "api.github.com":
             return httpx.Response(403, json={"message": "rate limit exceeded"})
@@ -258,9 +262,11 @@ def test_item05_github_enrich_og_fallback_and_active_llm(tmp_path):
         max_searches=10, max_fetches=10,
         transport=httpx.MockTransport(api_rate_limited), resolver=fake_resolver, llm_provider=ActiveLLM(),
     )
-    m2 = asyncio.run(enrich_link(ctx2, "https://github.com/demo/fallback"))
-    assert m2.ok and m2.meta["source"] == "og_fallback"
-    assert m2.meta["stars"] == 1200 and m2.meta["language"] == "TypeScript"
+    m2_raw = asyncio.run(enrich_link(ctx2, "https://github.com/demo/fallback"))
+    assert m2_raw.ok and m2_raw.meta["source"] == "og_fallback"
+    assert m2_raw.meta["stars"] == 1200 and m2_raw.meta["language"] == "TypeScript"
+    assert m2_raw.description == "Fallback repo description"
+    m2 = asyncio.run(_summarize_github_with_active_llm(ctx2, m2_raw))
     assert m2.meta["cn_summary"] == "轻量多模态自动化工作流引擎"
 
 
@@ -738,8 +744,9 @@ def test_v2_to_v3_smooth_migration_preserves_existing_data(tmp_path):
 
     db = Database(path, backup_dir=tmp_path / "backups")
     try:
-        assert db.user_version == LATEST_VERSION == 3
-        row = db.query_one("SELECT key, name, confidential FROM groups WHERE key='qq:100'")
-        assert row is not None and row["name"] == "老群" and row["confidential"] == 0
+        assert db.user_version == LATEST_VERSION == 4
+        row = db.query_one("SELECT key, name, confidential, export_safe FROM groups WHERE key='qq:100'")
+        assert row is not None and row["name"] == "老群" and row["confidential"] == 0 and row["export_safe"] == 0
+        assert {"extracted_links", "link_mentions", "message_media_map"} <= set(db.tables())
     finally:
         db.close()

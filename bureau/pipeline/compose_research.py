@@ -14,6 +14,7 @@ import json
 import logging
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from bureau.core.nlp import NLP_INSTANCE
 from bureau.core.textutil import URL_RE, desensitize, norm_url, truncate
@@ -21,6 +22,7 @@ from bureau.llm.base import parse_json_text
 from bureau.llm.prompts import render_prompt
 from bureau.llm.schemas import QUERIES_SCHEMA, QueriesOut
 from bureau.pipeline.b2 import research_api, research_secret_sections, scoped_secrets
+from bureau.pipeline.links import default_title
 from bureau.pipeline.models import Item, RunContext
 from bureau.pipeline.risk import is_illegal
 
@@ -185,6 +187,39 @@ async def run_research(rc: RunContext, provider: Any, ctx_holder: dict[str, Any]
     return stats
 
 
+_GENERIC_PLACEHOLDER_TITLES = frozenset({
+    "公众号文章", "微信文章", "链接", "[链接]", "卡片", "[卡片]",
+    "视频", "文档", "网页", "github", "x", "twitter", "网盘 分享",
+})
+
+
+def _is_placeholder_title(title: str, url: str, *kinds: str) -> bool:
+    """判断当前链接标题是否为 verify/default_title 生成的占位标题，避免遮挡 enrich_link 抓回的真标题。"""
+    t = (title or "").strip()
+    if not t:
+        return True
+    tl = t.lower()
+    if tl in _GENERIC_PLACEHOLDER_TITLES or t.endswith(" 分享") or t.startswith("X · @"):
+        return True
+    if tl.startswith(("http://", "https://")) or norm_url(t) == norm_url(url):
+        return True
+    for k in kinds:
+        if k and t == default_title(url, k):
+            return True
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        host_short = host.removeprefix("www.")
+        segs = [s for s in (parts.path or "").split("/") if s]
+        if host and tl in (host, host_short):
+            return True
+        if host and segs and tl in (f"{host}/{segs[0]}".lower(), f"{host_short}/{segs[0]}".lower()):
+            return True
+    except ValueError:
+        pass
+    return False
+
+
 async def run_enrich(rc: RunContext, ctx_holder: dict[str, Any], provider: Any = None) -> dict[str, Any]:
     # 涉密四闸隔离：涉密签约群（confidential=1）链接严禁外发增强或混入公开缓存
     links = [x for it in rc.items if not is_illegal(it) and not int(getattr(it, "confidential", 0)) for x in it.links]
@@ -233,9 +268,15 @@ async def run_enrich(rc: RunContext, ctx_holder: dict[str, Any], provider: Any =
             return
         stats["enriched"] += 1
         for x in group:
+            orig_kind = str(x.get("kind") or "")
             if getattr(meta, "kind", None):
                 x["kind"] = meta.kind
-            x["title"] = x.get("title") or (meta.title or "")
+            meta_title = str(getattr(meta, "title", None) or "").strip()
+            cur_title = str(x.get("title") or "").strip()
+            if meta_title and _is_placeholder_title(cur_title, x["url"], orig_kind, str(x.get("kind") or "")):
+                x["title"] = meta_title
+            elif not cur_title:
+                x["title"] = meta_title
             x["description"] = meta.description or ""
             x["meta"] = dict(meta.meta or {})
             code = getattr(meta, "code", None)

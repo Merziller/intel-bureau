@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any, Iterable
 
 from bureau.contracts import RawMessage
 from bureau.core.store.base import chunked, jdump, jload, placeholders
 from bureau.core.timeutil import ensure_aware, epoch, iso
+
+log = logging.getLogger("bureau.store.messages")
 
 
 def _decode_msg(row: dict[str, Any]) -> dict[str, Any]:
@@ -23,8 +26,16 @@ class MessageMixin:
     now_iso: Any
     tz: str
 
-    def insert_messages(self, msgs: Iterable[RawMessage], *, source: str = "collect") -> tuple[int, int]:
-        """批量入库，返回 (新增数, 重复跳过数)。缺失的群会先建一条占位记录；自动继承所属群的 confidential 密级。"""
+    def insert_messages(
+        self,
+        msgs: Iterable[RawMessage],
+        *,
+        source: str = "collect",
+        extract_links: bool = True,
+    ) -> tuple[int, int]:
+        """批量入库，返回 (新增数, 重复跳过数)。缺失的群会先建一条占位记录；自动继承所属群的 confidential 密级。
+        事务提交后对新入库的白名单非演示群消息触发 Layer 1 微批抽链（绝不拖慢或阻断主入库事务）。
+        """
         msgs = list(msgs)
         if not msgs:
             return 0, 0
@@ -32,6 +43,8 @@ class MessageMixin:
         inserted = 0
         touched: set[str] = set()
         group_conf: dict[str, int] = {}
+        group_wl_live: dict[str, bool] = {}
+        new_wl_msg_ids: list[int] = []
         with self.db.tx():
             for m in msgs:
                 key = m.group_key
@@ -40,8 +53,13 @@ class MessageMixin:
                         "INSERT OR IGNORE INTO groups(key, platform, native_id, name, created_at, updated_at) "
                         "VALUES(?,?,?,?,?,?)",
                         (key, m.platform.value, m.group_native_id, m.group_name or m.group_native_id, ts_now, ts_now))
-                    cval = int(self.db.scalar("SELECT confidential FROM groups WHERE key=?", (key,), 0) or 0)
+                    grow = self.db.query_one(
+                        "SELECT confidential, whitelisted, is_demo FROM groups WHERE key=?",
+                        (key,),
+                    ) or {}
+                    cval = int(grow.get("confidential") or 0)
                     group_conf[key] = cval
+                    group_wl_live[key] = bool(grow.get("whitelisted")) and not bool(grow.get("is_demo"))
                     touched.add(key)
                 sent = ensure_aware(m.sent_at, self.tz)
                 conf = group_conf.get(key, 0)
@@ -54,6 +72,20 @@ class MessageMixin:
                      jdump([a.model_dump(mode="json") for a in m.attachments]), int(m.is_self), source, conf, ts_now))
                 if cur.rowcount > 0:
                     inserted += cur.rowcount
+                    msg_id = int(cur.lastrowid) if cur.lastrowid else None
+                    if msg_id is not None and group_wl_live.get(key):
+                        new_wl_msg_ids.append(msg_id)
+                    if msg_id is not None and m.attachments:
+                        for att in m.attachments:
+                            extra = att.extra if isinstance(att.extra, dict) else {}
+                            sha = str(extra.get("media_sha") or extra.get("sha256") or "").strip().lower()
+                            if sha:
+                                self.db.execute(
+                                    "INSERT OR IGNORE INTO message_media_map("
+                                    "message_id, group_key, media_sha, file_name, media_type, confidential"
+                                    ") VALUES(?,?,?,?,?,?)",
+                                    (msg_id, key, sha, str(att.title or ""), str(att.kind or "file"), conf),
+                                )
                 elif any((a.extra or {}).get("fetch") for a in m.attachments):
                     # 已入库的旧消息（v1 采集器写的）没有附件取回信息：重新拉到带 extra.fetch 的版本时补写，其它字段不动
                     self.db.execute(
@@ -64,6 +96,13 @@ class MessageMixin:
                 last = self.db.query_one("SELECT sent_at FROM messages WHERE group_key=? ORDER BY ts DESC LIMIT 1", (key,))
                 if last:
                     self.db.execute("UPDATE groups SET last_message_at=? WHERE key=?", (last["sent_at"], key))
+        if extract_links and new_wl_msg_ids:
+            try:
+                from bureau.pipeline.link_vault import extract_links_for_message_ids
+
+                extract_links_for_message_ids(self, new_wl_msg_ids)
+            except Exception:  # noqa: BLE001 — 后置微批抽链失败绝不阻断入库
+                log.warning("消息入库后置抽链失败，已跳过以保护主入库", exc_info=True)
         return inserted, len(msgs) - inserted
 
     def messages_in_window(self, keys: list[str], start: datetime, end: datetime, *,

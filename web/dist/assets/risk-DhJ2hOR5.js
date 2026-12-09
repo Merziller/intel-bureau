@@ -1,0 +1,1 @@
+const a="⚠️ 风险提示：以上内容整理自群聊讨论与公开资料，仅供学习研究。涉及平台规则、账号与资金的操作可能违反服务条款或带来损失，是否采用请自行判断并承担责任。",e="违法高危",i=["合规风险","平台规则","账号风险","金钱风险","广告引流","版权风险","未核实",e],o=s=>s.includes(e),r=s=>!!s&&s.includes("风险提示：以上内容整理自群聊讨论与公开资料");function R(s){const t=n=>o(n)?-1:i.indexOf(n)+1||99;return[...new Set(s)].sort((n,c)=>t(n)-t(c))}export{a as R,i as a,r as h,o as i,R as s};

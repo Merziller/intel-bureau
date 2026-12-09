@@ -21,9 +21,15 @@ CONFIG_SRC = ROOT / "config"
 
 @pytest.fixture(scope="session", autouse=True)
 def _session_logging(tmp_path_factory: pytest.TempPathFactory):
+    old_data_dir = os.environ.get("BUREAU_DATA_DIR")
+    os.environ["BUREAU_DATA_DIR"] = str(tmp_path_factory.mktemp("session_data"))
     setup_logging(tmp_path_factory.mktemp("logs"))
     yield
     shutdown_logging()
+    if old_data_dir is None:
+        os.environ.pop("BUREAU_DATA_DIR", None)
+    else:
+        os.environ["BUREAU_DATA_DIR"] = old_data_dir
 
 
 @pytest.fixture(scope="session", autouse=True)

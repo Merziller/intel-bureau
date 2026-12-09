@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import html
 import math
 import re
 from datetime import datetime, tzinfo
@@ -33,7 +34,12 @@ _VIDEO = re.compile(r'<video key="([^"]*)"(?: name="([^"]*)")?[^>]*/>')
 _MEDIA = re.compile(r"\[Media(?:: [^\]]*)?\]")
 _AT = re.compile(r'<at user_id="[^"]*">([^<]*)</at>')
 _MDLINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
-_TAG = re.compile(r"</?[a-zA-Z_][\w:-]*(?:\s+[\w:-]+=\"[^\"]*\")*\s*/?>")
+_ANCHOR = re.compile(r"""<a\b[^>]*\bhref\s*=\s*(["'])(https?://[^"']+)\1[^>]*>(.*?)</a>""", re.I | re.S)
+_TAG_URL_ATTR = re.compile(
+    r"""\b(?:href|url|link|target_url|pc_url|android_url|ios_url)\s*=\s*(["'])(https?://[^"']+)\1""",
+    re.I,
+)
+_TAG = re.compile(r"""</?[a-zA-Z_][\w:-]*(?:\s+[\w:-]+=(?:"[^"]*"|'[^']*'))*\s*/?>""")
 _SIMPLE = {"[Sticker]": "[表情]", "[Video call]": "[视频会议]", "[System message]": "[系统消息]",
            "[Rich text message]": "[富文本]", "[Image]": "[图片]", "[File]": "[文件]", "[Video]": "[视频]",
            "[Folder]": "[文件夹]", "[Chat card]": "[群名片]", "[User card]": "[个人名片]", "[Location]": "[位置]"}
@@ -76,15 +82,45 @@ def normalize_content(msg_type: str, content: str) -> tuple[str, list[Attachment
     s = _VIDEO.sub(video, s)
     s = _MEDIA.sub("[视频]", s)
     s = _AT.sub(lambda m: f"@{m.group(1)}", s)
+    seen_link_urls: set[str] = set()
+
+    def _add_link_att(url: str, title: str | None = None) -> str:
+        u = html.unescape(url or "").strip()
+        if u and u not in seen_link_urls:
+            seen_link_urls.add(u)
+            atts.append(Attachment(kind="link", title=(title or "").strip() or None, url=u))
+        return u
+
     for m in _MDLINK.finditer(s):
-        atts.append(Attachment(kind="link", title=m.group(1), url=m.group(2)))
+        _add_link_att(m.group(2), m.group(1))
+
+    # 在 _TAG 剥离标签之前，先提取 <a href="...">label</a> 内的链接与标题
+    def _anchor(m: re.Match[str]) -> str:
+        href = _add_link_att(m.group(2), re.sub(r"<[^>]+>", "", m.group(3) or ""))
+        label = html.unescape(re.sub(r"<[^>]+>", "", m.group(3) or "")).strip()
+        if not href:
+            return label
+        if label and href not in label:
+            return f"{label} {href}"
+        return label or href
+
+    s = _ANCHOR.sub(_anchor, s)
     s = re.sub(r"\[Location: ([^\]]+)\]", r"[位置] \1", s)
     s = re.sub(r"\[(?:Chat|User) card: ([^\]]+)\]", r"[名片] \1", s)
     for en, cn in _SIMPLE.items():
         s = s.replace(en, cn)
     if msg_type in ("interactive", "merge_forward", "vote", "todo", "share_calendar_event", "calendar",
                     "general_calendar", "hongbao", "folder"):
-        s = _TAG.sub(" ", s)
+        def _strip_tag_keep_urls(m: re.Match[str]) -> str:
+            tag = m.group(0)
+            kept: list[str] = []
+            for um in _TAG_URL_ATTR.finditer(tag):
+                u = _add_link_att(um.group(2))
+                if u and u not in kept:
+                    kept.append(u)
+            return f" {' '.join(kept)} " if kept else " "
+
+        s = _TAG.sub(_strip_tag_keep_urls, s)
     s = re.sub(r"[ \t]{2,}", " ", s)
     s = re.sub(r"\n{3,}", "\n\n", s).strip()
     return _PREFIX.get(msg_type, "") + s, atts

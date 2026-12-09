@@ -9,10 +9,11 @@ import { WHITELIST } from './data/groups'
 import { ROUTES_A, err, type Route } from './routes'
 import { ROUTES_B } from './routes2'
 import { ROUTES_C } from './routes3'
+import { ROUTES_LINKS } from './routes_links'
 import { S } from './state'
 import { pick, rng } from './util'
 
-const ROUTES: Route[] = [...ROUTES_A, ...ROUTES_B, ...ROUTES_C]
+const ROUTES: Route[] = [...ROUTES_A, ...ROUTES_B, ...ROUTES_C, ...ROUTES_LINKS]
 const PREVIEWS = ['这个工作流我晚上试试', 'worktree 那个方法有人实测吗', '可灵新版运镜确实稳了', '求一个线稿上色的工作流', '短剧前三秒怎么剪', '多图融合点名法好用', '有人在招分镜师吗', '今天的风向标出了吗']
 
 let timersStarted = false

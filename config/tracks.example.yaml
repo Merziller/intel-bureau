@@ -1,0 +1,213 @@
+# 链接金库主题赛道、风控拦截词与高危群提示词模板（100% 开源通用默认词表）
+#
+# 如需自定义个人业务分类，请复制本文件为 config/tracks.yaml（已被 .gitignore 忽略）后自由编辑。
+# 程序优先加载 config/tracks.yaml，不存在时自动回退到本模板。
+
+tracks:
+  - id: ai_tools
+    name: AI 与效率工具
+    description: 大模型、Agent、工作流、提示词、自动化插件与效率工具
+    keywords:
+      - ai
+      - llm
+      - agent
+      - mcp
+      - prompt
+      - skill
+      - rag
+      - workflow
+      - comfyui
+      - ollama
+      - claude
+      - gemini
+      - codex
+      - cursor
+      - dify
+      - n8n
+      - 提示词
+      - 工作流
+      - 智能体
+      - 自动化
+      - 插件
+      - 效率工具
+      - 模型
+
+  - id: dev_opensource
+    name: 开发与开源项目
+    description: GitHub 开源仓库、开发框架、CLI、自托管服务与技术文档
+    keywords:
+      - github
+      - open source
+      - opensource
+      - sdk
+      - cli
+      - api
+      - docker
+      - python
+      - typescript
+      - vue
+      - react
+      - rust
+      - golang
+      - self-host
+      - 开源
+      - 源码
+      - 框架
+      - 脚手架
+      - 部署
+      - 自托管
+      - 脚本
+      - 编程
+
+  - id: design_creative
+    name: 设计与视听创作
+    description: UI 设计、插画绘画、3D 贴图、字体模板、音视频剪辑与创意素材
+    keywords:
+      - design
+      - figma
+      - blender
+      - lora
+      - flux
+      - midjourney
+      - stable diffusion
+      - font
+      - brush
+      - texture
+      - 设计
+      - 插画
+      - 绘画
+      - 手绘
+      - 分镜
+      - 漫画
+      - 视频
+      - 剪辑
+      - 配音
+      - 字体
+      - 笔刷
+      - 贴图
+      - 素材
+      - 模板
+
+  - id: content_growth
+    name: 内容创作与运营增长
+    description: 公众号排版、自媒体选题、数据分析、SEO 与内容运营方法论
+    keywords:
+      - seo
+      - growth
+      - content
+      - newsletter
+      - podcast
+      - 公众号
+      - 自媒体
+      - 图文
+      - 文案
+      - 排版
+      - 运营
+      - 增长
+      - 选题
+      - 复盘
+      - 专栏
+      - 播客
+      - 短视频
+
+  - id: knowledge_resources
+    name: 教程文档与资料合集
+    description: 电子书、课程讲义、论文数据集、白皮书、面试题库与资料合集
+    keywords:
+      - tutorial
+      - ebook
+      - dataset
+      - paper
+      - guide
+      - handbook
+      - template
+      - 教程
+      - 电子书
+      - 文档
+      - 手册
+      - 资料
+      - 合集
+      - 课程
+      - 指南
+      - 白皮书
+      - 论文
+      - 数据集
+      - 题库
+      - 笔记
+
+  - id: business_commerce
+    name: 商业产品与行业研究
+    description: 独立产品、SaaS、电商选品、出海调研、行业研报与商业案例
+    keywords:
+      - saas
+      - indie
+      - ecommerce
+      - product
+      - report
+      - market
+      - 独立开发
+      - 产品
+      - 电商
+      - 供应链
+      - 出海
+      - 跨境
+      - 行业报告
+      - 调研
+      - 商业
+      - 品牌
+
+# 违禁/破解/盗版风控词：命中即标记 risk_flag = "blocked"，默认阻断公开推荐与导出
+risk_keywords:
+  - 破解版
+  - 破解补丁
+  - 免激活
+  - 激活工具
+  - 注册机
+  - 算号器
+  - 学习版破解
+  - 盗版
+  - 盗卖
+  - 外挂
+  - 木马
+  - 后门
+  - 病毒样本
+  - 黑产
+  - 灰产
+  - 社工库
+  - 公民隐私
+  - 接码平台
+  - 代刷
+  - 刷单
+  - 洗钱
+  - 赌博
+  - 博彩
+  - 钓鱼站点
+  - 账号贩卖
+  - 翻墙节点贩卖
+  - 付费课搬运盗卖
+  - crack
+  - keygen
+  - nulled
+  - pirated
+
+# NDA 出口授权弹窗高危群名提示词：群名或别名命中时自动标记 high_risk_hint = true 供人工重点核查
+high_risk_group_keywords:
+  - VIP
+  - vip
+  - 付费
+  - 签约
+  - 训练营
+  - 内部
+  - 星球
+  - 私密
+  - 保密
+  - 机密
+  - NDA
+  - nda
+  - 会员
+  - 内训
+  - 核心群
+  - 高管
+  - 法务
+  - 财务
+  - 闭门
