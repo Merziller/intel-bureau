@@ -28,6 +28,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -51,6 +52,7 @@ DEFAULT_MAX_MB = 20
 _ID = re.compile(r"^[A-Za-z0-9_.:@=+/-]{1,300}$")
 _LARK_MSG = re.compile(r"^om_[A-Za-z0-9_-]{4,120}$")
 _LARK_KEY = re.compile(r"^[A-Za-z0-9_-]{4,200}$")
+log = logging.getLogger("bureau.media.fetch")
 
 
 class _Fail(Exception):
@@ -175,14 +177,31 @@ async def _local(spec: dict, max_bytes: int) -> tuple[bytes, str | None]:
     return await asyncio.to_thread(_read_file, p, max_bytes), p.name
 
 
-async def _url(url: str, max_bytes: int, transport, resolver, *, referer: str | None = None) -> bytes:
+def _netsafe_kwargs(app_cfg: dict | None, secrets: dict | None) -> dict[str, Any]:
+    """从配置与密钥中提取可选 netsafe 参数（未配置时不覆盖模块默认值）。"""
+    out: dict[str, Any] = {}
+    rcfg = _section(app_cfg or {}, "research")
+    rsec = _section(secrets or {}, "research")
+    if "allow_tun_fake_ip" in rcfg and isinstance(rcfg["allow_tun_fake_ip"], bool):
+        out["allow_tun_fake_ip"] = rcfg["allow_tun_fake_ip"]
+    if isinstance(rcfg.get("doh_endpoints"), list) and rcfg["doh_endpoints"]:
+        out["doh_endpoints"] = rcfg["doh_endpoints"]
+    proxy_url = str(rsec.get("proxy_url") or rcfg.get("proxy_url") or "").strip()
+    if proxy_url:
+        out["proxy_url"] = proxy_url
+    return out
+
+
+async def _url(url: str, max_bytes: int, transport, resolver, *, referer: str | None = None,
+               app_cfg: dict | None = None, secrets: dict | None = None) -> bytes:
     headers = {"Accept": "*/*"}
     if referer and referer.lower().startswith(("http://", "https://")):
         headers["Referer"] = referer
     try:
         resp = await safe_get(url, transport=transport, resolver=resolver, timeout=30.0, max_bytes=max_bytes,
-                              headers=headers, oversize="error")
+                              headers=headers, oversize="error", **_netsafe_kwargs(app_cfg, secrets))
     except UnsafeURLError as exc:
+        log.warning("媒体下载被 SSRF/安全规则拦截：%s", exc)
         raise _Fail(str(exc)) from None
     except FetchError as exc:
         raise _Fail(exc.message) from None
@@ -200,7 +219,8 @@ async def _wda_get(base: str, path: str, params: dict, transport, max_bytes: int
     """GET WDA 本地接口，返回 (状态码, content-type, 已解压的正文)。"""
     clean = {k: v for k, v in params.items() if v not in (None, "", 0)}
     try:
-        async with httpx.AsyncClient(transport=transport, timeout=timeout, trust_env=False) as client:
+        async with httpx.AsyncClient(transport=transport, timeout=timeout, trust_env=False,
+                                     follow_redirects=False) as client:
             async with client.stream("GET", f"{base}{path}", params=clean) as resp:
                 buf = bytearray()
                 async for chunk in resp.aiter_bytes():
@@ -330,7 +350,7 @@ async def _onebot(spec: dict, app_cfg: dict, secrets: dict, max_bytes: int, tran
             url = str(data.get("url") or "")
             if url.lower().startswith(("http://", "https://")):
                 try:
-                    return await _url(url, max_bytes, transport, resolver), name
+                    return await _url(url, max_bytes, transport, resolver, app_cfg=app_cfg, secrets=secrets), name
                 except _Fail as exc:
                     errors.append(str(exc))
     if spec.get("group_id") and spec.get("file_id") and action == "get_file":
@@ -339,7 +359,7 @@ async def _onebot(spec: dict, app_cfg: dict, secrets: dict, max_bytes: int, tran
                                      **({"busid": spec["busid"]} if spec.get("busid") else {}))
             url = str((data or {}).get("url") or "") if isinstance(data, dict) else ""
             if url.lower().startswith(("http://", "https://")):
-                return await _url(url, max_bytes, transport, resolver), name
+                return await _url(url, max_bytes, transport, resolver, app_cfg=app_cfg, secrets=secrets), name
             errors.append("get_group_file_url 没有返回下载链接")
         except OneBotError as exc:
             errors.append(exc.message)
@@ -354,7 +374,7 @@ async def _onebot(spec: dict, app_cfg: dict, secrets: dict, max_bytes: int, tran
     url = str(spec.get("url") or "")
     if url.lower().startswith(("http://", "https://")):
         try:
-            return await _url(url, max_bytes, transport, resolver), name
+            return await _url(url, max_bytes, transport, resolver, app_cfg=app_cfg, secrets=secrets), name
         except _Fail as exc:
             errors.append(str(exc))
     raise _Fail("；".join(dict.fromkeys(errors)) or "没有可用的取回方式")
@@ -435,7 +455,7 @@ async def fetch_media(app_cfg: dict, secrets: dict, platform: str, attachment: d
             data, name = await _local(spec, max_bytes)
         elif stype == "url":
             data, name = await _url(str(spec.get("url") or ""), max_bytes, transport, resolver,
-                                    referer=spec.get("referer")), None
+                                    referer=spec.get("referer"), app_cfg=app_cfg, secrets=secrets), None
         elif stype == "wda":
             data, name = await _wda(spec, app_cfg, max_bytes, transport)
         elif stype == "onebot":

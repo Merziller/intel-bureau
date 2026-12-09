@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request
 
 from bureau.api.deps import get_ctx, json_body
 from bureau.api.errors import ApiError
+from bureau.api.middleware import MIN_PASSWORD_LENGTH, has_proxy_headers, hash_password, is_loopback_peer
 from bureau.core.app import AppContext
 from bureau.core.constants import RISK_POLICIES
-from bureau.core.security import is_unchanged_secret, mask_secret
+from bureau.core.public_url import detect_lan_ip, detect_tailnet_ip, is_loopback_url
+from bureau.core.security import MASK, is_unchanged_secret, mask_secret, token_ok
+from bureau.integrations.netsafe import _valid_doh_endpoint
 from bureau.llm.base import LLMError, parse_json_text
 from bureau.llm.cli_detect import detect_all_clis
 from bureau.llm.factory import PROVIDERS, build_provider, llm_status, provider_schemas
@@ -20,22 +24,40 @@ from bureau.llm.openai_compat import PRESETS, fetch_openai_models
 from bureau.llm.prompts import PROMPT_NAMES, load_prompt, save_prompt, validate_prompt
 
 router = APIRouter(prefix="/api")
-SECTIONS = ("app", "llm", "pipeline", "interests", "privacy", "research", "media")
+SECTIONS = ("app", "llm", "pipeline", "interests", "privacy", "research", "media", "delivery", "remote")
 SECRET_KEYS = {"openai_compat": ("api_key",), "anthropic": ("api_key",)}
-# v2：联网研究的密钥（research.deepseek_api_key 留空时复用 llm.openai_compat.api_key）
-RESEARCH_SECRET_KEYS = ("deepseek_api_key", "github_token")
+# v2：联网研究及扩展连接器的密钥（绝不落明文到 settings.yaml）
+RESEARCH_SECRET_KEYS = ("deepseek_api_key", "github_token", "pan_access_token")
+REMOTE_SECRET_KEYS = ("access_password_hash", "share_signing_key", "confidential_key")
 # 出现在 settings.yaml 里就算泄露的键名（真正的密钥只能走上面的 SECRET_KEYS 进 secrets.yaml）
-SECRET_LIKE = {"api_key", "apikey", "key", "secret", "secret_key", "token", "access_token", "password", "passwd",
-               "auth_code", "authorization"}
+SECRET_LIKE = {
+    "api_key", "apikey", "key", "secret", "secret_key", "token", "access_token", "password", "passwd",
+    "auth_code", "authorization",
+    "pan_access_token", "access_password", "access_password_hash", "share_signing_key", "confidential_key",
+}
+_VALID_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+_REMOTE_MODES = ("local_only", "lan", "tailnet", "public_tunnel")
+
+
+def _url_has_credentials(value: Any) -> bool:
+    if not isinstance(value, str) or "://" not in value:
+        return False
+    try:
+        parts = urlsplit(value.strip())
+    except ValueError:
+        return False
+    return bool(parts.username or parts.password or "@" in (parts.netloc or ""))
 
 
 def _find_secret_like(tree: Any, path: str = "") -> str | None:
-    """在补丁里找疑似密钥的键（值非空且不是掩码），返回其路径。"""
+    """在补丁里找疑似密钥的键或含账号密码的 URL（值非空且不是掩码），返回其路径。"""
     if not isinstance(tree, dict):
         return None
     for k, v in tree.items():
         p = f"{path}.{k}" if path else str(k)
         if str(k).lower() in SECRET_LIKE and v not in (None, "") and not is_unchanged_secret(v):
+            return p
+        if isinstance(v, str) and v.strip() and not is_unchanged_secret(v) and _url_has_credentials(v):
             return p
         found = _find_secret_like(v, p)
         if found:
@@ -56,12 +78,38 @@ def settings_view(ctx: AppContext) -> dict[str, Any]:
     rsec = ctx.config.secret("research", {}) or {}
     for k in RESEARCH_SECRET_KEYS:
         research[k] = mask_secret(rsec.get(k))
+    if rsec.get("proxy_url"):
+        research["proxy_url"] = mask_secret(rsec.get("proxy_url"))
+    out["delivery"] = ctx.delivery_config()
+    rem = ctx.remote_config()
+    rem_sec = ctx.config.secret("remote", {}) or {}
+    has_pw = ctx.has_remote_password()
+    rem["has_password"] = has_pw
+    rem["access_password"] = MASK if has_pw else ""
+    rem["share_signing_key"] = mask_secret(rem_sec.get("share_signing_key"))
+    rem["confidential_key"] = mask_secret(rem_sec.get("confidential_key"))
+    out["remote"] = rem
     out["llm_providers"] = provider_schemas()
     out["llm_status"] = llm_status(ctx)
     return out
 
 
-def apply_settings(ctx: AppContext, patch: dict[str, Any]) -> None:
+def _is_non_local_admin_request(request: Request, ctx: AppContext) -> bool:
+    """判断设置变更请求是否来自远程/反代/非回环或仅凭远程口令 Cookie 登录（无本机 X-Bureau-Token）。"""
+    client_host = request.client.host if request.client else None
+    if has_proxy_headers(request.headers) or not is_loopback_peer(client_host):
+        return True
+    host_hdr = (request.headers.get("host") or "").strip()
+    if host_hdr and not is_loopback_url(f"http://{host_hdr}"):
+        return True
+    provided_tok = (request.headers.get("x-bureau-token") or "").strip()
+    accepted = ctx.config.accepted_tokens() if hasattr(ctx.config, "accepted_tokens") else [ctx.config.token]
+    if not provided_tok or not any(token_ok(provided_tok, exp) for exp in accepted):
+        return True
+    return False
+
+
+def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bool = False) -> None:
     unknown = [k for k in patch if k not in SECTIONS]
     if unknown:
         raise ApiError(400, "unknown_section", f"不能修改：{'、'.join(unknown)}", f"可修改的部分：{'、'.join(SECTIONS)}")
@@ -102,17 +150,138 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any]) -> None:
                 deletes.append(f"research.{k}")
             elif not is_unchanged_secret(v):
                 research_secrets[k] = str(v).strip()
+    if "proxy_url" in research:
+        raw_proxy = research["proxy_url"]
+        if raw_proxy is None or (isinstance(raw_proxy, str) and not raw_proxy.strip()):
+            research["proxy_url"] = ""
+            deletes.append("research.proxy_url")
+        elif is_unchanged_secret(raw_proxy):
+            research.pop("proxy_url", None)
+        else:
+            if not isinstance(raw_proxy, str):
+                raise ApiError(400, "invalid_settings", "research.proxy_url 必须是字符串")
+            p_str = raw_proxy.strip()
+            try:
+                p_parts = urlsplit(p_str)
+            except ValueError:
+                raise ApiError(400, "invalid_settings", "research.proxy_url 格式不正确") from None
+            if (p_parts.scheme or "").lower() not in _VALID_PROXY_SCHEMES or not p_parts.hostname:
+                raise ApiError(400, "invalid_settings", "research.proxy_url 必须使用 http / https / socks5 / socks5h 协议")
+            if _url_has_credentials(p_str):
+                # 含账密代理地址仅落 secrets.yaml，绝不落明文到 settings.yaml
+                research_secrets["proxy_url"] = p_str
+                research["proxy_url"] = ""
+            else:
+                deletes.append("research.proxy_url")
+                research["proxy_url"] = p_str
+
+    remote = patch.get("remote") or {}
+    remote_secrets: dict[str, Any] = {}
+    remote.pop("has_password", None)  # 只读展示字段，回传时忽略
+    if remote_request:
+        if remote.get("allow_confidential_remote") is True:
+            raise ApiError(
+                403,
+                "REMOTE_CONFIDENTIAL_FORBIDDEN",
+                "禁止通过远程连接开启涉密内参远程访问开关",
+                "涉密开关仅限在本机直连工作台或 config/settings.yaml 中修改",
+            )
+        if "confidential_key" in remote and not is_unchanged_secret(remote["confidential_key"]):
+            raise ApiError(
+                403,
+                "REMOTE_CONFIDENTIAL_FORBIDDEN",
+                "禁止通过远程连接修改或清空独立涉密密钥",
+                "涉密密钥仅限本机维护，严禁通过远程会话覆写",
+            )
+        if ("access_password" in remote and remote["access_password"] is None) or (
+            "access_password_hash" in remote and remote["access_password_hash"] is None
+        ):
+            raise ApiError(
+                403,
+                "REMOTE_SECURITY_DOWNGRADE_FORBIDDEN",
+                "禁止通过远程连接清除工作台访问口令",
+                "如需清除访问口令，请回到本机直连操作",
+            )
+        if "mode" in remote and str(remote["mode"]).strip().lower() == "local_only" and ctx.remote_mode() != "local_only":
+            if not ctx.has_remote_password():
+                raise ApiError(
+                    403,
+                    "REMOTE_SECURITY_DOWNGRADE_FORBIDDEN",
+                    "禁止通过远程连接降级为免密模式",
+                    "请在本机直连工作台操作",
+                )
+    if "access_password" in remote:
+        pw_val = remote.pop("access_password")
+        if pw_val is None:
+            deletes.append("remote.access_password_hash")
+        elif not is_unchanged_secret(pw_val):
+            if not isinstance(pw_val, str) or len(pw_val) < MIN_PASSWORD_LENGTH or not pw_val.strip():
+                raise ApiError(
+                    400,
+                    "weak_password",
+                    f"远程访问口令长度不得少于 {MIN_PASSWORD_LENGTH} 位",
+                    "请设置至少 10 位包含字母与数字的强口令",
+                )
+            remote_secrets["access_password_hash"] = hash_password(pw_val)
+    for k in REMOTE_SECRET_KEYS:
+        if k in remote:
+            v = remote.pop(k)
+            if v is None:
+                deletes.append(f"remote.{k}")
+            elif not is_unchanged_secret(v):
+                sval = str(v).strip()
+                if k == "access_password_hash":
+                    if not (sval.startswith("pbkdf2_sha256$") and sval.count("$") == 3):
+                        raise ApiError(
+                            400,
+                            "invalid_password_hash",
+                            "access_password_hash 格式不合法",
+                            "请通过 remote.access_password 字段提交口令",
+                        )
+                elif k in ("confidential_key", "share_signing_key") and len(sval) < 16:
+                    raise ApiError(
+                        400,
+                        "weak_secret_key",
+                        f"remote.{k} 长度不得少于 16 位",
+                        "请留空由系统自动生成高熵随机密钥，或提供至少 16 位的高熵密钥",
+                    )
+                remote_secrets[k] = sval
+
     _validate_v2(patch)
     leaked = _find_secret_like(patch)
     if leaked:
-        raise ApiError(400, "secret_in_settings", f"「{leaked}」看起来是密钥，不能写进 settings.yaml",
+        raise ApiError(400, "secret_in_settings", f"「{leaked}」看起来是密钥或含凭据地址，不能写进 settings.yaml",
                        "密钥请在对应的配置表单里填写，工作台会把它单独存进 secrets.yaml")
     priv = patch.get("privacy") or {}
     if "retention_days" in priv and (not isinstance(priv["retention_days"], int) or priv["retention_days"] < 1):
         raise ApiError(400, "invalid_retention", "retention_days 必须是正整数")
+
+    eff_remote_mode = str(remote.get("mode") if "mode" in remote else ctx.remote_mode()).strip().lower()
+    eff_pub_base = str(remote.get("public_base_url") if "public_base_url" in remote else ctx.config.get("remote.public_base_url", "") or "").strip()
+    if eff_remote_mode != "local_only" and eff_pub_base and is_loopback_url(eff_pub_base):
+        raise ApiError(
+            400,
+            "invalid_settings",
+            "远程访问地址不能填写 127.0.0.1 或 localhost 本机回环地址",
+            "请填写局域网 IP、Tailscale 地址或公网域名地址",
+        )
+    will_have_password = (
+        "access_password_hash" in remote_secrets
+        or (ctx.has_remote_password() and "remote.access_password_hash" not in deletes)
+    )
+    if eff_remote_mode != "local_only" and not will_have_password:
+        raise ApiError(
+            400,
+            "remote_password_required",
+            "开启远程访问前必须设置至少 10 位的访问口令",
+            "请先填写 ≥10 位访问口令（remote.access_password）后再切换远程模式",
+        )
+
     app_p = patch.get("app") or {}
     if "host" in app_p and app_p["host"] not in ("127.0.0.1", "localhost"):
-        raise ApiError(400, "invalid_host", "服务只允许监听本机（127.0.0.1）")
+        if eff_remote_mode == "local_only" or not will_have_password:
+            raise ApiError(400, "invalid_host", "服务只允许监听本机（127.0.0.1）",
+                           "如需监听非回环地址，请先开启远程模式并设置 ≥10 位访问口令")
     if "fx_level" in app_p and app_p["fx_level"] not in ("high", "medium", "low", "off"):
         raise ApiError(400, "invalid_fx", "fx_level 只能是 high / medium / low / off")
     # 全部校验通过后再落盘，避免校验失败时密钥已经写进去
@@ -122,7 +291,13 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any]) -> None:
         ctx.config.update_secrets({"llm": secrets_patch})
     if research_secrets:
         ctx.config.update_secrets({"research": research_secrets})
+    if remote_secrets:
+        ctx.config.update_secrets({"remote": remote_secrets})
     ctx.config.update_settings({k: v for k, v in patch.items() if v})
+    if eff_remote_mode != "local_only":
+        ctx.ensure_share_signing_key()
+        ctx.ensure_confidential_key()
+    ctx.sync_netsafe_config()
 
 
 def _num(sec: str, key: str, v: Any, lo: float, hi: float, *, integer: bool = True) -> None:
@@ -158,6 +333,12 @@ def _validate_v2(patch: dict[str, Any]) -> None:
     for key, lo, hi in (("max_searches", 0, 500), ("max_fetches", 0, 500), ("per_article_queries", 1, 3)):
         if key in research:
             _num("research", key, research[key], lo, hi)
+    if "allow_tun_fake_ip" in research and not isinstance(research["allow_tun_fake_ip"], bool):
+        raise ApiError(400, "invalid_settings", "research.allow_tun_fake_ip 必须是 true / false")
+    if "doh_endpoints" in research:
+        eps = research["doh_endpoints"]
+        if not isinstance(eps, list) or not all(isinstance(x, str) and _valid_doh_endpoint(x) for x in eps):
+            raise ApiError(400, "invalid_settings", "research.doh_endpoints 必须是公网 IP 字面量 https:// DoH 地址列表")
     media = patch.get("media") or {}
     if "ocr" in media and media["ocr"] not in ("windows", "llm", "off"):
         raise ApiError(400, "invalid_settings", "media.ocr 只能是 windows / llm / off")
@@ -169,6 +350,45 @@ def _validate_v2(patch: dict[str, Any]) -> None:
             v = (patch.get(sec) or {}).get(key)
             if v is not None and not isinstance(v, bool):
                 raise ApiError(400, "invalid_settings", f"{sec}.{key} 必须是 true / false")
+    delivery = patch.get("delivery") or {}
+    if "hide_loopback_links" in delivery and not isinstance(delivery["hide_loopback_links"], bool):
+        raise ApiError(400, "invalid_settings", "delivery.hide_loopback_links 必须是 true / false")
+    if "feishu_doc_fallback" in delivery and delivery["feishu_doc_fallback"] not in ("single", "none"):
+        raise ApiError(400, "invalid_settings", "delivery.feishu_doc_fallback 只能是 single / none")
+    if "qq_style" in delivery and delivery["qq_style"] not in ("image_brief", "html_file", "compact_text"):
+        raise ApiError(400, "invalid_settings", "delivery.qq_style 只能是 image_brief / html_file / compact_text")
+    if "embed_top_netdisk" in delivery:
+        _num("delivery", "embed_top_netdisk", delivery["embed_top_netdisk"], 0, 30)
+    if "mobile_html" in delivery:
+        mh = delivery["mobile_html"]
+        if not isinstance(mh, dict):
+            raise ApiError(400, "invalid_settings", "delivery.mobile_html 必须是对象")
+        if "enabled" in mh and not isinstance(mh["enabled"], bool):
+            raise ApiError(400, "invalid_settings", "delivery.mobile_html.enabled 必须是 true / false")
+        if "max_size_kb" in mh:
+            _num("delivery.mobile_html", "max_size_kb", mh["max_size_kb"], 128, 10240)
+    remote = patch.get("remote") or {}
+    if "mode" in remote and remote["mode"] not in _REMOTE_MODES:
+        raise ApiError(400, "invalid_settings", f"remote.mode 只能是 {' / '.join(_REMOTE_MODES)}")
+    if "public_base_url" in remote:
+        pub = remote["public_base_url"]
+        if not isinstance(pub, str):
+            raise ApiError(400, "invalid_settings", "remote.public_base_url 必须是字符串")
+        pub_s = pub.strip()
+        if pub_s:
+            try:
+                p_parts = urlsplit(pub_s)
+            except ValueError:
+                raise ApiError(400, "invalid_settings", "remote.public_base_url 格式不正确") from None
+            if (p_parts.scheme or "").lower() not in ("http", "https") or not p_parts.hostname:
+                raise ApiError(400, "invalid_settings", "remote.public_base_url 必须是合法的 http:// 或 https:// 地址")
+            remote["public_base_url"] = pub_s.rstrip("/")
+        else:
+            remote["public_base_url"] = ""
+    if "share_link_ttl_hours" in remote:
+        _num("remote", "share_link_ttl_hours", remote["share_link_ttl_hours"], 0, 720)
+    if "allow_confidential_remote" in remote and not isinstance(remote["allow_confidential_remote"], bool):
+        raise ApiError(400, "invalid_settings", "remote.allow_confidential_remote 必须是 true / false")
 
 
 @router.get("/settings")
@@ -178,10 +398,26 @@ def get_settings(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.put("/settings")
 async def put_settings(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    apply_settings(ctx, await json_body(request))
+    apply_settings(ctx, await json_body(request), remote_request=_is_non_local_admin_request(request, ctx))
     ctx.overview_cache.clear()
     ctx.bus.publish("overview.dirty", {})
     return settings_view(ctx)
+
+
+@router.get("/config/remote/detect-network")
+def detect_remote_network(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """探测本机物理局域网 IP 与 Tailscale 地址，供前端远程配置一键填充。"""
+    lan_ip = detect_lan_ip()
+    tailnet_ip = detect_tailnet_ip()
+    port = ctx.port
+    return {
+        "ok": True,
+        "lan_ip": lan_ip,
+        "tailnet_ip": tailnet_ip,
+        "port": port,
+        "lan_url": f"http://{lan_ip}:{port}" if lan_ip else None,
+        "tailnet_url": f"http://{tailnet_ip}:{port}" if tailnet_ip else None,
+    }
 
 
 @router.get("/config/llm/detect-cli")

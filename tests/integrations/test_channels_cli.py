@@ -34,7 +34,8 @@ def test_app_success_args_relative_path_and_key(tmp_path):
     assert len(key) <= 50 and key.startswith("ib-")
     cwd = Path(call["cwd"])
     assert cwd.parent == tmp_path / "tmp" and not cwd.exists()           # 在 data/tmp 下建临时目录，用完删除
-    assert "今日风向" in call["files"]["report.md"] and "r-20261028" in call["files"]["report.md"]
+    md_out = call["files"]["report.md"]
+    assert "今日风向" in md_out and "127.0.0.1" not in md_out and "完整归档已保存至本机工作台" in md_out
 
 
 def test_app_group_target_and_validation(tmp_path):
@@ -59,11 +60,18 @@ def test_app_network_failure_retries(tmp_path):
 
 def test_app_splits_long_report_with_distinct_keys(tmp_path):
     ch, fake = app(tmp_path, [(("im",), SEND_OK)])
-    res = run(ch.send(make_report(summary_md=LONG_MD)))
-    assert res.ok and res.parts == len(fake.calls) > 1
+    r1 = make_report(report_id="r-long-1", summary_md=LONG_MD)
+    res1 = run(ch.send(r1))
+    assert res1.ok and res1.parts == len(fake.calls) == 1
+    # 同一报告重复发送命中幂等账本，不再调 CLI
+    again = run(ch.send(r1))
+    assert again.ok and len(fake.calls) == 1
+    # 不同报告使用不同幂等键，且超长输入始终控在 PART_BYTES 以内、零回环死链
+    res2 = run(ch.send(make_report(report_id="r-long-2", summary_md=LONG_MD)))
+    assert res2.ok and len(fake.calls) == 2
     keys = [c["args"][c["args"].index("--idempotency-key") + 1] for c in fake.calls]
-    assert len(set(keys)) == len(keys)
-    assert all(len(c["files"]["report.md"].encode("utf-8")) <= 20000 + 20 for c in fake.calls)
+    assert len(set(keys)) == 2
+    assert all(len(c["files"]["report.md"].encode("utf-8")) <= 20000 and "127.0.0.1" not in c["files"]["report.md"] for c in fake.calls)
 
 
 def doc(tmp_path, routes, settings=None):

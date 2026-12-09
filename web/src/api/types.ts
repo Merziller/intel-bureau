@@ -154,12 +154,67 @@ export type ConstellationLink = OverviewDTO['constellation']['links'][number]
 export type KeywordTrend = StatsDTO['keywords'][number]['trend']
 
 /** 错误统一格式 */
-export interface ApiErrorBody { error: { code: string; message: string; hint?: string } }
+export interface ApiErrorBody { error: { code: string; message: string; hint?: string; retry_after?: number } }
 /** 列表分页 */
 export interface Paged<T> { items: T[]; total: number }
 export interface OkDTO { ok: true }
 
-export interface SessionDTO { token: string; version: string; mode: 'live' | 'demo' }
+export type FeishuDocFallback = 'single' | 'none'
+export type QqStyle = 'image_brief' | 'html_file' | 'compact_text'
+export type RemoteMode = 'local_only' | 'lan' | 'tailnet' | 'public_tunnel'
+
+export interface DeliveryMobileHtmlSettings {
+  enabled: boolean
+  max_size_kb?: number
+}
+
+export interface DeliverySettings {
+  hide_loopback_links: boolean
+  feishu_doc_fallback: FeishuDocFallback
+  mobile_html: DeliveryMobileHtmlSettings
+  qq_style: QqStyle
+  embed_top_netdisk: number
+}
+
+export interface RemoteSettings {
+  mode: RemoteMode
+  public_base_url: string
+  share_link_ttl_hours: number
+  allow_confidential_remote?: boolean
+  has_password?: boolean
+  access_password?: string | null
+  share_signing_key?: string
+  confidential_key?: string
+}
+
+export interface RemoteDetectResult {
+  ok: boolean
+  lan_ip: string | null
+  tailnet_ip: string | null
+  port: number
+  lan_url: string | null
+  tailnet_url: string | null
+}
+
+export interface AuthLoginBody {
+  password: string
+}
+
+export interface AuthLoginResult {
+  ok: boolean
+  authenticated: boolean
+  expires_in?: number
+}
+
+export interface SessionDTO {
+  ok?: boolean
+  token?: string
+  version: string
+  mode: 'live' | 'demo'
+  auth_required?: boolean
+  authenticated?: boolean
+  remote_mode?: RemoteMode
+}
 export interface HealthDTO { ok: boolean; version: string }
 
 export interface PlatformUpdate { enabled?: boolean; adapter?: string; config?: Record<string, unknown> }
@@ -205,8 +260,9 @@ export interface LlmModelsResult { ok: boolean; base_url: string; endpoint: stri
 /** GET /api/settings：各节内部结构由后端决定，前端按 settingsPaths.ts 读写 */
 export interface SettingsDTO { app: Record<string, unknown>; llm: Record<string, unknown>;
   pipeline: Record<string, unknown>; interests: Record<string, unknown>; privacy: Record<string, unknown>;
+  delivery?: Partial<DeliverySettings>; remote?: Partial<RemoteSettings>;
   llm_providers: LlmProviderDTO[]; llm_status?: LlmStatusDTO; [section: string]: unknown }
-export type SettingsPatch = Partial<Record<'app' | 'llm' | 'pipeline' | 'interests' | 'privacy' | 'sources' | 'research' | 'media',
+export type SettingsPatch = Partial<Record<'app' | 'llm' | 'pipeline' | 'interests' | 'privacy' | 'sources' | 'research' | 'media' | 'delivery' | 'remote',
   Record<string, unknown>>>
 export interface LlmTestResult { ok: boolean; provider: string; model: string; latency_ms: number; detail: string }
 export type PromptName = 'extract' | 'compose' | 'merge' | 'extract_v2' | 'article' | 'digest' | 'research_queries'

@@ -15,6 +15,7 @@ from bureau.core.constants import STAGE_AGENT, STAGE_LABELS, STAGES
 from bureau.core.dto import TOTALS_DEFAULT, run_dto
 from bureau.core.logging import RunLogger
 from bureau.core.timeutil import iso
+from bureau.integrations.netsafe import reset_block_listener, set_block_listener
 from bureau.pipeline import STAGE_FUNCS
 from bureau.pipeline.models import RunContext, StopPipeline
 from bureau.pipeline.window import compute_window
@@ -199,6 +200,17 @@ class PipelineRunner:
         rc.log.info("RUNNER", f"开始运行（{mode}{'，仅预览' if rc.dry_run else ''}）：窗口 {iso(rc.start, rc.tz)} ~ {iso(rc.end, rc.tz)}")
         stopped: str | None = None
         idx = 0
+        blocked_count = 0
+
+        def _on_netsafe_block(url_label: str, reason: str) -> None:
+            nonlocal blocked_count
+            blocked_count += 1
+            if blocked_count <= 50:
+                rc.log.warn("NETSAFE", f"SSRF/安全拦截 [{url_label}]：{reason}")
+            elif blocked_count == 51:
+                rc.log.warn("NETSAFE", "本轮安全拦截已超过 50 次，后续拦截详见系统日志")
+
+        block_tok = set_block_listener(_on_netsafe_block)
         try:
             for idx, name in enumerate(STAGES):
                 if self._cancel_flag:
@@ -228,6 +240,7 @@ class PipelineRunner:
             status, error = "failed", f"运行出错：{exc}"
             log.exception("运行 %s 出错", rc.run_id)
         finally:
+            reset_block_listener(block_tok)
             store.update_run(rc.run_id, status=status, error=error, finished_at=store.now_iso(),
                              totals=self._totals(rc))
             dto = run_dto(store.get_run(rc.run_id))  # type: ignore[arg-type]

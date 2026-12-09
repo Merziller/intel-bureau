@@ -20,6 +20,13 @@ from typing import Any
 
 from bureau.channels.base import Channel, split_text
 from bureau.contracts import ConfigField, DeliveryResult, ReportPayload
+from bureau.core.channel_service import (
+    CONFIDENTIAL_BLOCK_MSG,
+    delivery_cfg,
+    is_confidential_report,
+    resolve_channel_urls,
+    sanitize_no_loopback,
+)
 from bureau.integrations.push_common import (DeliveryPlan, PartOutcome, SendError, deliver_parts, http_status_error,
                                              post_json, report_markdown)
 
@@ -76,13 +83,15 @@ class FeishuWebhookChannel(Channel):
                        "template": str(self.ctx.settings.get("header_color") or "blue")},
             "body": {"elements": [{"tag": "markdown", "content": md}]}}}
 
-    def _payload(self, title: str, md: str) -> dict[str, Any]:
-        body = self._card(title, md)
+    def _sign_body(self, body: dict[str, Any]) -> dict[str, Any]:
         secret = str(self.ctx.secrets.get("sign_secret") or "").strip()
         if secret:
             ts = int(time.time())
-            body = {"timestamp": str(ts), "sign": gen_sign(ts, secret), **body}
-        return body
+            return {"timestamp": str(ts), "sign": gen_sign(ts, secret), **body}
+        return dict(body)
+
+    def _payload(self, title: str, md: str) -> dict[str, Any]:
+        return self._sign_body(self._card(title, md))
 
     def _split(self, title: str, md: str) -> list[str]:
         budget = CARD_MD_BYTES
@@ -93,14 +102,93 @@ class FeishuWebhookChannel(Channel):
                 return parts
             budget = int(budget * 0.8)
 
+    @staticmethod
+    def _clean_card_tree(node: Any, *, hide_loopback: bool) -> Any:
+        if not hide_loopback:
+            return node
+        if isinstance(node, str):
+            return sanitize_no_loopback(node, hide_loopback=True)
+        if isinstance(node, list):
+            return [FeishuWebhookChannel._clean_card_tree(x, hide_loopback=True) for x in node]
+        if isinstance(node, dict):
+            return {k: FeishuWebhookChannel._clean_card_tree(v, hide_loopback=True) for k, v in node.items()}
+        return node
+
+    def _wrap_card(self, card_obj: dict[str, Any], *, hide_loopback: bool) -> dict[str, Any]:
+        if card_obj.get("msg_type") == "interactive" and isinstance(card_obj.get("card"), dict):
+            envelope = dict(card_obj)
+            card = dict(envelope["card"])
+        else:
+            card = dict(card_obj)
+            envelope = {"msg_type": "interactive", "card": card}
+        header = card.get("header")
+        color = str(self.ctx.settings.get("header_color") or "").strip()
+        if isinstance(header, dict) and color:
+            header = dict(header)
+            header["template"] = color
+            card["header"] = header
+        envelope["card"] = card
+        return self._clean_card_tree(envelope, hide_loopback=hide_loopback)
+
+    def _build_mobile_envelope(self, report: ReportPayload, urls: dict[str, str | None], *,
+                               max_netdisk: int, hide_loopback: bool) -> dict[str, Any] | None:
+        try:
+            from bureau.pipeline.mobile_digest import render_feishu_card
+        except ImportError:
+            return None
+        for nd, lnk in ((max_netdisk, 8), (min(5, max_netdisk), 4)):
+            card_obj = render_feishu_card(
+                report,
+                doc_url=urls["doc_url"],
+                wiki_url=urls["wiki_url"],
+                remote_url=urls["remote_url"],
+                max_netdisk=nd,
+                max_links=lnk,
+            )
+            if not isinstance(card_obj, dict):
+                continue
+            envelope = self._wrap_card(card_obj, hide_loopback=hide_loopback)
+            encoded = json.dumps(self._sign_body(envelope), ensure_ascii=False).encode("utf-8")
+            if len(encoded) <= MAX_BODY_BYTES - 200:
+                return envelope
+        return None
 
     async def send(self, report: ReportPayload) -> DeliveryResult:
+        if is_confidential_report(report):
+            return self.result(False, CONFIDENTIAL_BLOCK_MSG)
         errors = self.validate()
         if errors:
             return self.result(False, "；".join(errors))
         url = str(self.ctx.secrets["webhook_url"]).strip()
         secret = str(self.ctx.secrets.get("sign_secret") or "").strip()
-        md = report_markdown(report)
+        urls = resolve_channel_urls(self.ctx, report)
+        hide_loopback = bool(delivery_cfg(self.ctx, "hide_loopback_links", True))
+        max_netdisk = max(1, min(30, int(delivery_cfg(self.ctx, "embed_top_netdisk", 10) or 10)))
+
+        envelope = self._build_mobile_envelope(report, urls, max_netdisk=max_netdisk, hide_loopback=hide_loopback)
+        if envelope is not None:
+            parts = [json.dumps(envelope, ensure_ascii=False, sort_keys=True)]
+
+            async def send_card(_i: int, _raw: str) -> PartOutcome:
+                status, data = await post_json(url, self._sign_body(envelope), transport=self.transport,
+                                               secrets=(url, secret), service="飞书")
+                code = data.get("code") if isinstance(data, dict) else None
+                if code is None and isinstance(data, dict):
+                    code = data.get("StatusCode")
+                if status >= 400 and code is None:
+                    raise http_status_error(status, "飞书")
+                if code == 0:
+                    return PartOutcome()
+                msg, retry = _ERRORS.get(code, (None, False))
+                raw = str((data or {}).get("msg") or "")[:120] if isinstance(data, dict) else ""
+                raise SendError(f"飞书返回错误 {code}：{msg or raw or '未知原因'}", retryable=retry, code=code)
+
+            return await deliver_parts(DeliveryPlan(self, report, parts, unit="张卡片", interval=self.part_interval),
+                                       send_card)
+
+        md = sanitize_no_loopback(report_markdown(report), hide_loopback=hide_loopback)
+        if urls["best_url"] and urls["best_url"] not in md:
+            md = md.rstrip() + f"\n\n👉 [查看今日风向标]({urls['best_url']})"
         parts = self._split(report.title, md)
         total = len(parts)
 

@@ -14,14 +14,82 @@ from __future__ import annotations
 
 import re
 
-from bureau.channels.base import Channel, split_text
+from bureau.channels.base import Channel
 from bureau.contracts import ConfigField, DeliveryResult, ReportPayload
+from bureau.core.channel_service import (
+    CONFIDENTIAL_BLOCK_MSG,
+    delivery_cfg,
+    is_confidential_report,
+    resolve_channel_urls,
+    sanitize_no_loopback,
+)
 from bureau.integrations.push_common import (DeliveryPlan, PartOutcome, SendError, deliver_parts, http_status_error,
                                              post_json, report_markdown)
 
 SC3_RE = re.compile(r"^sctp(\d+)t")
 TITLE_MAX = 32
-DESP_BYTES = 30000
+DESP_BYTES = 12000
+
+
+def expand_sc3_newlines(md: str) -> str:
+    """Server酱³ 需要双换行才换行，但绝不破坏 ``` / ~~~ 代码块内部换行。"""
+    lines = (md or "").split("\n")
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    in_code = False
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if not in_code:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                in_code = True
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                out.append(line)
+                continue
+        else:
+            out.append(line)
+            if fence_char and re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
+                in_code = False
+                fence_char = None
+                fence_len = 0
+                if i + 1 < len(lines) and lines[i + 1] != "":
+                    out.append("")
+            continue
+        out.append(line)
+        if line != "" and i + 1 < len(lines) and lines[i + 1] != "":
+            out.append("")
+    return "\n".join(out)
+
+
+def _trim_utf8_lines(md: str, max_bytes: int) -> str:
+    if len(md.encode("utf-8")) <= max_bytes:
+        return md
+    out: list[str] = []
+    used = 0
+    fence_char: str | None = None
+    fence_len = 0
+    reserve = 16
+    for line in md.split("\n"):
+        b = len((line + "\n").encode("utf-8"))
+        if used + b > max_bytes - reserve:
+            break
+        out.append(line)
+        used += b
+        s = line.lstrip()
+        if fence_char is None:
+            m = re.match(r"^(`{3,}|~{3,})", s)
+            if m:
+                fence_char, fence_len = m.group(1)[0], len(m.group(1))
+        elif re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", s):
+            fence_char, fence_len = None, 0
+    if fence_char is not None:
+        out.append(fence_char * fence_len)
+    res = "\n".join(out).strip()
+    if not res:
+        res = md.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore").strip()
+    return res
 
 
 def serverchan_url(sendkey: str) -> str:
@@ -63,17 +131,41 @@ class ServerChanChannel(Channel):
                 errors.append(str(exc))
         return errors
 
+    def _render_markdown(self, report: ReportPayload, urls: dict[str, str | None], *,
+                         max_bytes: int, max_netdisk: int, hide_loopback: bool) -> str:
+        try:
+            from bureau.pipeline.mobile_digest import render_wechat_rich
+
+            md = render_wechat_rich(
+                report,
+                mode="markdown",
+                doc_url=urls["doc_url"],
+                remote_url=urls["remote_url"],
+                max_bytes=max_bytes,
+                max_netdisk=max_netdisk,
+            )
+        except ImportError:
+            md = report_markdown(report)
+        return sanitize_no_loopback(md or report_markdown(report), hide_loopback=hide_loopback)
+
     async def send(self, report: ReportPayload) -> DeliveryResult:
+        if is_confidential_report(report):
+            return self.result(False, CONFIDENTIAL_BLOCK_MSG)
         errors = self.validate()
         if errors:
             return self.result(False, "；".join(errors))
         key = str(self.ctx.secrets["sendkey"]).strip()
         url = serverchan_url(key)
         sc3 = key.startswith("sctp")
-        md = report_markdown(report)
+        urls = resolve_channel_urls(self.ctx, report)
+        hide_loopback = bool(delivery_cfg(self.ctx, "hide_loopback_links", True))
+        max_netdisk = max(1, min(30, int(delivery_cfg(self.ctx, "embed_top_netdisk", 10) or 10)))
+        budget = 10500 if sc3 else DESP_BYTES
+        md = self._render_markdown(report, urls, max_bytes=budget, max_netdisk=max_netdisk, hide_loopback=hide_loopback)
         if sc3:
-            md = re.sub(r"(?<!\n)\n(?!\n)", "\n\n", md)      # Server酱³ 需要两个换行才换行
-        parts = split_text(md, DESP_BYTES, measure="bytes")
+            md = expand_sc3_newlines(md)
+        md = _trim_utf8_lines(md, DESP_BYTES)
+        parts = [md] if md.strip() else []
         total = len(parts)
         title = re.sub(r"\s+", " ", report.title).strip()
 

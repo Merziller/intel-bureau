@@ -68,7 +68,8 @@ def test_report_counts_are_consistent(demo_run):
         for ev in h["evidence"]:                                       # 证据是原文子串
             m = app.store.message_by_id(int(ev["message_id"]))
             assert strip_ws(ev["quote"]) in strip_ws(m["text"] + "".join(a.get("url") or "" for a in m["attachments"]))
-    assert len(r["summary_md"]) <= 1800 and "今日风向标直达：" in r["summary_md"]
+    assert len(r["summary_md"]) <= 1800
+    assert "127.0.0.1" not in r["summary_md"] and "完整归档已保存至本机工作台" in r["summary_md"]
     assert f"今日 {len(v2['articles'])} 篇深度实操拆解" in r["summary_md"]
     assert "**" not in r["summary_text"]
     assert any(set(i["risk_flags"]) & {"合规风险", "账号风险"} for i in items)     # 灰色内容被标出

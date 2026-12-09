@@ -96,11 +96,14 @@ def test_deliver_doc_channel_first_and_doc_links(tmp_path, monkeypatch):
         dto = run_demo(app, dry_run=False, channel_ids=[hook["id"], doc["id"], "ch_local_archive"])
         assert dto["status"] == "success", dto.get("error")
         assert seen[0][0] == "feishu_doc" and len(seen) == 3                  # 文档类通道先投
-        assert "今日风向标直达：http://127.0.0.1" in seen[0][1]                 # 投文档时还没有链接
+        assert "http://127.0.0.1" not in seen[0][1] and "完整归档已保存至本机工作台" in seen[0][1]  # 投文档前零回环死链
         for kind, summary in seen[1:]:                                        # 其它通道拿到的是带文档链接的推送版
             assert "今日风向标直达：https://example.feishu.cn/wiki/DemoToday" in summary, kind
         r = app.store.get_report(dto["report_id"])
-        assert r["v2_data"]["doc_links"] == {"feishu_doc": "https://example.feishu.cn/wiki/DemoToday"}
+        assert r["v2_data"]["doc_links"] == {
+            "feishu_doc": "https://example.feishu.cn/wiki/DemoToday",
+            "feishu_wiki": "https://example.feishu.cn/wiki/DemoToday",
+        }
         assert "example.feishu.cn" in r["summary_md"] and "example.feishu.cn" in r["summary_text"]
         assert len(r["summary_md"]) <= 1800
     finally:

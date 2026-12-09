@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -302,22 +304,73 @@ def number_parts(parts: list[str], fmt: str = "（{i}/{n}）") -> list[str]:
     return [fmt.format(i=i + 1, n=n) + p for i, p in enumerate(parts)]
 
 
+STATIC_ARCHIVE_NOTE = "完整归档已保存至本机工作台"
+
+
+def _fallback_is_loopback_url(url: str) -> bool:
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urlsplit(raw).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "localhost.localdomain", "0.0.0.0", "::1", "::"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_unspecified
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        from bureau.core.public_url import is_loopback_url
+        return bool(is_loopback_url(url))
+    except ImportError:
+        return _fallback_is_loopback_url(url)
+
+
+def _public_http_url(url: str | None) -> str | None:
+    u = str(url or "").strip()
+    if not u or not u.startswith(("http://", "https://")):
+        return None
+    if re.search(r"[\s<>\"']", u):
+        return None
+    if _is_loopback_url(u):
+        return None
+    return u
+
+
 def with_dashboard_link(text: str, url: str | None, *, markdown: bool = True) -> str:
-    """正文里还没有工作台链接时，在末尾补一行。"""
-    if not url or url in (text or ""):
+    """正文里还没有合法非回环工作台链接时在末尾补一行；回环或无外链时绝不注入死链。"""
+    body = text or ""
+    if not body.strip():
         return text
-    line = f"[完整报告：在工作台查看]({url})" if markdown else f"完整报告：{url}"
-    return (text or "").rstrip() + "\n\n" + line
+    clean = _public_http_url(url)
+    if clean:
+        if clean in body:
+            return text
+        line = f"[完整报告：在工作台查看]({clean})" if markdown else f"完整报告：{clean}"
+        return body.rstrip() + "\n\n" + line
+    if STATIC_ARCHIVE_NOTE in body:
+        return text
+    return body.rstrip() + "\n\n" + STATIC_ARCHIVE_NOTE
 
 
 def report_markdown(report: ReportPayload) -> str:
-    """推送用的 Markdown：summary_md（为空时退回 full_md）+ 工作台链接。"""
+    """推送用的 Markdown：summary_md（为空时退回 full_md）+ 安全工作台链接或静态归档尾注。"""
     body = (report.summary_md or "").strip() or (report.full_md or "").strip()
     return with_dashboard_link(body, report.dashboard_url)
 
 
 def report_text(report: ReportPayload) -> str:
-    """推送用的纯文本：summary_text（为空时由 summary_md 粗略去标记）+ 工作台链接。"""
+    """推送用的纯文本：summary_text（为空时由 summary_md 粗略去标记）+ 安全工作台链接或静态归档尾注。"""
     body = (report.summary_text or "").strip() or strip_markdown(report.summary_md or "")
     return with_dashboard_link(body, report.dashboard_url, markdown=False)
 

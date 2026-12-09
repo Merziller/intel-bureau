@@ -9,7 +9,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable
 
-from bureau.core.channel_service import send_via
+from bureau.core.channel_service import (
+    CONFIDENTIAL_BLOCK_MSG,
+    is_confidential_report,
+    safe_is_loopback_url,
+    send_via,
+)
 from bureau.pipeline.models import RunContext, StageResult
 from bureau.pipeline.summary import build_summary
 
@@ -29,7 +34,8 @@ def is_doc_channel(ch: dict[str, Any]) -> bool:
 
 def resolve_channels(rc: RunContext) -> tuple[list[dict[str, Any]], list[str]]:
     """返回 (要投递的通道, 跳过说明)。
-    channel_ids=None：全部启用的通道；演示运行默认只投本地归档（避免把演示数据推给真实的人）。"""
+    channel_ids=None：全部启用的通道；演示运行默认只投本地归档（避免把演示数据推给真实的人）。
+    涉密报告硬熔断：严禁进入任何外部通道，仅允许 local_archive。"""
     store = rc.app.store
     allc = store.list_channels()
     skipped: list[str] = []
@@ -48,19 +54,60 @@ def resolve_channels(rc: RunContext) -> tuple[list[dict[str, Any]], list[str]]:
                 skipped.append(f"{c['name']}（已停用）")
             else:
                 chosen.append(c)
+    if is_confidential_report(rc.payload) or bool((rc.report or {}).get("confidential")):
+        allowed: list[dict[str, Any]] = []
+        for c in chosen:
+            if c["kind"] == "local_archive":
+                allowed.append(c)
+            else:
+                skipped.append(f"{c['name']}（涉密报告禁止外发）")
+        chosen = allowed
     return chosen, skipped
 
 
+def _valid_https(raw: Any) -> str | None:
+    u = str(raw or "").strip()
+    if u.startswith("https://") and not safe_is_loopback_url(u):
+        return u
+    return None
+
+
 def _url_of(res: Any) -> str | None:
-    url = getattr(res, "url", None) or None
-    if not url and str(getattr(res, "external_id", "") or "").startswith(("http://", "https://")):
-        url = res.external_id
-    return url if res.ok and url else None
+    """只要拿到合法非回环 https:// 文档直链，即使部分子专题失败（res.ok=False）也必须保留。"""
+    url = _valid_https(getattr(res, "url", None))
+    if not url:
+        url = _valid_https(getattr(res, "external_id", None))
+    return url
+
+
+def _wiki_url_of(res: Any) -> str | None:
+    """从 DeliveryResult.meta 提取知识库根目录 URL（若存在合法 https:// 链接）。"""
+    meta = getattr(res, "meta", None)
+    if not isinstance(meta, dict):
+        return None
+    for key in ("wiki_url", "wiki_root_url", "root_url", "feishu_wiki"):
+        u = _valid_https(meta.get(key))
+        if u:
+            return u
+    return None
 
 
 async def deliver_to(app: Any, channels: list[dict[str, Any]], payload: Any, *, run_id: str | None,
                      log: Any = None) -> list[dict[str, Any]]:
+    confidential = is_confidential_report(payload)
+
     async def one(ch: dict[str, Any]) -> dict[str, Any]:
+        if confidential and ch.get("kind") != "local_archive":
+            app.store.add_delivery(report_id=payload.report_id, run_id=run_id, channel_id=ch["id"],
+                                   channel_name=ch["name"], kind=ch["kind"], ok=False,
+                                   detail=CONFIDENTIAL_BLOCK_MSG, external_id=None, parts=0)
+            evt = {"run_id": run_id, "report_id": payload.report_id, "channel_id": ch["id"],
+                   "channel_name": ch["name"], "kind": ch["kind"], "ok": False,
+                   "detail": CONFIDENTIAL_BLOCK_MSG}
+            app.bus.publish("delivery.result", evt)
+            if log is not None:
+                log.warn("COURIER", f"✗ {ch['name']}：{CONFIDENTIAL_BLOCK_MSG}", "deliver")
+            return evt
         res = await send_via(app, ch, payload)
         app.store.add_delivery(report_id=payload.report_id, run_id=run_id, channel_id=ch["id"], channel_name=ch["name"],
                                kind=ch["kind"], ok=res.ok, detail=res.detail, external_id=res.external_id, parts=res.parts)
@@ -70,6 +117,9 @@ async def deliver_to(app: Any, channels: list[dict[str, Any]], payload: Any, *, 
         url = _url_of(res)
         if url:
             evt["url"] = url
+        wiki_url = _wiki_url_of(res)
+        if wiki_url:
+            evt["wiki_url"] = wiki_url
         app.bus.publish("delivery.result", evt)
         if log is not None:
             (log.info if res.ok else log.warn)("COURIER", f"{'✓' if res.ok else '✗'} {ch['name']}：{res.detail}", "deliver")
@@ -87,6 +137,8 @@ def regen_summary(payload: Any, meta: dict[str, Any] | None) -> None:
 
 async def deliver_ordered(app: Any, channels: list[dict[str, Any]], payload: Any, *, run_id: str | None,
                           log: Any = None, regen: Callable[[Any], None] | None = None) -> list[dict[str, Any]]:
+    if is_confidential_report(payload):
+        return await deliver_to(app, channels, payload, run_id=run_id, log=log)
     docs = [c for c in channels if is_doc_channel(c)]
     rest = [c for c in channels if c not in docs]
     results: list[dict[str, Any]] = []
@@ -94,9 +146,13 @@ async def deliver_ordered(app: Any, channels: list[dict[str, Any]], payload: Any
         results += await deliver_to(app, docs, payload, run_id=run_id, log=log)
         links = dict(payload.doc_links or {})
         for evt in results:
-            if evt.get("url"):
+            url = _valid_https(evt.get("url"))
+            if url:
                 key = evt["kind"] if evt["kind"] not in links else f"{evt['kind']}:{evt['channel_id']}"
-                links[key] = evt["url"]
+                links[key] = url
+                if evt["kind"] == "feishu_doc":
+                    wiki_url = _valid_https(evt.get("wiki_url")) or url
+                    links["feishu_wiki"] = wiki_url
         payload.doc_links = links
         if regen is not None:
             regen(payload)

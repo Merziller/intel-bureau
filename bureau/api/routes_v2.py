@@ -22,10 +22,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from bureau.api.deps import assert_public_only as _assert_public_only, get_ctx, json_body, page
 from bureau.api.errors import ApiError
+from bureau.api.middleware import is_remote_context
 from bureau.api.overview import live_stats
 from bureau.api.routes_core import HEARTBEAT_SEC, sse_format
 from bureau.core.app import AppContext
 from bureau.core.constants import CONFIDENTIAL_WATERMARK
+from bureau.core.security import token_ok
 from bureau.core.docx_export import (
     render_public_docx_bytes,
     rfc5987_content_disposition,
@@ -40,16 +42,57 @@ router = APIRouter(prefix="/api/v2")
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
-def _require_confidential_access(request: Request) -> None:
-    """涉密内参接口必须显式携带 X-Confidential-Access: 1 请求头。"""
-    hdr = (request.headers.get("x-confidential-access") or "").strip().lower()
-    if hdr not in ("1", "true", "yes"):
+def _require_confidential_access(request: Request, ctx: AppContext) -> None:
+    """涉密内参接口强鉴权：
+    - 支持并优先校验 secrets.yaml 独立高熵密钥头 X-Confidential-Key（自动懒生成，永不下发 /api/session）。
+    - 当处于远程模式、存在反代头或非回环来源时：
+      - 若 remote.allow_confidential_remote=false（默认），一律 403 REMOTE_CONFIDENTIAL_FORBIDDEN；
+      - 否则旧 X-Confidential-Access: 1 一律 403 REMOTE_CONFIDENTIAL_FORBIDDEN，仅放行正确 X-Confidential-Key。
+    - 本机直连（local_only + 回环 + 无反代头）时兼容 X-Confidential-Access: 1。
+    """
+    client_host = request.client.host if request.client else None
+    remote_req = is_remote_context(ctx, request.headers, client_host)
+    allow_conf_remote = bool(ctx.config.get("remote.allow_confidential_remote", False))
+    expected_key = ctx.ensure_confidential_key()
+    provided_key = (request.headers.get("x-confidential-key") or "").strip()
+    legacy_hdr = (request.headers.get("x-confidential-access") or "").strip().lower()
+
+    if remote_req:
+        if not allow_conf_remote:
+            raise ApiError(
+                403,
+                "REMOTE_CONFIDENTIAL_FORBIDDEN",
+                "远程访问已禁止读取涉密签约群内参",
+                "涉密内参默认仅限本机直连查阅，严禁外泄到远程或公开通道",
+            )
+        if provided_key and token_ok(provided_key, expected_key):
+            return
         raise ApiError(
             403,
-            "confidential_access_required",
-            "访问涉密签约群内参接口需要显式权限头 X-Confidential-Access: 1",
-            "涉密内参仅限本地授权查阅，严禁外泄到公开通道",
+            "REMOTE_CONFIDENTIAL_FORBIDDEN",
+            "远程访问涉密内参必须携带正确的独立高熵密钥头 X-Confidential-Key（已禁止 X-Confidential-Access: 1）",
+            "请从本机 config/secrets.yaml 的 remote.confidential_key 读取独立密钥",
         )
+
+    if provided_key:
+        if token_ok(provided_key, expected_key):
+            return
+        raise ApiError(
+            403,
+            "confidential_key_invalid",
+            "X-Confidential-Key 无效",
+            "请核对本机 config/secrets.yaml 中的 remote.confidential_key",
+        )
+
+    if legacy_hdr in ("1", "true", "yes"):
+        return
+
+    raise ApiError(
+        403,
+        "confidential_access_required",
+        "访问涉密签约群内参接口需要显式权限头 X-Confidential-Key（或本机直连时携带 X-Confidential-Access: 1）",
+        "涉密内参仅限本地授权查阅，严禁外泄到公开通道",
+    )
 
 
 # ---------------- 1. 公开群网盘进货流（总控台 T04 锁死契约） ----------------
@@ -222,7 +265,7 @@ async def confidential_hotwords(
     limit: int = 50,
     ctx: AppContext = Depends(get_ctx),
 ) -> dict[str, Any]:
-    _require_confidential_access(request)
+    _require_confidential_access(request, ctx)
     now = ctx.now()
     end = now.replace(minute=(now.minute // 10) * 10, second=0, microsecond=0) + timedelta(minutes=10)
     groups = ctx.store.whitelisted_groups(confidential=True)
@@ -247,7 +290,7 @@ def list_confidential_briefings(
     q: str | None = None,
     ctx: AppContext = Depends(get_ctx),
 ) -> dict[str, Any]:
-    _require_confidential_access(request)
+    _require_confidential_access(request, ctx)
     lim, off = page(limit, offset)
     rows, total = ctx.store.list_reports(lim, off, q=q or None, confidential=1)
     return {
@@ -265,7 +308,7 @@ def get_confidential_briefing(
     request: Request,
     ctx: AppContext = Depends(get_ctx),
 ) -> dict[str, Any]:
-    _require_confidential_access(request)
+    _require_confidential_access(request, ctx)
     r = ctx.store.get_report(rid)
     if r is None or int(r.get("confidential") or 0) != 1:
         raise ApiError(404, "briefing_not_found", f"涉密内参不存在：{rid}")
@@ -285,7 +328,7 @@ def list_confidential_kb(
     scope: str | None = None,
     ctx: AppContext = Depends(get_ctx),
 ) -> dict[str, Any]:
-    _require_confidential_access(request)
+    _require_confidential_access(request, ctx)
     sc = scope if scope in ("live", "demo") else ctx.mode()
     lim, off = page(limit, offset)
     rows, total = ctx.store.kb_list(sc, q=(q or "").strip()[:100] or None, category=category or None,
@@ -310,7 +353,7 @@ def search_confidential_messages(
     limit: int = 50,
     ctx: AppContext = Depends(get_ctx),
 ) -> dict[str, Any]:
-    _require_confidential_access(request)
+    _require_confidential_access(request, ctx)
     lim = max(1, min(int(limit or 50), 200))
     rows = ctx.store.search_messages(q, limit=lim, confidential=1)
     return {
@@ -324,7 +367,7 @@ def search_confidential_messages(
 
 @router.get("/confidential/events")
 async def confidential_events(request: Request, ctx: AppContext = Depends(get_ctx)) -> StreamingResponse:
-    _require_confidential_access(request)
+    _require_confidential_access(request, ctx)
     sub = ctx.bus.subscribe(allow_confidential=True)
     heartbeat = float(getattr(request.app.state, "heartbeat_sec", HEARTBEAT_SEC))
 

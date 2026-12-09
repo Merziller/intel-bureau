@@ -45,6 +45,13 @@ from typing import Any
 
 from bureau.channels.base import Channel
 from bureau.contracts import ArticleBrief, ConfigField, DeliveryResult, ReportPayload, ResourceBrief
+from bureau.core.channel_service import (
+    CONFIDENTIAL_BLOCK_MSG,
+    delivery_cfg,
+    is_confidential_report,
+    safe_http_url,
+    sanitize_no_loopback,
+)
 from bureau.integrations.lark_cli import INSTALL_HINT, LarkCli, LarkCliError, sanitize_arg
 from bureau.integrations.push_common import DeliveryPlan, PartOutcome, SendError, deliver_parts, with_dashboard_link
 
@@ -67,29 +74,68 @@ _STATE_LOCK = threading.Lock()
 class _Stop(Exception):
     """wiki 流程中断。message 为中文；fatal 表示重试也没用（权限、认证等）。"""
 
-    def __init__(self, message: str, *, retryable: bool = False, fatal: bool = False, unknown: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, fatal: bool = False, unknown: bool = False,
+                 code: Any = None, fallback_eligible: bool = False) -> None:
         super().__init__(message)
         self.message = message
         self.retryable = retryable
         self.fatal = fatal
         self.unknown = unknown          # 写操作结果不明（超时），可能已经生效
+        self.code = code
+        self.fallback_eligible = fallback_eligible
 
 
 # ---------------------------------------------------------------- Markdown 小工具
 
+_OPEN_FENCE_RE = re.compile(r"^(?:(`{3,})[^`]*|(~{3,}).*)$")
+
+
+def _match_open_fence(stripped: str) -> tuple[str, int] | None:
+    m = _OPEN_FENCE_RE.match(stripped)
+    if not m:
+        return None
+    tok = m.group(1) or m.group(2)
+    return tok[0], len(tok)
+
+
+def close_unpaired_fences(md: str) -> str:
+    """自动闭合群聊摘录中不成对的 ``` / ~~~ 代码块围栏，防止击穿 escape_lt 或吞掉后续章节。"""
+    text = md or ""
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.split("\n"):
+        s = line.lstrip()
+        if fence_char is None:
+            opened = _match_open_fence(s)
+            if opened is not None:
+                fence_char, fence_len = opened
+        else:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", s):
+                fence_char = None
+                fence_len = 0
+    if fence_char is not None:
+        return text.rstrip("\n") + f"\n{fence_char * fence_len}"
+    return text
+
+
 def escape_lt(md: str) -> str:
     """飞书 Markdown 会把 ``<tag>`` 当作 XML 解析：代码块和行内代码以外的 ``<`` 一律转义成 ``\\<``。"""
+    md = close_unpaired_fences(md)
     out: list[str] = []
-    fence: str | None = None
-    for line in (md or "").split("\n"):
+    fence_char: str | None = None
+    fence_len = 0
+    for line in md.split("\n"):
         s = line.lstrip()
-        if fence is None and re.match(r"^(```+|~~~+)", s):
-            fence = re.match(r"^(```+|~~~+)", s).group(1)[:3]
-            out.append(line)
-            continue
-        if fence is not None:
-            if s.startswith(fence):
-                fence = None
+        if fence_char is None:
+            opened = _match_open_fence(s)
+            if opened is not None:
+                fence_char, fence_len = opened
+                out.append(line)
+                continue
+        else:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", s):
+                fence_char = None
+                fence_len = 0
             out.append(line)
             continue
         parts = re.split(r"(`+[^`]*`+)", line)
@@ -133,11 +179,12 @@ def nest_section(md: str, title: str) -> str:
 
 
 def _clip(md: str, limit: int, dashboard_url: str | None) -> str:
-    md = (md or "").strip()
+    md = close_unpaired_fences(sanitize_no_loopback((md or "").strip()))
     if len(md) <= limit:
         return md
-    tail = f"[在工作台查看全文]({dashboard_url})" if dashboard_url else "在工作台查看全文"
-    return md[:limit].rstrip() + f"\n\n（内容较长，这里只保留前 {limit} 字，{tail}）"
+    safe_url = safe_http_url(dashboard_url)
+    tail = f"[在工作台查看全文]({safe_url})" if safe_url else "在工作台查看全文"
+    return close_unpaired_fences(md[:limit].rstrip()) + f"\n\n（内容较长，这里只保留前 {limit} 字，{tail}）"
 
 
 def _cell(value: Any) -> str:
@@ -150,10 +197,11 @@ _KIND_TITLES = [("github", "🐙 GitHub 项目"), ("x", "🐦 X / 推特"), ("we
 
 
 def resources_markdown(resources: list[ResourceBrief]) -> str:
-    """payload.sections 里没有 resources 时，按类别生成资源表（提取码、链接原样照录）。"""
+    """payload.sections 里没有 resources 时，按类别生成资源表（提取码、链接原样照录，强滤涉密条目）。"""
+    pub_resources = [r for r in (resources or []) if not getattr(r, "confidential", False)]
     blocks: list[str] = []
     for kind, title in _KIND_TITLES:
-        items = [r for r in resources if r.kind == kind]
+        items = [r for r in pub_resources if r.kind == kind]
         if not items:
             continue
         rows = ["| 资源 | 要点 | 提取码 | 分享人 | 来源 |", "| --- | --- | --- | --- | --- |"]
@@ -174,38 +222,70 @@ def resources_markdown(resources: list[ResourceBrief]) -> str:
             info = " · ".join(x for x in (info, str(r.note or "")) if x)
             when = r.sent_at.strftime("%m-%d %H:%M") if r.sent_at else ""
             src = " · ".join(x for x in (r.group_name or "", when) if x)
-            rows.append(f"| [{_cell(r.title) or '链接'}]({r.url}) | {_cell(info)} | {_cell(r.code)} | "
+            safe_u = safe_http_url(r.url)
+            label = f"[{_cell(r.title) or '链接'}]({safe_u})" if safe_u else (_cell(r.title) or "（本地链接已隐藏）")
+            rows.append(f"| {label} | {_cell(info)} | {_cell(r.code)} | "
                         f"{_cell(r.shared_by)} | {_cell(src)} |")
         blocks.append(f"### {title}（{len(items)}）\n\n" + "\n".join(rows))
     return "\n\n".join(blocks)
 
 
+def mobile_quicksave_markdown(resources: list[ResourceBrief], *, max_items: int = 15) -> str:
+    """总览页顶部「📱 手机速存区」：网盘列表 + 独立代码块提取码，方便飞书手机端一键复制。"""
+    netdisks = [r for r in (resources or []) if getattr(r, "kind", None) == "netdisk"
+                and not getattr(r, "confidential", False)]
+    if not netdisks:
+        return ""
+    blocks: list[str] = []
+    for idx, r in enumerate(netdisks[:max_items], 1):
+        safe_u = safe_http_url(r.url)
+        code = str(r.code or "").strip()
+        if not safe_u and not code:
+            continue
+        provider = str((r.meta or {}).get("provider") or "网盘").strip()
+        title = _cell(r.title) or "未命名资源"
+        src = _cell(r.group_name)
+        header = f"{idx}. **{provider}｜{title}**" + (f"（{src}）" if src else "")
+        lines = [header]
+        if safe_u:
+            lines.append(f"   链接：[{safe_u}]({safe_u})")
+        if code:
+            lines.append(f"```text\n{code}\n```")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def overview_markdown(report: ReportPayload, links: dict[int, str]) -> str:
-    """当天总览页：今日总览 + 专题直达（目录）+ 资源库 + 快讯与其余。links 为 {序号: 专题文档链接}。"""
+    """当天总览页：📱 手机速存区 + 今日总览 + 专题直达（目录）+ 资源库 + 快讯与其余。links 为 {序号: 专题文档链接}。"""
     sec = report.sections or {}
     parts: list[str] = []
+    dash_url = safe_http_url(report.dashboard_url)
+    quicksave = mobile_quicksave_markdown(report.resources)
+    if quicksave:
+        parts.append("## 📱 手机速存区\n\n" + quicksave)
     overview = (sec.get("overview") or "").strip()
     if not overview and not sec:
         overview = (report.full_md or report.summary_md or "").strip()     # 没有分板块时用整份报告
     if overview:
-        parts.append("## 今日总览\n\n" + _clip(nest_section(overview, "今日总览"), SECTION_MAX, report.dashboard_url))
-    if report.articles:
+        parts.append("## 今日总览\n\n" + _clip(nest_section(overview, "今日总览"), SECTION_MAX, dash_url))
+    pub_articles = [a for a in (report.articles or []) if not getattr(a, "confidential", False)]
+    if pub_articles:
         lines = []
-        for a in sorted(report.articles, key=lambda x: x.seq):
+        for a in sorted(pub_articles, key=lambda x: x.seq):
             name = f"{a.seq:02d}-{a.title}"
             item = f"[{name}]({links[a.seq]})" if links.get(a.seq) else f"{name}（文档生成中）"
             extra = f"：{a.hook}" if a.hook else ""
             flags = f"（⚠️ {'、'.join(a.risk_flags)}）" if a.risk_flags else ""
             lines.append(f"{a.seq}. {item}{extra}{flags}")
-        parts.append(f"## 📌 今日 {len(report.articles)} 篇专题（目录）\n\n" + "\n".join(lines))
+        parts.append(f"## 📌 今日 {len(pub_articles)} 篇专题（目录）\n\n" + "\n".join(lines))
     resources = (sec.get("resources") or "").strip() or resources_markdown(report.resources)
     if resources:
-        parts.append("## 🔥 资源库\n\n" + _clip(nest_section(resources, "资源库"), SECTION_MAX, report.dashboard_url))
+        parts.append("## 🔥 资源库\n\n" + _clip(nest_section(resources, "资源库"), SECTION_MAX, dash_url))
     briefs = (sec.get("briefs") or "").strip()
     if briefs:
-        parts.append("## 快讯与其余\n\n" + _clip(nest_section(briefs, "快讯与其余"), SECTION_MAX, report.dashboard_url))
-    if report.dashboard_url:
-        parts.append(f"---\n\n[在工作台查看完整报告（12 个板块）]({report.dashboard_url})")
+        parts.append("## 快讯与其余\n\n" + _clip(nest_section(briefs, "快讯与其余"), SECTION_MAX, dash_url))
+    if dash_url:
+        parts.append(f"---\n\n[在工作台查看完整报告（12 个板块）]({dash_url})")
     return "\n\n".join(p for p in parts if p.strip()) or "（今日没有内容）"
 
 
@@ -239,10 +319,20 @@ def _wiki_token(value: str) -> str:
     return m.group(1) if m else v
 
 
+def _attach_meta(res: DeliveryResult, meta: dict[str, Any]) -> DeliveryResult:
+    if meta:
+        try:
+            object.__setattr__(res, "meta", dict(meta))
+        except Exception:                                             # noqa: BLE001
+            pass
+    return res
+
+
 class FeishuDocChannel(Channel):
     kind = "feishu_doc"
     label = "飞书文档 / 知识库"
     platform_label = "飞书"
+    is_document = True
     cli: LarkCli | None = None
     retry_base_delay = 2.0
     write_interval = WRITE_INTERVAL
@@ -269,6 +359,9 @@ class FeishuDocChannel(Channel):
             ConfigField(key="base_url", label="飞书网页地址（可选）", placeholder="如 https://xxx.feishu.cn",
                         help="用于生成知识库页面链接；留空时从飞书返回的文档链接里自动识别"),
             ConfigField(key="cli_path", label="lark-cli 路径", placeholder="留空自动查找"),
+            ConfigField(key="feishu_doc_fallback", label="知识库失败自动降级", type="select", default="single",
+                        options=[{"value": "single", "label": "自动降级为单篇云文档（推荐）"},
+                                 {"value": "none", "label": "不降级，直接报错"}]),
         ]
 
     # ---------------------------------------------------------------- 配置
@@ -312,6 +405,8 @@ class FeishuDocChannel(Channel):
 
     # ---------------------------------------------------------------- 入口
     async def send(self, report: ReportPayload) -> DeliveryResult:
+        if is_confidential_report(report):
+            return self.result(False, CONFIDENTIAL_BLOCK_MSG)
         errors = self.validate()
         if errors:
             return self.result(False, "；".join(errors))
@@ -330,11 +425,22 @@ class FeishuDocChannel(Channel):
             return self.result(False, f"写入飞书知识库出现未预期的错误（{type(exc).__name__}），详情见日志",
                                retryable=True)
 
+    def _fallback_mode(self) -> str:
+        raw = delivery_cfg(self.ctx, "feishu_doc_fallback", None)
+        if raw is None:
+            raw = self.ctx.settings.get("fallback")
+        mode = str(raw if raw is not None else "single").strip().lower()
+        return "none" if mode == "none" else "single"
+
     # ---------------------------------------------------------------- single（v1 行为）
-    async def _send_single(self, cli: LarkCli, report: ReportPayload) -> DeliveryResult:
+    async def _send_single(self, cli: LarkCli, report: ReportPayload, *, fallback_from_wiki: bool = False) -> DeliveryResult:
         identity = self.identity
         body = (report.full_md or "").strip() or (report.summary_md or "").strip()
-        body = with_dashboard_link(body, report.dashboard_url)
+        body = sanitize_no_loopback(body)
+        safe_dash = safe_http_url(report.dashboard_url)
+        if safe_dash:
+            body = with_dashboard_link(body, safe_dash)
+        body = escape_lt(close_unpaired_fences(body))
         tmp_root = Path(self.ctx.data_dir) / "tmp"
         tmp_root.mkdir(parents=True, exist_ok=True)
 
@@ -344,10 +450,11 @@ class FeishuDocChannel(Channel):
                 (work / "report.md").write_text(text, encoding="utf-8")
                 args = ["docs", "+create", "--as", identity, "--doc-format", "markdown",
                         "--content", "@report.md", "--title", sanitize_arg(report.title, max_len=120)]
-                if self.ctx.settings.get("parent_token"):
-                    args += ["--parent-token", str(self.ctx.settings["parent_token"]).strip()]
-                elif self.ctx.settings.get("parent_position"):
-                    args += ["--parent-position", str(self.ctx.settings["parent_position"]).strip()]
+                if not fallback_from_wiki:
+                    if self.ctx.settings.get("parent_token"):
+                        args += ["--parent-token", str(self.ctx.settings["parent_token"]).strip()]
+                    elif self.ctx.settings.get("parent_position"):
+                        args += ["--parent-position", str(self.ctx.settings["parent_position"]).strip()]
                 try:
                     data = await cli.run(args, cwd=str(work), timeout=120.0, identity=identity)
                 except LarkCliError as exc:
@@ -369,7 +476,10 @@ class FeishuDocChannel(Channel):
                 note += f"（飞书提示 {len((data or {}).get('warnings'))} 条警告）"
             return PartOutcome(external_id=url, note=note)
 
-        return await deliver_parts(DeliveryPlan(self, report, [body], unit="篇文档"), send_one)
+        res = await deliver_parts(DeliveryPlan(self, report, [body], unit="篇文档"), send_one)
+        if res.ok and res.external_id and res.external_id.startswith("https://"):
+            res = res.model_copy(update={"url": res.external_id})
+        return res
 
     # ---------------------------------------------------------------- 状态（data/cache/feishu_wiki.json）
     def _state_path(self) -> Path:
@@ -434,15 +544,33 @@ class FeishuDocChannel(Channel):
                     continue
                 if transient and not idempotent:
                     raise _Stop(f"{what}超时或网络中断，结果不明；再次投递时会先按标题查找，不会重复创建",
-                                retryable=True, unknown=True) from None
+                                retryable=True, unknown=True, code=exc.code, fallback_eligible=False) from None
                 hint = f"（{exc.hint}）" if exc.hint else ""
                 raise _Stop(f"{what}失败：{exc.message}{hint}", retryable=exc.retryable or transient,
-                            fatal=exc.kind in _FATAL) from None
-        raise _Stop(f"{what}失败：多次重试仍被限流", retryable=True)
+                            fatal=exc.kind in _FATAL, code=exc.code, fallback_eligible=True) from None
+        raise _Stop(f"{what}失败：多次重试仍被限流", retryable=True, fallback_eligible=True)
 
     def _wiki_url(self, st: dict[str, Any], node_token: str) -> str | None:
         base = str(self.ctx.settings.get("base_url") or "").strip().rstrip("/") or str(st.get("domain") or "")
         return f"{base}/wiki/{node_token}" if base and node_token else None
+
+    async def _backfill_domain(self, st: dict[str, Any], node_token: str, obj_token: str = "") -> str | None:
+        """重试命中已存在节点但缺 domain 时，主动调 wiki +node-get 补齐 domain 与页面 URL。"""
+        tok = (node_token or obj_token or "").strip()
+        if not tok:
+            return None
+        try:
+            data = await self._run(["wiki", "+node-get", "--as", self.identity, "--node-token", tok],
+                                   write=False, idempotent=True, what="补查知识库节点域名")
+        except _Stop:
+            return self._wiki_url(st, node_token)
+        found_url = str(_find(data, "url") or _find(data, "wiki_url") or _find(data, "obj_url") or "").strip()
+        if found_url:
+            self._learn_domain(st, found_url)
+        domain = str(_find(data, "domain") or "").strip().rstrip("/")
+        if domain.startswith("https://"):
+            self._learn_domain(st, domain + "/")
+        return self._wiki_url(st, node_token) or (found_url if found_url.startswith("https://") else None)
 
     @staticmethod
     def _learn_domain(st: dict[str, Any], url: str) -> None:
@@ -541,6 +669,11 @@ class FeishuDocChannel(Channel):
                           root: str, work: Path) -> dict[str, Any]:
         day = rec.setdefault("day", {})
         if day.get("status") == "done" and day.get("node_token") and day.get("document_id"):
+            if not day.get("url"):
+                day["url"] = (self._wiki_url(st, str(day["node_token"]))
+                              or await self._backfill_domain(st, str(day["node_token"]), str(day["document_id"])))
+                if day.get("url"):
+                    self._save_state(st)
             return day
         if day.get("status") == "doc_created" and day.get("document_id"):
             return await self._finish_day(st, day, space_id, root)
@@ -551,8 +684,10 @@ class FeishuDocChannel(Channel):
         same = [n for n in children if str(n.get("title") or "").strip() == title]
         if same and day.get("status") == "pending":           # 上次创建结果不明，其实已经建好了
             n = same[0]
-            day.update(status="done", title=title, node_token=str(n["node_token"]),
-                       document_id=str(n.get("obj_token") or ""), url=self._wiki_url(st, str(n["node_token"])))
+            ntok = str(n["node_token"])
+            obj = str(n.get("obj_token") or "")
+            url = self._wiki_url(st, ntok) or await self._backfill_domain(st, ntok, obj)
+            day.update(status="done", title=title, node_token=ntok, document_id=obj, url=url)
             self._save_state(st)
             return day
         if same and not day.get("title"):                    # 同一天的另一份报告已经占用了这个标题
@@ -580,6 +715,9 @@ class FeishuDocChannel(Channel):
         """总览页文档已建好：查出它在知识库里的 node_token（专题子文档要建在它下面）。"""
         data = await self._run(["wiki", "+node-get", "--as", self.identity, "--node-token", str(day["document_id"])],
                                write=False, idempotent=True, what="查询当天总览页节点")
+        found_url = str(_find(data, "url") or _find(data, "wiki_url") or "").strip()
+        if found_url:
+            self._learn_domain(st, found_url)
         token = str(_find(data, "node_token") or "")
         if not token:
             found = await self._find_child(space_id, root, str(day.get("title") or ""))
@@ -587,7 +725,7 @@ class FeishuDocChannel(Channel):
         if not token:
             raise _Stop("总览页已建好，但查不到它的知识库节点，稍后重试", retryable=True)
         day.update(status="done", node_token=token,
-                   url=self._wiki_url(st, token) or day.get("doc_url") or None)
+                   url=self._wiki_url(st, token) or day.get("doc_url") or (found_url if found_url.startswith("https://") else None))
         self._save_state(st)
         return day
 
@@ -601,9 +739,10 @@ class FeishuDocChannel(Channel):
         if art.get("status") == "pending":
             found = await self._find_child(space_id, str(day["node_token"]), str(art.get("title") or title))
             if found:
-                art.update(status="done", node_token=str(found["node_token"]),
-                           document_id=str(found.get("obj_token") or ""),
-                           url=art.get("url") or self._wiki_url(st, str(found["node_token"])))
+                ntok = str(found["node_token"])
+                obj = str(found.get("obj_token") or "")
+                art_url = art.get("url") or self._wiki_url(st, ntok) or await self._backfill_domain(st, ntok, obj)
+                art.update(status="done", node_token=ntok, document_id=obj, url=art_url)
                 self._save_state(st)
         if art.get("status") != "done":
             art.update(status="pending", title=title)
@@ -668,7 +807,8 @@ class FeishuDocChannel(Channel):
                 if exc.unknown:
                     return                     # 可能已经插入，宁可少图也不重复追加
                 self.ctx.logger.info("[%s] 专题 %02d 图片插入失败：%s", self.ctx.channel_id, a.seq, exc.message)
-        link = f"（[在工作台查看]({report.dashboard_url})）" if report.dashboard_url else ""
+        safe_dash = safe_http_url(report.dashboard_url)
+        link = f"（[在工作台查看]({safe_dash})）" if safe_dash else ""
         (work / f"note{a.seq:02d}.md").write_text(f"## 图片\n\n图片见工作台{link}。", encoding="utf-8")
         try:
             await self._run(["docs", "+update", "--as", self.identity, "--doc", doc, "--command", "append",
@@ -706,6 +846,7 @@ class FeishuDocChannel(Channel):
         work = Path(tempfile.mkdtemp(prefix="feishu-wiki-", dir=tmp_root))
         links: dict[int, str] = {}
         failed: list[str] = []
+        root: str | None = None
         try:
             try:
                 space_id = await self._ensure_space(st)
@@ -713,6 +854,15 @@ class FeishuDocChannel(Channel):
                 day = await self._ensure_day(st, rec, report, space_id, root, work)
             except _Stop as exc:
                 self.ctx.logger.warning("[%s] %s", self.ctx.channel_id, exc.message)
+                if self._fallback_mode() != "none" and exc.fallback_eligible and not exc.unknown:
+                    self.ctx.logger.info("[%s] 飞书知识库模式失败（%s），自动降级为单篇云文档",
+                                         self.ctx.channel_id, exc.code or "wiki_error")
+                    single = await self._send_single(cli, report, fallback_from_wiki=True)
+                    if single.ok:
+                        detail = f"{single.detail}（知识库模式失败，已自动降级为单篇云文档）"
+                        return single.model_copy(update={"detail": detail})
+                    return self.result(False, f"{exc.message}；自动降级单篇云文档也失败：{single.detail}",
+                                       retryable=single.retryable, parts=0)
                 return self.result(False, exc.message, retryable=exc.retryable and not exc.fatal, parts=0)
             for a in sorted(report.articles, key=lambda x: x.seq):
                 try:
@@ -723,16 +873,22 @@ class FeishuDocChannel(Channel):
                     failed.append(f"专题 {a.seq:02d}（{exc.message}）")
                     if exc.fatal:
                         break
+            if not day.get("url") and day.get("node_token"):
+                day["url"] = self._wiki_url(st, str(day["node_token"])) or day.get("doc_url") or None
             try:
                 await self._write_overview(st, day, report, links, work)
             except _Stop as exc:
                 detail = f"总览页已建好但更新失败：{exc.message}"
-                return self.result(False, detail, retryable=not exc.fatal, url=day.get("url"),
-                                   external_id=day.get("url"), parts=1 + len(links))
+                root_url = self._wiki_url(st, root) if root else None
+                res = self.result(False, detail, retryable=not exc.fatal, url=day.get("url"),
+                                  external_id=day.get("url"), parts=1 + len(links))
+                return _attach_meta(res, {"wiki_url": root_url} if root_url else {})
         finally:
             shutil.rmtree(work, ignore_errors=True)
             self._save_state(st)
         url = day.get("url")
+        root_url = self._wiki_url(st, root) if root else None
+        meta = {"wiki_url": root_url} if root_url else {}
         images = sum(int(x.get("images") or 0) for x in (rec.get("articles") or {}).values())
         done = len(links)
         total = len(report.articles)
@@ -740,8 +896,10 @@ class FeishuDocChannel(Channel):
             more = f"等 {len(failed)} 篇" if len(failed) > 3 else ""
             detail = (f"今日风向标已写入知识库，专题完成 {done}/{total} 篇；未完成：{'；'.join(failed[:3])}{more}。"
                       "再次投递时只补建未完成的部分")
-            return self.result(False, detail, retryable=True, url=url, external_id=url, parts=1 + done)
+            res = self.result(False, detail, retryable=True, url=url, external_id=url, parts=1 + done)
+            return _attach_meta(res, meta)
         detail = f"今日风向标已写入飞书知识库：总览 1 页 + 专题 {done} 篇" + (f"，插入图片 {images} 张" if images else "")
         if url:
             detail += f"；链接：{url}"
-        return self.result(True, detail, url=url, external_id=url, parts=1 + done)
+        res = self.result(True, detail, url=url, external_id=url, parts=1 + done)
+        return _attach_meta(res, meta)

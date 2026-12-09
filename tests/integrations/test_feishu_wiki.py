@@ -355,7 +355,7 @@ def test_feishu_app_appends_doc_link_once(tmp_path):
     url = "https://acme.feishu.cn/wiki/wikcnDay"
     assert run(ch.send(make_report(doc_links={"feishu_doc": url}))).ok
     md = fake.calls[0]["files"]["report.md"]
-    assert f"[查看今日风向标]({url})" in md and md.count(url) == 1
+    assert f"[查看飞书云文档]({url})" in md and md.count(url) == 1 and "127.0.0.1" not in md
     fake2 = FakeLark([(("im", "+messages-send"), ok)])
     ch.cli = LarkCli(path="C:/fake/lark-cli.exe", runner=fake2)
     assert run(ch.send(make_report(report_id="r2", summary_md=f"已更新 👉 {url}", doc_links={"feishu_doc": url}))).ok

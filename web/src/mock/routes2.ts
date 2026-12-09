@@ -1,5 +1,5 @@
 /** mock 路由（二）：报告、情报、通道、设置、模型、提示词、日志、体检、演示数据 */
-import type { ChannelDTO, ContextMsg, LogDTO, ReportDTO } from '@/api/types'
+import type { ChannelDTO, ContextMsg, DeliverySettings, LogDTO, RemoteSettings, ReportDTO, SettingsDTO } from '@/api/types'
 import { deepMerge } from '@/api/settingsPaths'
 import { escapeHtml } from '@/utils/markdown'
 import { SPEAKERS } from './data/groups'
@@ -13,6 +13,30 @@ const summary = (r: ReportDTO) => ({ id: r.id, run_id: r.run_id, title: r.title,
 
 const CHATTER = ['有人试过吗', '我晚上回去试一下', '这个靠谱', '收藏了', '有链接吗', '同问', '我们组也在用', '确实，昨天刚踩坑', '先 mark', '细说', '这个思路不错', '价格多少']
 const SECRET_KEY = /(key|token|secret|password|sendkey|spt)$/i
+
+const DEFAULT_DELIVERY: DeliverySettings = {
+  hide_loopback_links: true,
+  feishu_doc_fallback: 'single',
+  mobile_html: { enabled: true, max_size_kb: 1536 },
+  qq_style: 'image_brief',
+  embed_top_netdisk: 10,
+}
+
+const DEFAULT_REMOTE: RemoteSettings = {
+  mode: 'local_only',
+  public_base_url: '',
+  share_link_ttl_hours: 72,
+  allow_confidential_remote: false,
+  has_password: false,
+  access_password: '',
+  share_signing_key: '••••7d2a',
+  confidential_key: '••••9f1c',
+}
+
+function ensureMobileSettings(s: SettingsDTO): void {
+  s.delivery = deepMerge(structuredClone(DEFAULT_DELIVERY) as unknown as Record<string, unknown>, (s.delivery ?? {}) as Record<string, unknown>) as Partial<DeliverySettings>
+  s.remote = deepMerge(structuredClone(DEFAULT_REMOTE) as unknown as Record<string, unknown>, (s.remote ?? {}) as Record<string, unknown>) as Partial<RemoteSettings>
+}
 
 function maskDeep(cur: Record<string, unknown>, next: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {}
@@ -113,12 +137,68 @@ export const ROUTES_B: Route[] = [
     ch.last_result = { ok: okk, detail, at: new Date().toISOString() }
     return ok({ ok: okk, detail })
   }],
-  ['GET', /^\/settings$/, () => ok(clone(S.settings))],
-  ['PUT', /^\/settings$/, ({ body }) => {
-    const patch = maskDeep(S.settings as unknown as Record<string, unknown>, (body ?? {}) as Record<string, unknown>)
-    deepMerge(S.settings as unknown as Record<string, unknown>, patch)
+  ['GET', /^\/settings$/, () => {
+    ensureMobileSettings(S.settings)
     return ok(clone(S.settings))
   }],
+  ['PUT', /^\/settings$/, ({ body }) => {
+    ensureMobileSettings(S.settings)
+    const rawBody = structuredClone((body ?? {}) as Record<string, unknown>)
+    const remotePatch = rawBody.remote && typeof rawBody.remote === 'object' && !Array.isArray(rawBody.remote)
+      ? rawBody.remote as Record<string, unknown>
+      : null
+    let nextHasPw = Boolean((S.settings.remote as RemoteSettings | undefined)?.has_password)
+    let clearPw = false
+    if (remotePatch) {
+      delete remotePatch.has_password
+      const curMode = String((S.settings.remote as RemoteSettings | undefined)?.mode ?? 'local_only')
+      const nextMode = typeof remotePatch.mode === 'string' ? remotePatch.mode : curMode
+      if (!['local_only', 'lan', 'tailnet', 'public_tunnel'].includes(nextMode)) {
+        return err(400, 'invalid_settings', `未知的远程模式：${nextMode}`)
+      }
+      if ('access_password' in remotePatch) {
+        const pw = remotePatch.access_password
+        if (pw === null) {
+          if (nextMode !== 'local_only') return err(400, 'remote_password_required', '非本机模式必须保留访问口令')
+          nextHasPw = false
+          clearPw = true
+        } else if (typeof pw === 'string' && pw !== '' && !pw.startsWith('••')) {
+          if (pw.length < 10) {
+            return err(400, 'weak_password', '访问口令至少需要 10 位字符', '请使用至少 10 位字母、数字或符号组合')
+          }
+          nextHasPw = true
+        }
+      }
+      if (nextMode !== 'local_only' && !nextHasPw) {
+        return err(400, 'remote_password_required', '开启远程访问前必须设置至少 10 位的访问口令')
+      }
+    }
+    const patch = maskDeep(S.settings as unknown as Record<string, unknown>, rawBody)
+    deepMerge(S.settings as unknown as Record<string, unknown>, patch)
+    if (S.settings.remote) {
+      S.settings.remote.has_password = nextHasPw
+      if (clearPw) S.settings.remote.access_password = ''
+    }
+    ensureMobileSettings(S.settings)
+    return ok(clone(S.settings))
+  }],
+  ['GET', /^\/config\/remote\/detect-network$/, async () => {
+    await new Promise((res) => setTimeout(res, 260))
+    return ok({
+      ok: true,
+      lan_ip: '192.168.1.88',
+      tailnet_ip: '100.88.12.34',
+      port: 8765,
+      lan_url: 'http://192.168.1.88:8765',
+      tailnet_url: 'http://100.88.12.34:8765',
+    })
+  }],
+  ['POST', /^\/auth\/login$/, ({ body }) => {
+    const pw = String(((body ?? {}) as { password?: unknown }).password ?? '')
+    if (pw.length < 10) return err(401, 'invalid_password', '访问口令不正确')
+    return ok({ ok: true, authenticated: true, expires_in: 604800 })
+  }],
+  ['POST', /^\/auth\/logout$/, () => ok({ ok: true, authenticated: false })],
   ['GET', /^\/config\/llm\/detect-cli$/, () => ok({
     ok: true,
     clis: {

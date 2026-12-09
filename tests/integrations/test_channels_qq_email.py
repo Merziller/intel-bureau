@@ -26,8 +26,11 @@ def test_qq_private_success(tmp_path):
     req = http.requests[0]
     body = json.loads(req.content)
     assert req.url.path == "/send_private_msg" and req.headers["Authorization"] == "Bearer tk"
-    assert body["user_id"] == "10001" and body["message"][0]["type"] == "text"
-    assert body["message"][0]["data"]["text"].startswith("情报局")
+    assert body["user_id"] == "10001" and body["message"][0]["type"] == "image"
+    assert body["message"][0]["data"]["file"].startswith("base64://")
+    assert body["message"][-1]["type"] == "text"
+    assert body["message"][-1]["data"]["text"].startswith("情报局")
+    assert "127.0.0.1" not in body["message"][-1]["data"]["text"]
 
 
 def test_qq_group_business_and_network_failure(tmp_path):
@@ -45,12 +48,15 @@ def test_qq_segments_max_six_with_note(tmp_path):
     text = "\n".join("第%d段 " % i + "字" * 700 for i in range(30))
     parts = plan_qq_parts(text, "http://127.0.0.1:8765/#/reports/x")
     assert len(parts) == 6 and all(len(p) <= 1500 for p in parts)
-    assert MORE_NOTE in parts[-1] and "http://127.0.0.1:8765" in parts[-1]
-    ch, http = qq(tmp_path, lambda r: ok_json({"status": "ok", "retcode": 0, "data": {"message_id": 1}}))
+    assert MORE_NOTE in parts[-1] and "http://127.0.0.1:8765" not in parts[-1]
+    parts_pub = plan_qq_parts(text, "https://intel.example.com/#/reports/x")
+    assert MORE_NOTE in parts_pub[-1] and "https://intel.example.com/#/reports/x" in parts_pub[-1]
+    ch, http = qq(tmp_path, lambda r: ok_json({"status": "ok", "retcode": 0, "data": {"message_id": 1}}),
+                  {"target_type": "private", "target_id": "10001", "qq_style": "compact_text"})
     res = run(ch.send(make_report(summary_text=text)))
     assert res.ok and res.parts == 6 and len(http.requests) == 6
     texts = [json.loads(r.content)["message"][0]["data"]["text"] for r in http.requests]
-    assert texts[0].startswith("[1/6] ") and all(len(t) <= 1500 for t in texts)
+    assert texts[0].startswith("[1/6] ") and all(len(t) <= 1500 and "127.0.0.1" not in t for t in texts)
     assert "完整内容请在工作台查看" in texts[-1]
     assert QQOneBotChannel.part_interval == 1.5
 
@@ -91,9 +97,11 @@ def test_email_success_html_and_attachment(tmp_path):
     assert (host, port, user) == ("smtp.qq.com", 465, "123@qq.com")
     assert msg["To"] == "a@example.com, b@example.com" and msg["Subject"].startswith("情报局")
     html = msg.get_body(("html",)).get_content()
-    assert "<li>一条判断</li>" in html and 'href="http://127.0.0.1:8765/#/reports/r-20261028"' in html
-    att = next(msg.iter_attachments())
-    assert att.get_filename().endswith(".md") and "完整报告" in att.get_content()
+    assert "一条判断</li>" in html and "max-width:640px" in html and "127.0.0.1" not in html
+    atts = list(msg.iter_attachments())
+    assert len(atts) == 2
+    assert atts[0].get_filename().endswith(".md") and "完整报告" in atts[0].get_content()
+    assert atts[1].get_filename().endswith("report-mobile.html") and "127.0.0.1" not in atts[1].get_content()
 
 
 def test_email_auth_failure_and_retry(tmp_path):

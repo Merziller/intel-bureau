@@ -160,6 +160,11 @@ research:                  # v2：联网扩展（需要 privacy.cloud_llm_consen
   per_article_queries: 2   # 每篇专题的检索词个数（2~3）
   github_enrich: true      # GitHub 链接补星数、语言、简介
   x_enrich: true           # X 链接补点赞、转发
+  allow_tun_fake_ip: true  # 开启系统 TUN 虚拟网卡（198.18.0.0/15）时，直连公共 DoH 验真公网 IP 后放行
+  doh_endpoints:           # IP 字面量公共 DoH 节点（绕过本机 TUN DNS 劫持做 SSRF 验真）
+    - https://223.5.5.5/resolve
+    - https://223.6.6.6/resolve
+  proxy_url: ""            # 可选本地代理（仅对 GitHub / X 6 域白名单生效；含凭据时自动存入 secrets.yaml）
   # 密钥在 secrets.yaml：research.deepseek_api_key（留空复用 llm.openai_compat.api_key）、research.github_token（可选）
 
 media:                     # v2：群图片和文件
@@ -174,3 +179,19 @@ privacy:
   desensitize: [phone, email, idcard, bankcard, wechat_id]
   retention_days: 30       # 原始消息保留天数（演示数据不受影响）
   live_preview: false      # 实时上报事件里是否带发言人和前 30 字预览
+
+delivery:                  # 手机端推送与死链防护（默认零服务器开箱即用）
+  hide_loopback_links: true # 本机模式下隐藏 127.0.0.1 / localhost 打不开的工作台死链
+  feishu_doc_fallback: single # 飞书知识库写入失败时的降级策略：single（单篇云文档） / none
+  mobile_html:
+    enabled: true          # 归档时同步生成零依赖离线手机单页 <report_id>.mobile.html
+    max_size_kb: 1536      # 离线手机单页大小上限（KB）
+  qq_style: image_brief    # QQ 推送防封形态：image_brief（竖版高清长图） / html_file / compact_text
+  embed_top_netdisk: 10    # 手机推送内嵌可复制网盘资源条数（0~30）
+
+remote:                    # 可选远程访问工作台（默认仅本机；切换远程前须设置 ≥10 位访问口令）
+  mode: local_only         # local_only / lan / tailnet / public_tunnel
+  public_base_url: ""      # 远程访问根地址（如 http://192.168.x.x:8765 或 https://your-domain.example）
+  share_link_ttl_hours: 72 # 单篇公开报告只读签名短链有效期（小时；0 表示关闭）
+  allow_confidential_remote: false # 默认禁止通过远程接口访问涉密签约群内参
+  # 密钥在 secrets.yaml：remote.access_password_hash、remote.share_signing_key、remote.confidential_key

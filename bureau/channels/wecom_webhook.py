@@ -13,6 +13,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from bureau.channels.base import Channel, split_text
 from bureau.contracts import ConfigField, DeliveryResult, ReportPayload
+from bureau.core.channel_service import (
+    CONFIDENTIAL_BLOCK_MSG,
+    delivery_cfg,
+    is_confidential_report,
+    resolve_channel_urls,
+    sanitize_no_loopback,
+)
 from bureau.integrations.push_common import (DeliveryPlan, PartOutcome, SendError, deliver_parts, http_status_error,
                                              post_json, report_markdown)
 
@@ -58,23 +65,58 @@ class WecomWebhookChannel(Channel):
         return errors
 
 
+    def _build_chunks(self, report: ReportPayload, urls: dict[str, str | None], *,
+                      max_netdisk: int, hide_loopback: bool) -> list[str]:
+        chunks: list[str] = []
+        try:
+            from bureau.pipeline.mobile_digest import render_wecom_chunks
+
+            chunks = list(render_wecom_chunks(
+                report,
+                doc_url=urls["doc_url"],
+                remote_url=urls["remote_url"],
+                max_bytes=3800,
+                max_netdisk=max_netdisk,
+            ) or [])
+        except ImportError:
+            md = sanitize_no_loopback(report_markdown(report), hide_loopback=hide_loopback)
+            if urls["best_url"] and urls["best_url"] not in md:
+                md = md.rstrip() + f"\n\n👉 [查看今日风向标]({urls['best_url']})"
+            if not md.lstrip().startswith("#"):
+                md = f"# {report.title}\n\n{md}"
+            chunks = split_text(md, MAX_BYTES - PREFIX_RESERVE, measure="bytes")[:2]
+
+        cleaned: list[str] = []
+        for c in chunks:
+            s = sanitize_no_loopback(str(c or ""), hide_loopback=hide_loopback)
+            if not s:
+                continue
+            if len(s.encode("utf-8")) > MAX_BYTES - PREFIX_RESERVE:
+                cleaned.extend(split_text(s, MAX_BYTES - PREFIX_RESERVE, measure="bytes"))
+            else:
+                cleaned.append(s)
+        return cleaned[:2]
+
     async def send(self, report: ReportPayload) -> DeliveryResult:
+        if is_confidential_report(report):
+            return self.result(False, CONFIDENTIAL_BLOCK_MSG)
         errors = self.validate()
         if errors:
             return self.result(False, "；".join(errors))
         url = self._url() or ""
         key = parse_qs(urlsplit(url).query).get("key", [""])[0]
         msgtype = "markdown" if self.ctx.settings.get("msgtype") == "markdown" else "markdown_v2"
-        md = report_markdown(report)
-        if not md.lstrip().startswith("#"):
-            md = f"# {report.title}\n\n{md}"
-        parts = split_text(md, MAX_BYTES, measure="bytes")
-        if len(parts) > 1:
-            parts = split_text(md, MAX_BYTES - PREFIX_RESERVE, measure="bytes")
+        urls = resolve_channel_urls(self.ctx, report)
+        hide_loopback = bool(delivery_cfg(self.ctx, "hide_loopback_links", True))
+        max_netdisk = max(1, min(30, int(delivery_cfg(self.ctx, "embed_top_netdisk", 10) or 10)))
+        parts = self._build_chunks(report, urls, max_netdisk=max_netdisk, hide_loopback=hide_loopback)
         total = len(parts)
 
         async def send_one(i: int, text: str) -> PartOutcome:
-            content = text if total == 1 else f"（{i + 1}/{total}）\n{text}"
+            prefix = f"（{i + 1}/{total}）"
+            content = text if total == 1 or text.startswith(prefix) else f"{prefix}\n{text}"
+            if len(content.encode("utf-8")) > MAX_BYTES:
+                content = content.encode("utf-8")[:MAX_BYTES].decode("utf-8", errors="ignore")
             status, data = await post_json(url, {"msgtype": msgtype, msgtype: {"content": content}},
                                            transport=self.transport, secrets=(url, key), service="企业微信")
             if not isinstance(data, dict):

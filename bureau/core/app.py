@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets as _secrets
 from datetime import datetime
 from typing import Any
 
@@ -41,6 +42,7 @@ class AppContext:
         self.overview_cache: dict[str, Any] = {}
         from bureau.core.presence import Presence
         self.presence = Presence()
+        self.sync_netsafe_config()
         bootstrap_defaults(self)
 
     @property
@@ -64,6 +66,94 @@ class AppContext:
 
     def dashboard_url(self) -> str:
         return str(self.config.get("app.dashboard_url") or f"http://127.0.0.1:{self.port}").rstrip("/")
+
+    def sync_netsafe_config(self) -> None:
+        """将 research 网络防护配置（TUN Fake-IP DoH 验真、6 域白名单代理）同步至 netsafe。"""
+        from bureau.integrations.netsafe import DEFAULT_DOH_ENDPOINTS, configure_netsafe
+
+        allow_tun = bool(self.config.get("research.allow_tun_fake_ip", False))
+        doh = self.config.get("research.doh_endpoints", list(DEFAULT_DOH_ENDPOINTS))
+        proxy_url = str(
+            self.config.secret("research.proxy_url") or self.config.get("research.proxy_url") or ""
+        ).strip()
+        configure_netsafe(
+            allow_tun_fake_ip=allow_tun,
+            proxy_url=proxy_url,
+            doh_endpoints=doh if isinstance(doh, list) else DEFAULT_DOH_ENDPOINTS,
+        )
+
+    def delivery_config(self) -> dict[str, Any]:
+        """读取手机端推送配置（含默认值兜底）。"""
+        raw = self.config.get("delivery", {}) or {}
+        if not isinstance(raw, dict):
+            raw = {}
+        mh = raw.get("mobile_html") if isinstance(raw.get("mobile_html"), dict) else {}
+        return {
+            "hide_loopback_links": bool(raw.get("hide_loopback_links", True)),
+            "feishu_doc_fallback": str(raw.get("feishu_doc_fallback") or "single"),
+            "mobile_html": {
+                "enabled": bool(mh.get("enabled", True)),
+                "max_size_kb": int(mh.get("max_size_kb", 1536) or 1536),
+            },
+            "qq_style": str(raw.get("qq_style") or "image_brief"),
+            "embed_top_netdisk": int(raw.get("embed_top_netdisk", 10) if raw.get("embed_top_netdisk") is not None else 10),
+        }
+
+    def remote_config(self) -> dict[str, Any]:
+        """读取远程访问配置（不含密钥明文）。"""
+        raw = self.config.get("remote", {}) or {}
+        if not isinstance(raw, dict):
+            raw = {}
+        mode = str(raw.get("mode") or "local_only").strip().lower()
+        if mode not in ("local_only", "lan", "tailnet", "public_tunnel"):
+            mode = "local_only"
+        raw_ttl = raw.get("share_link_ttl_hours", 72)
+        try:
+            ttl = int(72 if raw_ttl is None else raw_ttl)
+        except (TypeError, ValueError):
+            ttl = 72
+        return {
+            "mode": mode,
+            "public_base_url": str(raw.get("public_base_url") or "").strip(),
+            "share_link_ttl_hours": max(0, ttl),
+            "allow_confidential_remote": bool(raw.get("allow_confidential_remote", False)),
+        }
+
+    def remote_mode(self) -> str:
+        return str(self.remote_config()["mode"])
+
+    def has_remote_password(self) -> bool:
+        stored = str(self.config.secret("remote.access_password_hash") or "").strip()
+        return stored.startswith("pbkdf2_sha256$") and stored.count("$") == 3
+
+    def ensure_share_signing_key(self) -> str:
+        """懒生成并持久化只读报告短链 HMAC 签名密钥（存入 secrets.yaml）。"""
+        existing = str(self.config.secret("remote.share_signing_key") or "").strip()
+        if existing:
+            return existing
+        key = _secrets.token_urlsafe(32)
+        self.config.update_secrets({"remote": {"share_signing_key": key}})
+        return key
+
+    def ensure_confidential_key(self) -> str:
+        """懒生成并持久化涉密接口独立高熵密钥 X-Confidential-Key（永不下发 /api/session）。"""
+        existing = str(self.config.secret("remote.confidential_key") or "").strip()
+        if existing:
+            return existing
+        key = _secrets.token_urlsafe(32)
+        self.config.update_secrets({"remote": {"confidential_key": key}})
+        return key
+
+    def resolve_public_url(
+        self,
+        raw_url: str | None = None,
+        *,
+        report_id: str | None = None,
+        confidential: bool = False,
+    ) -> str | None:
+        from bureau.core.public_url import resolve_public_url as _resolve_public_url
+
+        return _resolve_public_url(self, raw_url, report_id=report_id, confidential=confidential)
 
     def close(self) -> None:
         self.db.close()

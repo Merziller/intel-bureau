@@ -16,6 +16,13 @@ from pathlib import Path
 
 from bureau.channels.base import Channel, split_text
 from bureau.contracts import ConfigField, DeliveryResult, ReportPayload
+from bureau.core.channel_service import (
+    CONFIDENTIAL_BLOCK_MSG,
+    delivery_cfg,
+    is_confidential_report,
+    resolve_channel_urls,
+    sanitize_no_loopback,
+)
 from bureau.integrations.lark_cli import INSTALL_HINT, LarkCli, LarkCliError
 from bureau.integrations.push_common import (DeliveryPlan, PartOutcome, SendError, deliver_parts, idempotency_key,
                                              report_markdown)
@@ -58,7 +65,36 @@ class FeishuAppChannel(Channel):
         return self.cli
 
 
+    def _render_body(self, report: ReportPayload, urls: dict[str, str | None], *,
+                     max_netdisk: int, hide_loopback: bool) -> str:
+        md = ""
+        try:
+            from bureau.pipeline.mobile_digest import render_wechat_rich
+
+            md = render_wechat_rich(
+                report,
+                mode="markdown",
+                doc_url=urls["doc_url"],
+                remote_url=urls["remote_url"],
+                max_bytes=PART_BYTES - 500,
+                max_netdisk=max_netdisk,
+            )
+        except ImportError:
+            md = report_markdown(report)
+        md = sanitize_no_loopback(md or report_markdown(report), hide_loopback=hide_loopback)
+        doc_url = urls["doc_url"]
+        wiki_url = urls["wiki_url"]
+        if doc_url and doc_url.startswith("https://") and doc_url not in md:
+            md = md.rstrip() + f"\n\n👉 [查看今日风向标]({doc_url})"
+        if wiki_url and wiki_url.startswith("https://") and wiki_url != doc_url and wiki_url not in md:
+            md = md.rstrip() + f"\n📚 [知识库目录]({wiki_url})"
+        if not md.lstrip().startswith("#"):
+            md = f"## {report.title}\n\n{md}"
+        return md
+
     async def send(self, report: ReportPayload) -> DeliveryResult:
+        if is_confidential_report(report):
+            return self.result(False, CONFIDENTIAL_BLOCK_MSG)
         errors = self.validate()
         if errors:
             return self.result(False, "；".join(errors))
@@ -68,14 +104,10 @@ class FeishuAppChannel(Channel):
         ttype = str(self.ctx.settings.get("target_type") or "user_id")
         flag = "--user-id" if ttype == "user_id" else "--chat-id"
         target = str(self.ctx.settings["target_id"]).strip()
-        md = report_markdown(report)
-        # v2：文档类通道（飞书知识库）先投递，链接在 doc_links 里；正文还没带上时补一行「查看今日风向标」
-        links = report.doc_links or {}
-        doc_url = str(links.get("feishu_doc") or next((v for v in links.values() if v), "") or "").strip()
-        if doc_url.startswith("https://") and doc_url not in md:
-            md = md.rstrip() + f"\n\n👉 [查看今日风向标]({doc_url})"
-        if not md.lstrip().startswith("#"):
-            md = f"## {report.title}\n\n{md}"
+        urls = resolve_channel_urls(self.ctx, report)
+        hide_loopback = bool(delivery_cfg(self.ctx, "hide_loopback_links", True))
+        max_netdisk = max(1, min(30, int(delivery_cfg(self.ctx, "embed_top_netdisk", 10) or 10)))
+        md = self._render_body(report, urls, max_netdisk=max_netdisk, hide_loopback=hide_loopback)
         parts = split_text(md, PART_BYTES, measure="bytes")
         total = len(parts)
         tmp_root = Path(self.ctx.data_dir) / "tmp"

@@ -36,19 +36,60 @@ def _app(console: bool = False, port: int | None = None) -> Any:
 
 
 # ---------------------------------------------------------------- serve
+def validate_serve_binding(ctx: Any, cli_host: str | None = None) -> str:
+    """Fail-Closed 启动校验：未设 ≥10 位远程口令时，严禁启用非 local_only 模式或绑定非回环地址。"""
+    from bureau.core.security import is_loopback
+
+    remote_mode = ctx.remote_mode() if hasattr(ctx, "remote_mode") else str(
+        ctx.config.get("remote.mode", "local_only") or "local_only"
+    ).strip().lower()
+    has_pw = ctx.has_remote_password() if hasattr(ctx, "has_remote_password") else bool(
+        str(ctx.config.secret("remote.access_password_hash") or "").strip().startswith("pbkdf2_sha256$")
+    )
+
+    if remote_mode != "local_only" and not has_pw:
+        raise ValueError(
+            f"Fail-Closed 安全拦截：remote.mode={remote_mode} 但未设置 ≥10 位远程访问口令，拒绝启动。"
+            "请先将 remote.mode 改回 local_only，或通过工作台设置 ≥10 位远程访问口令后再启动。"
+        )
+
+    cfg_host = str(ctx.config.get("app.host", "127.0.0.1") or "127.0.0.1").strip()
+    if cli_host and str(cli_host).strip():
+        bind_host = str(cli_host).strip()
+    elif cfg_host not in ("", "127.0.0.1", "localhost"):
+        bind_host = cfg_host
+    elif remote_mode in ("lan", "tailnet"):
+        bind_host = "0.0.0.0"
+    else:
+        bind_host = "127.0.0.1"
+
+    if not is_loopback(bind_host) and (not has_pw or remote_mode == "local_only"):
+        raise ValueError(
+            f"Fail-Closed 安全拦截：禁止在 local_only 模式或无 ≥10 位访问口令时绑定非回环地址（{bind_host}）。"
+        )
+    return bind_host
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     from bureau.api import create_app
 
     ctx = _app(console=True, port=args.port)
-    host = "127.0.0.1"
+    try:
+        host = validate_serve_binding(ctx, getattr(args, "host", None))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr, flush=True)
+        ctx.close()
+        return 1
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     with socket.socket() as s:
-        if s.connect_ex((host, ctx.port)) == 0:
-            print(f"端口 {ctx.port} 已被占用：工作台可能已经在运行。浏览器打开 http://{host}:{ctx.port}")
+        if s.connect_ex((probe_host, ctx.port)) == 0:
+            print(f"端口 {ctx.port} 已被占用：工作台可能已经在运行。浏览器打开 http://{probe_host}:{ctx.port}")
+            ctx.close()
             return 1
-    url = f"http://{host}:{ctx.port}"
-    print(f"情报局工作台启动中：{url}（按 Ctrl+C 停止）", flush=True)
+    url = f"http://{probe_host}:{ctx.port}"
+    print(f"情报局工作台启动中：{url}（监听 {host}:{ctx.port}，按 Ctrl+C 停止）", flush=True)
     if args.open:
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     config = uvicorn.Config(create_app(ctx), host=host, port=ctx.port, log_config=None, access_log=False,
@@ -235,7 +276,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(prog="python -m bureau", description="情报局工作台")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("serve", help="启动工作台服务（127.0.0.1）")
+    s = sub.add_parser("serve", help="启动工作台服务（默认 127.0.0.1）")
+    s.add_argument("--host", default=None, help="监听地址（绑定非回环地址前须开启远程模式并设置 ≥10 位口令）")
     s.add_argument("--port", type=int, default=None)
     s.add_argument("--open", action="store_true", help="启动后打开浏览器")
     s.add_argument("--exit-when-idle", type=float, default=0, metavar="秒",

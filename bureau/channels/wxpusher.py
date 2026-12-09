@@ -14,14 +14,22 @@ from __future__ import annotations
 
 import re
 
-from bureau.channels.base import Channel, split_text
+from bureau.channels.base import Channel
 from bureau.contracts import ConfigField, DeliveryResult, ReportPayload
+from bureau.core.channel_service import (
+    CONFIDENTIAL_BLOCK_MSG,
+    delivery_cfg,
+    is_confidential_report,
+    resolve_channel_urls,
+    safe_is_loopback_url,
+    sanitize_no_loopback,
+)
 from bureau.integrations.push_common import (DeliveryPlan, PartOutcome, SendError, deliver_parts, http_status_error,
-                                             post_json, report_markdown)
+                                             markdown_to_html, post_json, report_markdown)
 
 API_STANDARD = "https://wxpusher.zjiecode.com/api/send/message"
 API_SPT = "https://wxpusher.zjiecode.com/api/send/message/simple-push"
-CONTENT_BYTES = 30000             # Markdown 转 HTML 后会变长，留出一半余量
+CONTENT_BYTES = 24000
 SUMMARY_MAX = 95
 
 
@@ -69,24 +77,46 @@ class WxPusherChannel(Channel):
         return errors
 
 
+    def _render_html(self, report: ReportPayload, urls: dict[str, str | None], *,
+                     max_netdisk: int, hide_loopback: bool) -> str:
+        try:
+            from bureau.pipeline.mobile_digest import render_wechat_rich
+
+            body = render_wechat_rich(
+                report,
+                mode="html",
+                doc_url=urls["doc_url"],
+                remote_url=urls["remote_url"],
+                max_bytes=CONTENT_BYTES,
+                max_netdisk=max_netdisk,
+            )
+        except ImportError:
+            md = sanitize_no_loopback(report_markdown(report), hide_loopback=hide_loopback)
+            body = markdown_to_html(md)
+        return sanitize_no_loopback(body, hide_loopback=hide_loopback)
+
     async def send(self, report: ReportPayload) -> DeliveryResult:
+        if is_confidential_report(report):
+            return self.result(False, CONFIDENTIAL_BLOCK_MSG)
         errors = self.validate()
         if errors:
             return self.result(False, "；".join(errors))
         standard = str(self.ctx.settings.get("mode") or "spt") == "standard"
         token = str(self.ctx.secrets.get("app_token") or "").strip()
         spts = _list(self.ctx.secrets.get("spt"))
-        md = report_markdown(report)
-        if not md.lstrip().startswith("#"):
-            md = f"# {report.title}\n\n{md}"
-        parts = split_text(md, CONTENT_BYTES, measure="bytes")
+        urls = resolve_channel_urls(self.ctx, report)
+        hide_loopback = bool(delivery_cfg(self.ctx, "hide_loopback_links", True))
+        max_netdisk = max(1, min(30, int(delivery_cfg(self.ctx, "embed_top_netdisk", 10) or 10)))
+        html_body = self._render_html(report, urls, max_netdisk=max_netdisk, hide_loopback=hide_loopback)
+        parts = [html_body] if html_body.strip() else []
         total = len(parts)
+        click_url = urls["doc_url"] or urls["wiki_url"] or urls["remote_url"]
 
         async def send_one(i: int, text: str) -> PartOutcome:
             summary = report.title if total == 1 else f"{report.title}（{i + 1}/{total}）"
-            payload: dict[str, object] = {"content": text, "summary": summary[:SUMMARY_MAX], "contentType": 3}
-            if report.dashboard_url and len(report.dashboard_url) <= 1000:
-                payload["url"] = report.dashboard_url
+            payload: dict[str, object] = {"content": text, "summary": summary[:SUMMARY_MAX], "contentType": 2}
+            if click_url and not safe_is_loopback_url(click_url) and len(click_url) <= 1000:
+                payload["url"] = click_url
             if standard:
                 payload["appToken"] = token
                 if _list(self.ctx.settings.get("uids")):

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-/** 推送通道（UI_DESIGN §5 /channels）：通道卡片（启用开关、发送测试、最近结果）+ 新增 / 编辑 */
+/** 推送通道（UI_DESIGN §5 /channels）：手机阅读模式配置 + 通道卡片（启用开关、发送测试、最近结果）+ 新增 / 编辑 */
 import { onMounted, ref } from 'vue'
-import type { ChannelDTO, ChannelKindDTO } from '@/api/types'
+import type { ChannelDTO, ChannelKindDTO, GroupDTO, Paged, SettingsDTO } from '@/api/types'
+import { request } from '@/api/client'
 import { api } from '@/api/endpoints'
 import { live } from '@/stores/live'
 import { notify } from '@/stores/toast'
@@ -10,19 +11,35 @@ import { fmtAgo } from '@/utils/format'
 import HudPanel from '@/components/hud/HudPanel.vue'
 import HudSwitch from '@/components/ui/HudSwitch.vue'
 import ChannelEditor from '@/components/channels/ChannelEditor.vue'
+import MobileDeliveryPanel from '@/components/channels/MobileDeliveryPanel.vue'
 import Icon from '@/components/Icon.vue'
 import { confirm } from '@/components/ui/confirm'
 
 const kinds = ref<ChannelKindDTO[]>([])
 const channels = ref<ChannelDTO[]>([])
+const settings = ref<SettingsDTO | null>(live.settings)
+const confidentialCount = ref(0)
 const editorOpen = ref(false)
 const editing = ref<ChannelDTO | null>(null)
 const testing = ref<string | null>(null)
 
 async function load(): Promise<void> {
-  const [k, c] = await Promise.allSettled([api.channelKinds(), api.channels()])
+  const [k, c, s, nda] = await Promise.allSettled([
+    api.channelKinds(),
+    api.channels(),
+    api.settings({ silent: true }),
+    request<Paged<GroupDTO>>('GET', '/groups', { query: { confidential: true, limit: 200 }, silent: true }),
+  ])
   if (k.status === 'fulfilled') kinds.value = k.value
   if (c.status === 'fulfilled') { channels.value = c.value; live.channels = c.value }
+  if (s.status === 'fulfilled') { settings.value = s.value; live.settings = s.value }
+  if (nda.status === 'fulfilled') {
+    confidentialCount.value = nda.value.items.filter((g) => g.confidential === true).length
+  }
+}
+function onSettingsSaved(s: SettingsDTO): void {
+  settings.value = s
+  live.settings = s
 }
 onMounted(load)
 const kindOf = (k: string) => kinds.value.find((x) => x.kind === k)
@@ -64,6 +81,12 @@ function edit(c: ChannelDTO | null): void { editing.value = c; editorOpen.value 
       <span class="spacer" />
       <button class="btn primary" @click="edit(null)"><Icon name="plus" />新增通道</button>
     </div>
+    <MobileDeliveryPanel
+      v-if="settings"
+      :settings="settings"
+      :confidential-count="confidentialCount"
+      @saved="onSettingsSaved"
+    />
     <div class="cards">
       <HudPanel v-for="c in channels" :key="c.id" lite :title="c.name" :code="c.kind" :accent="channelColor(c.kind, kindOf(c.kind)?.platform_label)">
         <template #actions><HudSwitch :model-value="c.enabled" :label="`启用 ${c.name}`" sr-only @update:model-value="setEnabled(c, $event)" /></template>

@@ -12,14 +12,25 @@
 
 from __future__ import annotations
 
-from bureau.channels.base import Channel, split_text
+import re
+
+from bureau.channels.base import Channel
 from bureau.contracts import ConfigField, DeliveryResult, ReportPayload
+from bureau.core.channel_service import (
+    CONFIDENTIAL_BLOCK_MSG,
+    delivery_cfg,
+    is_confidential_report,
+    resolve_channel_urls,
+    sanitize_no_loopback,
+)
 from bureau.integrations.push_common import (DeliveryPlan, PartOutcome, SendError, deliver_parts, http_status_error,
-                                             post_json, report_markdown)
+                                             markdown_to_html, post_json, report_markdown)
 
 API = "https://www.pushplus.plus/send"
 TITLE_MAX = 100
-CONTENT_MAX = 18000
+CONTENT_MAX_BYTES = 16000
+_RISK_KEYWORDS = ("风控", "敏感", "违规", "外链", "链接", "校验", "拦截", "违禁", "风险", "非法", "blocked", "risk")
+_URL_STRIP_RE = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
 _CODES = {
     900: ("账号已被限制推送（请求次数过多），今天别再重试", False),
     903: ("token 无效，请检查是否复制完整", False),
@@ -31,6 +42,15 @@ _CODES = {
 CHANNEL_OPTIONS = [("wechat", "微信公众号（默认）"), ("webhook", "第三方 Webhook"), ("cp", "企业微信应用"),
                    ("mail", "邮箱"), ("app", "PushPlus App"), ("extension", "浏览器插件 / 桌面端"),
                    ("clawbot", "微信 ClawBot"), ("qq", "QQ 机器人")]
+
+
+def _is_risk_rejection(code: object, msg: str) -> bool:
+    if code == 999:
+        return True
+    if code in (200, 900, 903, 905, 500):
+        return False
+    low = (msg or "").lower()
+    return any(k in low for k in _RISK_KEYWORDS)
 
 
 class PushPlusChannel(Channel):
@@ -54,30 +74,80 @@ class PushPlusChannel(Channel):
                         help="在 PushPlus 个人中心 → 渠道配置里新增后得到的编码"),
         ]
 
+    def _render_html(self, report: ReportPayload, urls: dict[str, str | None], *,
+                     strip_urls: bool, max_netdisk: int, hide_loopback: bool) -> str:
+        try:
+            from bureau.pipeline.mobile_digest import render_wechat_rich
+
+            body = render_wechat_rich(
+                report,
+                mode="html",
+                doc_url=None if strip_urls else urls["doc_url"],
+                remote_url=None if strip_urls else urls["remote_url"],
+                max_bytes=CONTENT_MAX_BYTES,
+                strip_urls=strip_urls,
+                max_netdisk=max_netdisk,
+            )
+        except ImportError:
+            md = sanitize_no_loopback(report_markdown(report), hide_loopback=hide_loopback)
+            if strip_urls:
+                md = _URL_STRIP_RE.sub("（链接已脱敏）", md)
+            body = markdown_to_html(md)
+        body = sanitize_no_loopback(body, hide_loopback=hide_loopback)
+        if strip_urls:
+            body = _URL_STRIP_RE.sub("", body)
+        return body
+
     async def send(self, report: ReportPayload) -> DeliveryResult:
+        if is_confidential_report(report):
+            return self.result(False, CONFIDENTIAL_BLOCK_MSG)
         errors = self.validate()
         if errors:
             return self.result(False, "；".join(errors))
         token = str(self.ctx.secrets["token"]).strip()
-        parts = split_text(report_markdown(report), CONTENT_MAX)
+        urls = resolve_channel_urls(self.ctx, report)
+        hide_loopback = bool(delivery_cfg(self.ctx, "hide_loopback_links", True))
+        max_netdisk = max(1, min(30, int(delivery_cfg(self.ctx, "embed_top_netdisk", 10) or 10)))
+        html_body = self._render_html(report, urls, strip_urls=False, max_netdisk=max_netdisk,
+                                      hide_loopback=hide_loopback)
+        parts = [html_body] if html_body.strip() else []
         total = len(parts)
         s = self.ctx.settings
 
-        async def send_one(i: int, text: str) -> PartOutcome:
-            title = report.title if total == 1 else f"{report.title}（{i + 1}/{total}）"
-            payload = {"token": token, "title": title[:TITLE_MAX], "content": text, "template": "markdown"}
+        def _make_payload(title: str, content: str) -> dict[str, str]:
+            payload = {"token": token, "title": title[:TITLE_MAX], "content": content, "template": "html"}
             for k in ("topic", "channel", "option"):
                 if str(s.get(k) or "").strip():
                     payload[k] = str(s[k]).strip()
-            status, data = await post_json(API, payload, transport=self.transport, secrets=(token,), service="PushPlus")
+            return payload
+
+        async def send_one(i: int, text: str) -> PartOutcome:
+            title = report.title if total == 1 else f"{report.title}（{i + 1}/{total}）"
+            status, data = await post_json(API, _make_payload(title, text), transport=self.transport,
+                                           secrets=(token,), service="PushPlus")
             if not isinstance(data, dict):
                 raise http_status_error(status, "PushPlus") if status >= 400 else SendError("PushPlus 返回格式异常")
             code = data.get("code")
             if code == 200:
                 return PartOutcome(external_id=str(data.get("data") or "") or None,
                                    note="PushPlus 已受理（异步发送，可用流水号在官网查询结果）")
-            msg, retry = _CODES.get(code, (None, False))
             raw = str(data.get("msg") or "")[:120]
+            if _is_risk_rejection(code, raw):
+                fallback_html = self._render_html(report, urls, strip_urls=True, max_netdisk=max_netdisk,
+                                                  hide_loopback=True)
+                st2, d2 = await post_json(API, _make_payload(title, fallback_html), transport=self.transport,
+                                          secrets=(token,), service="PushPlus")
+                if isinstance(d2, dict) and d2.get("code") == 200:
+                    return PartOutcome(external_id=str(d2.get("data") or "") or None,
+                                       note="触发风控校验，已自动降级为脱敏去链接纯口令版送达（PushPlus 异步发送）")
+                if not isinstance(d2, dict) and st2 >= 400:
+                    raise http_status_error(st2, "PushPlus")
+                code2 = d2.get("code") if isinstance(d2, dict) else code
+                raw2 = str((d2 or {}).get("msg") or "")[:120] if isinstance(d2, dict) else raw
+                msg2, _ = _CODES.get(code2, (None, False))
+                raise SendError(f"PushPlus 降级重试仍失败（错误 {code2}）：{msg2 or raw2 or '未知原因'}",
+                                retryable=False, code=code2)
+            msg, retry = _CODES.get(code, (None, False))
             raise SendError(f"PushPlus 返回错误 {code}：{msg or raw or '未知原因'}", retryable=retry, code=code)
 
         return await deliver_parts(DeliveryPlan(self, report, parts, unit="条", interval=self.part_interval), send_one)
