@@ -13,6 +13,7 @@ __pycache__/
 
 # 第三方工具与参考源码（由脚本在本地下载，不进仓库）
 /third_party/
+/release-media/
 
 # 前端
 web/node_modules/

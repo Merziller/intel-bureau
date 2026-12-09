@@ -1,179 +1,187 @@
 # 飞书接入指南
 
-飞书通过官方命令行工具 **lark-cli**（npm 包 `@larksuite/cli`）接入。读消息有两种身份：
+《禾杨情报局》通过飞书官方命令行工具 **lark-cli**（npm 包 `@larksuite/cli`）以**只读方式**采集飞书群消息，并可复用同一套工具向飞书私聊、群聊或飞书知识库推送「每日风向标」。
 
-| 身份 | 能读哪些群 | 需要做什么 |
-|---|---|---|
-| **用户身份（推荐）** | 你本人所在的全部群 | 在终端运行一次 `lark-cli auth login` 授权 |
-| 机器人身份 | 只有机器人被拉进去的群 | 把应用机器人拉进要监控的群 |
+工作台支持两种读取身份（对应 `sources.feishu.lark_cli.identity`）：
 
-## 一、安装 lark-cli
+| 读取身份 | 能读哪些群 | 授权与前置条件 | 推荐度 |
+|---|---|---|---|
+| **用户身份（`user`，默认）** | 你本人所在的全部群（含历史群，无需拉机器人进群） | 浏览器扫码完成一次 OAuth 授权，支持一键运行 `飞书重新授权.bat` 续期 | **强烈推荐** |
+| **机器人身份（`bot`）** | 仅能读取已把该应用机器人拉进去的群 | 需在飞书开发者后台给应用开通群消息权限，并手动把机器人拉入每个目标群 | 仅在不便用个人授权时选用 |
 
-lark-cli **不在仓库里**，用官方 npm 包安装（需要 Node.js 20 以上），也可以直接用官方发布的二进制。
+---
 
-在项目根目录打开 PowerShell，运行：
+## 一、安装与初始化 lark-cli
+
+> 本仓库**不附带**第三方二进制。安装脚本会从官方源下载并校验 SHA-256。
+
+### 1. 安装 lark-cli
+
+- **Windows（需要 Node.js 20+）**：
+  - 方式 1：双击项目根目录的 `安装接入工具.bat`，输入 `3`。
+  - 方式 2：在项目根目录打开 PowerShell 执行：
+    ```powershell
+    powershell -ExecutionPolicy Bypass -File scripts\tools\get-lark-cli.ps1
+    ```
+    脚本会将 `@larksuite/cli@1.0.100` 安装到 `third_party\tools\lark-cli\`，完成后自动打印版本与当前登录状态。
+- **macOS（自动识别 arm64 / amd64，无需 npm）**：
+  - 双击 `安装接入工具.command` 选 `3`，或运行：
+    ```bash
+    bash scripts/tools/install-bundled-tools-mac.sh feishu
+    ```
+    二进制会解压到 `third_party/tools/lark-cli/bin/lark-cli`。
+
+> 如果你本机此前已经全局装过 `lark-cli`，工作台也能直接复用。自动查找顺序：工作台填写的 `cli_path` → 系统 `PATH` → `third_party/tools/lark-cli/`（Windows 会自动穿透 `.cmd` 外壳定位原生 `lark-cli.exe`）→ 本机其它工具自带的 `lark-cli`。
+
+### 2. 首次初始化飞书应用（`config init`）
+
+如果你是第一次在本机使用 `lark-cli`、尚未绑定飞书自建应用，请先执行一次初始化向导（已经配置过则跳过）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\tools\get-lark-cli.ps1
-```
-
-脚本会把 lark-cli 1.0.100 装到 `third_party\tools\lark-cli\`，并打印当前登录状态。
-（如果你电脑上已经有 lark-cli，工作台也能自动找到。查找顺序：设置里填的路径 → PATH →
-`third_party\tools\lark-cli` → 环境里其它位置的 lark-cli。）
-
-第一次使用、还没有配置飞书应用时，运行：
-
-```powershell
+# Windows（项目内安装路径）
 third_party\tools\lark-cli\node_modules\@larksuite\cli\bin\lark-cli.exe config init
 ```
 
-按提示完成。已经配置过就跳过这一步。
-
-## 二、方式 A：授权用户身份（推荐）
-
-1. 在终端运行（下文的 `lark-cli` 都指上面那个 `lark-cli.exe` 的完整路径）：
-   ```powershell
-   lark-cli auth login --domain im
-   ```
-   - `--domain im` 只申请消息和群相关的权限；不加参数会申请全部业务的权限。
-   - 想同时把风向标写进飞书知识库（见「六、飞书知识库树」），改成 `--domain im,docs,wiki`；
-     只写单篇云文档时 `--domain im,docs` 就够。
-2. 浏览器会打开飞书授权页，用**你本人的账号**确认授权。
-3. 回到终端，运行下面的命令确认「用户身份」显示 ready：
-   ```powershell
-   lark-cli auth status
-   ```
-4. 用户授权会过期。工作台「情报源」页提示「用户授权已过期」时，重复第 1 步即可。
-
-## 三、方式 B：把机器人拉进群
-
-1. 在飞书里打开要监控的群 → 群设置 →「群机器人」→「添加机器人」→ 选择你的应用机器人。
-2. 每个要监控的群都要拉一次。
-3. 应用需要在飞书开发者后台开通读取群消息的权限（如 `im:message.group_msg`、`im:chat:read`）。
-   权限不够时，工作台会提示缺哪些权限。
-
-## 四、在工作台里配置
-
-1. 工作台 →「情报源」→ 飞书，适配器选 **飞书官方 lark-cli**。
-2. 「读取身份」选「用户身份」或「机器人身份」；「lark-cli 路径」一般留空。
-3. 点「测试」：
-
-   | 提示 | 怎么办 |
-   |---|---|
-   | lark-cli 用户身份可用 | 完成 |
-   | 用户授权已过期 / 未登录 | 在终端运行 `lark-cli auth login` 重新授权 |
-   | 机器人身份可用，但机器人不在任何群里 | 把机器人拉进要监控的群，或改用用户身份 |
-   | 没有找到 lark-cli | 回到第一步安装 |
-   | 缺少权限：… | 用户身份：按提示运行 `lark-cli auth login --scope "…"`；机器人身份：到开发者后台开通 |
-
-4. 点「刷新群列表」，把要监控的群加入白名单。
-
-说明：lark-cli 返回的消息时间只精确到分钟，工作台会把每个窗口起点所在的那一分钟也取回来，
-重复的消息按消息 ID 去重。
-
-## 五、日报推送到飞书
-
-两种方式可以同时用：
-
-### 方式 1：机器人私聊你（「飞书应用机器人（lark-cli）」通道）
-
-1. 查你自己的 open_id：运行 `lark-cli auth status`，看用户身份里的 `openId`（`ou_` 开头）。
-   如果用户身份没有授权，也可以在飞书开发者后台「API 调试台」里查。
-2. 确认你在应用的「可用范围」内（开发者后台 → 应用发布 → 可用范围）。
-3. 工作台 →「推送」→ 新增「飞书应用机器人（lark-cli）」：
-   - 发送到：私聊某人（open_id）
-   - 接收方 ID：你的 `ou_…`
-   想发到群就选「群聊」，填 `oc_…`（机器人要先在群里；群 ID 可用 `lark-cli im +chat-search --query 群名` 查）。
-4. 点「发送测试」。
-
-### 方式 2：群 Webhook（「飞书群机器人（Webhook）」通道）
-
-不需要应用权限，适合发到某个群：
-
-1. 飞书群 → 群设置 →「群机器人」→「添加机器人」→「自定义机器人」。
-2. 安全设置里选「签名校验」，复制密钥。（如果选「自定义关键词」，请加入关键词「情报局」。）
-3. 复制 Webhook 地址。
-4. 工作台 →「推送」→ 新增「飞书群机器人（Webhook）」，填 Webhook 地址和签名密钥，点「发送测试」。
-
-## 六、飞书知识库树（「飞书文档 / 知识库」通道）
-
-这个通道把每天的风向标写进飞书。它有两种写入方式（设置项「写入方式」）。
-
-### 两种模式
-
-**知识库树（`wiki`，默认）**：按天组织成一棵树。
-
-```
-情报局知识库                      ← 知识空间
-└─ 每日风向标                     ← 节点
-   └─ 2026-10-30（今日风向标）    ← 当天总览：今日总览 + 专题目录（带直达链接）+ 资源库 + 快讯
-      ├─ 01-{专题标题}            ← 每篇专题一篇子文档，正文是完整的专题文章
-      ├─ 02-{专题标题}
-      └─ …
+```bash
+# macOS（项目内安装路径）
+third_party/tools/lark-cli/bin/lark-cli config init
 ```
 
-- 写入顺序：空间 → 「每日风向标」→ 当天总览页（先写初稿）→ 各篇专题 → 用带专题链接的终稿覆盖总览页。
-- 专题里的图片尽力插入到文末的「图片」小节，每篇最多 6 张。插入失败时写一行「图片见工作台」。
-- 中途失败（比如网络断了）时，再次投递只补建没完成的部分，不会重复建文档。每一步的结果按报告 ID
-  记在 `data/cache/feishu_wiki.json`。
-- 同一天如果有第二份报告，总览页标题会加上「（第 2 版）」。
-- 投递结果里的链接是当天总览页。工作台会把它放进推送消息，飞书私聊消息末尾也会多一行「👉 查看今日风向标」。
+按终端和浏览器提示完成应用创建/绑定即可。
 
-**单篇文档（`single`）**：v1 的做法，整份报告写成一篇云文档，投递结果里带文档链接。
-以前在「父文件夹 / 知识库节点 token」或「父节点位置」里填过值、又没有选写入方式的通道，
-会继续按单篇文档写，行为不变。想改用知识库树，把写入方式改成「知识库树」即可。
+---
 
-### 知识空间会自动创建
+## 二、用户身份授权（`identity=user`，推荐）
 
-「知识空间 ID」留空时，通道会先找你能访问的、名字叫「情报局知识库」的空间：
+### 方式 1：一键双击 `飞书重新授权.bat`（最省心）
 
-- 找到了就直接用。
-- 找不到就新建一个（只有**用户身份**能建空间）。
-- 用到的 space_id 记在 `data/cache/feishu_wiki.json`，以后不再查找。
+首次授权或后续刷新令牌过期时，直接双击项目根目录的：
 
-「每日风向标」节点同理：没有就新建，有同名节点就复用。
+- **Windows**：`飞书重新授权.bat`（底层调用 `scripts\feishu-reauth.ps1`）
+- **macOS**：`飞书重新授权.command`（底层调用 `scripts/feishu-reauth-mac.sh`）
 
-### 指定已有的空间或页面
+脚本会自动完成三步闭环：
+1. 调用 `lark-cli auth login --domain im,docs --no-wait --json` 生成设备流授权链接（有效期 10 分钟），并自动在默认浏览器中打开；
+2. 等待你在浏览器确认登录本人飞书账号并点击「**授权**」（此期间不要关闭终端窗口）；
+3. 授权完成后打印：
+   - **访问令牌到期时间（`expiresAt`）**：约 2 小时，到期后 `lark-cli` 会自动用刷新令牌无感续期，无需人工干预；
+   - **刷新令牌到期时间（`refreshExpiresAt`）**：通常约 7 天，过期前或过期后再双击本脚本即可；
+   - 若工作台正在运行，脚本会自动调用 `/api/platforms/feishu/test` 刷新连接状态，**工作台不需要重启**。
 
-- **知识空间 ID**：填纯数字的 space_id。可以在终端运行 `lark-cli wiki +space-list --as user` 查看，
-  也可以在空间的设置页地址里找到。
-- **「每日风向标」节点**：想把每天的页面放到某个已有页面下面，就填这个页面的知识库链接
-  （`https://xxx.feishu.cn/wiki/...`）或 node_token。填了它就不需要再填空间 ID。
-- **飞书网页地址**（可选）：如 `https://xxx.feishu.cn`，用来生成知识库页面链接；
-  留空时会从飞书返回的文档链接里自动识别。
+> **实用脚本参数**（命令行调试用）：
+> - Windows：`powershell -ExecutionPolicy Bypass -File scripts\feishu-reauth.ps1 -StatusOnly`（只查状态）、`-NoBrowser`（只打印链接不弹窗）、`-UrlOnly`（只生成链接测试）；
+> - macOS：`bash scripts/feishu-reauth-mac.sh --status-only` / `--no-browser` / `--url-only`。
 
-### 需要的权限
+### 方式 2：终端手动授权（需要飞书知识库树时必看）
 
-你之前已经授权过 `im` 和 `docs` 两类权限。知识库树还需要 **wiki** 权限，在终端补一次授权：
+> **重要提示**：`飞书重新授权.bat` 默认授权 `im,docs` 两个域（满足「采集群消息 + 写单篇云文档」）。如果你还要使用「飞书文档 / 知识库」推送通道的默认 **知识库树（`wiki`）** 模式，请在终端运行一次带 `wiki` 域的授权命令：
 
 ```powershell
+# 同时授权：消息采集 + 云文档 + 知识库树（最全推荐）
 lark-cli auth login --domain im,docs,wiki
+
+# 仅采集群消息（最小权限）
+lark-cli auth login --domain im
 ```
 
-用到的接口和权限：
+（如未加入 `PATH`，请把 `lark-cli` 替换为第一步安装得到的完整可执行文件路径。）
 
-| 操作 | 命令 | 权限 |
+授权后运行以下命令核对状态：
+
+```powershell
+lark-cli auth status --json
+```
+
+看到 `identities.user.status` 为 `ready`（或 `needs_refresh` 且 `refreshExpiresAt` 尚未过期）即表示可用。
+
+---
+
+## 三、完整权限清单核对
+
+下表按真实代码调用核对所需权限；缺权限时，工作台测试或投递结果会准确报出缺少的权限名称：
+
+| 业务场景 | 对应命令 / 身份 | 所需权限（Scope） | 授权方式 |
+|---|---|---|---|
+| **采集飞书群列表（用户身份）** | `im +chat-list --as user` | `im:chat:read` | `lark-cli auth login --domain im` |
+| **采集飞书群消息与附件（用户身份）** | `im +chat-messages-list --as user`<br>`im +messages-resources-download --as user` | `im:message.group_msg:get_as_user`（及 `im` 域资源读取权限） | `lark-cli auth login --domain im` |
+| **采集飞书群（机器人身份）** | `im +chat-list --as bot`<br>`im +chat-messages-list --as bot` | `im:chat:read`、`im:message.group_msg` | 飞书开发者后台给应用开通并发布版本，且将机器人拉入目标群 |
+| **应用机器人推送私聊/群消息** | `im +messages-send --as bot` | `im:message:send_as_bot`（及 `im:message`） | 开发者后台开通，且接收用户在应用可用范围内 / 机器人在目标群内 |
+| **写入飞书知识库树（`wiki` 模式）** | `wiki +space-list` / `+space-create`<br>`wiki +node-list` / `+node-create` / `+node-get` | `wiki:space:retrieve`（或 `wiki:wiki:readonly`）<br>`wiki:space:write_only`（或 `wiki:wiki`，仅用户身份可建空间）<br>`wiki:node:retrieve`、`wiki:node:create`、`wiki:node:read` | `lark-cli auth login --domain im,docs,wiki` |
+| **创建/更新云文档与插图** | `docs +create` / `docs +update` | `docs` 域建文档、编辑与上传素材权限（如 `docx:document:create`） | `lark-cli auth login --domain im,docs,wiki` |
+
+> 若仅缺某几个具体权限，可直接按报错提示补授权：
+> ```powershell
+> lark-cli auth login --scope "im:chat:read im:message.group_msg:get_as_user"
+> ```
+> 若提示权限「未获批（missing）」，需联系飞书企业管理员在开发者后台审批通过应用权限并发布新版应用。
+
+---
+
+## 四、在工作台配置 `feishu.lark_cli`（全字段核对）
+
+打开工作台（`http://127.0.0.1:8765`）→「**情报源**」→「**飞书**」标签页：
+
+1. 打开右上角「**启用**」开关。
+2. 采集适配器选 **飞书官方 lark-cli**（`feishu.lark_cli`）。
+3. 核对全部配置项（对应 `config/settings.yaml` 中 `sources.feishu.lark_cli.*`）：
+
+| 页面字段名 | 配置键 | 类型 / 默认值 | 去哪查 & 怎么填 |
+|---|---|---|---|
+| **读取身份** | `identity` | 下拉选择，默认 `user` | 推荐 **用户身份（`user`）**；若只让机器人读指定群，选 **机器人身份（`bot`）** |
+| **lark-cli 路径** | `cli_path` | 文本，默认留空 | 留空自动查找；仅在装了多个版本或自动找不到时，填入 `lark-cli.exe` / `lark-cli` 的绝对路径（尽量填原生可执行文件，不要填 `.cmd` 外壳） |
+| **单次命令超时（秒）** | `timeout_sec` | 数字，默认 `120` | 单次 `lark-cli` 调用超时秒数；超大活跃群历史拉取超时时可调大至 `180` 或 `240` |
+
+4. 点击「**保存配置**」→「**测试连接**」，看到「`lark-cli 用户身份可用（<你的名字>）`」即接通。
+5. 点击下方「**刷新群列表**」，为要采集的群开启「**白名单**」；涉及内部机密或签约群请同时打开「**🔒 涉密 NDA**」开关启动四闸物理级隔离。
+
+> **技术说明**：`lark-cli` 返回的消息 `create_time` 只精确到分钟。工作台会自动把采集窗口起点按分钟向下取整避免漏采，再按飞书 `message_id` 精确去重。
+
+---
+
+## 五、怎么查飞书群 ID（`oc_...`）和个人 `open_id`（`ou_...`）
+
+在配置「飞书应用机器人推送」或调试指定群时，常需要查 `oc_...` 和 `ou_...`：
+
+1. **查飞书群 ID（`oc_...`）**：
+   - **方法 A（最简单，在工作台直接看）**：在「情报源 → 飞书」点击「**刷新群列表**」，每个群名下方小字直接显示它的 `oc_xxxxxxxxxxxxxxxx` 群 ID。
+   - **方法 B（命令行列出全部群）**：
+     ```powershell
+     lark-cli im +chat-list --as user --page-all --format json
+     ```
+     在返回的 `data.chats[]` 中查看 `chat_id`（`oc_` 开头）和 `name`。
+   - **方法 C（按群名关键字搜索）**：
+     ```powershell
+     lark-cli im +chat-search --query "群名称关键字"
+     ```
+2. **查你自己的 `open_id`（`ou_...`）**：
+   - 运行 `lark-cli auth status --json`，读取 `identities.user.openId`（`ou_` 开头）。
+   - 如果尚未授权用户身份，也可在飞书开发者后台「API 调试台」查询。
+3. **查知识空间 ID（`space_id`）**：
+   - 运行 `lark-cli wiki +space-list --as user`，查看纯数字 `space_id`，或在浏览器打开飞书知识空间设置页从地址栏查看。
+
+---
+
+## 六、飞书推送与飞书知识库配置
+
+关于**飞书文档 / 知识库（`feishu_doc`）**、**飞书群机器人 Webhook（`feishu_webhook`）** 与 **飞书应用机器人（`feishu_app`）** 三种推送通道的完整字段说明与排错，请查阅 [推送通道配置指南（SETUP_PUSH.md）](SETUP_PUSH.md)。
+
+---
+
+## 七、备选：导入聊天记录文件
+
+如果企业暂未开放自建应用审批，也可将导出的聊天记录（JSON / JSONL / CSV / TXT / ZIP）拖入「情报源 → 飞书」右侧导入区，或放入 `data/inbox/feishu/` 并把适配器切为 **导入聊天记录文件**（`feishu.file_import`）。
+
+---
+
+## 八、常见问题排查
+
+| 提示 / 现象 | 常见原因 | 解决方法 |
 |---|---|---|
-| 查找知识空间 | `wiki +space-list` | `wiki:space:retrieve`（或 `wiki:wiki:readonly`） |
-| 新建知识空间（仅用户身份） | `wiki +space-create` | `wiki:space:write_only`（或 `wiki:wiki`） |
-| 查找 / 新建「每日风向标」节点 | `wiki +node-list`、`wiki +node-create` | `wiki:node:retrieve`、`wiki:node:create` |
-| 查询节点 | `wiki +node-get` | `wiki:node:read` |
-| 新建总览页和专题文档 | `docs +create --parent-token <节点>` | `docs` 授权里的建文档权限（如 `docx:document:create`） |
-| 更新总览页、插入图片 | `docs +update --command overwrite / append` | `docs` 授权里的编辑和上传素材权限 |
-
-缺权限时，投递结果会写出缺的是哪一项，并提示补授权的命令。
-
-**用机器人身份**：机器人不能新建知识空间，所以必须填「知识空间 ID」，并且要先在飞书里把应用加为
-该空间的成员（有编辑权限），再到开发者后台给应用开通上表的权限。推荐用用户身份，页面直接归你所有。
-
-### 配好以后
-
-在工作台「推送」里点这个通道的「发送测试」：会在「每日风向标」下建一页「通道测试 {时间}」，
-确认能打开以后可以手动删掉。
-
-已知限制：
-
-- 图片统一放在每篇专题的末尾，不会插到正文中间。
-- 总览页里单个板块超过 4 万字时会截断，并附上工作台链接。
-- 「每日风向标」下每天新增一页，一年后子页面会很多；如果飞书提示节点数量超限（错误码 131003），
-  请在设置里换一个「每日风向标」节点。
+| `没有找到 lark-cli` | 尚未安装或不在自动搜索路径 | 运行 `scripts\tools\get-lark-cli.ps1`（macOS 跑 `install-bundled-tools-mac.sh feishu`），或在 `cli_path` 填入完整路径 |
+| `飞书用户授权已过期或尚未登录` / `刷新令牌失效` | 7 天刷新令牌已过期，或首次未授权 | 双击根目录 `飞书重新授权.bat`（macOS 双击 `飞书重新授权.command`）重新授权，工作台无需重启 |
+| 显示 `访问令牌待自动续期`（状态仍为绿色正常） | 2 小时访问令牌到期，但 7 天刷新令牌仍有效 | **正常现象**，下次采集时 `lark-cli` 会自动无感续期，无需操作 |
+| `用户身份可用，但缺少权限：im:chat:read、im:message.group_msg:get_as_user` | 授权时未包含 `im` 域或应用未审批对应权限 | 运行 `lark-cli auth login --domain im,docs,wiki`；若提示未获批，请管理员在飞书开发者后台审批并发布应用 |
+| `机器人身份可用，但机器人不在任何群里` / `不在该会话中`（错误码 `230002`/`232011`/`232033`） | 选用 `bot` 身份但未将应用机器人拉进目标群 | 在飞书群设置 → 群机器人 → 添加你的应用机器人；或把读取身份改回推荐的 `user` |
+| `飞书接口限流`（错误码 `99991400` / `11232` / `230020`） | 短时间高频拉取或并发群数过多 | 稍候片刻重试；避免短时间连续多次全量手动重跑 |
+| `当前 lark-cli 是 .cmd 外壳，参数里含有命令行特殊字符，已拒绝执行` | `cli_path` 手动指向了 npm 的 `lark-cli.cmd` | 清空 `cli_path` 让程序自动定位原生 `lark-cli.exe`，或手动改为 `...\@larksuite\cli\bin\lark-cli.exe` |
+| `lark-cli 执行超时` | 群消息体量极大或网络代理波动 | 在「情报源 → 飞书」调大 `单次命令超时（秒）`（如 `180`），并检查本机网络 |

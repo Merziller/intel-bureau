@@ -24,6 +24,36 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
+
+# 同步 Windows 注册表最新用户/系统 PATH（免重启电脑即可识别新迁移或新装的 codex / agy / claude 等 CLI）
+function Sync-RegistryPath {
+    try {
+        $seen = @{}
+        $merged = New-Object System.Collections.Generic.List[string]
+        $sources = @(
+            $env:Path,
+            [Environment]::GetEnvironmentVariable('Path', 'User'),
+            [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        )
+        foreach ($src in $sources) {
+            if ([string]::IsNullOrWhiteSpace($src)) { continue }
+            foreach ($seg in ($src -split ';')) {
+                $clean = [Environment]::ExpandEnvironmentVariables($seg.Trim().Trim('"'))
+                if ([string]::IsNullOrWhiteSpace($clean)) { continue }
+                $key = $clean.TrimEnd('\', '/').ToLowerInvariant()
+                if (-not $seen.ContainsKey($key)) {
+                    $seen[$key] = $true
+                    [void]$merged.Add($clean)
+                }
+            }
+        }
+        if ($merged.Count -gt 0) {
+            $env:Path = ($merged -join ';')
+        }
+    } catch { }
+}
+Sync-RegistryPath
+
 $VenvPy = Join-Path $Root '.venv\Scripts\python.exe'
 $Url = "http://127.0.0.1:$Port"
 $DataDir = if ($env:BUREAU_DATA_DIR) { $env:BUREAU_DATA_DIR } else { Join-Path $Root 'data' }

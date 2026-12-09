@@ -81,7 +81,7 @@ watch(() => live.overview !== null, (has) => { if (has) void loadTerminalHistory
 .body { display: grid; grid-template-columns: 440px minmax(0, 1fr) 440px; gap: 12px; min-height: 0; }
 .col { display: grid; gap: 10px; min-height: 0; min-width: 0; }
 .left { grid-template-rows: 206px 282px 226px; }
-.mid { grid-template-rows: 108px 424px 182px; }
+.mid { grid-template-rows: 108px 394px 212px; }
 .right { grid-template-rows: 324px 212px 178px; }
 .bottom { display: grid; grid-template-columns: 620px minmax(0, 1fr) 640px; gap: 12px; min-height: 0; }
 .r-ticker { margin: 0 -16px; }

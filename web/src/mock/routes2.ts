@@ -122,11 +122,11 @@ export const ROUTES_B: Route[] = [
   ['GET', /^\/config\/llm\/detect-cli$/, () => ok({
     ok: true,
     clis: {
-      codex_cli: { provider: 'codex_cli', kind: 'codex', configured: 'codex', found: true, best: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\codex\\0.173.0\\bin\\codex.exe',
+      codex_cli: { provider: 'codex_cli', kind: 'codex', configured: 'codex', configured_valid: true, configured_missing: false, found: true, best: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\codex\\0.173.0\\bin\\codex.exe',
         candidates: [{ path: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\codex\\0.173.0\\bin\\codex.exe', source: 'Cherry Studio (mise)', version: '0.173.0' }] },
-      agy_cli: { provider: 'agy_cli', kind: 'agy', configured: 'agy', found: true, best: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\aqua-google-antigravity-antigravity-cli\\1.5.8\\agy.exe',
+      agy_cli: { provider: 'agy_cli', kind: 'agy', configured: 'agy', configured_valid: true, configured_missing: false, found: true, best: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\aqua-google-antigravity-antigravity-cli\\1.5.8\\agy.exe',
         candidates: [{ path: 'C:\\Users\\demo\\AppData\\Roaming\\CherryStudio\\Toolchain\\mise\\installs\\aqua-google-antigravity-antigravity-cli\\1.5.8\\agy.exe', source: 'Cherry Studio (mise)', version: '1.5.8' }] },
-      claude_code: { provider: 'claude_code', kind: 'claude', configured: 'claude', found: true, best: 'C:\\Users\\demo\\AppData\\Roaming\\npm\\claude.cmd',
+      claude_code: { provider: 'claude_code', kind: 'claude', configured: 'claude', configured_valid: true, configured_missing: false, found: true, best: 'C:\\Users\\demo\\AppData\\Roaming\\npm\\claude.cmd',
         candidates: [{ path: 'C:\\Users\\demo\\AppData\\Roaming\\npm\\claude.cmd', source: 'npm 全局目录', version: '' }] },
     },
   })],
@@ -141,9 +141,10 @@ export const ROUTES_B: Route[] = [
     ]
     return ok({ ok: true, base_url: base, endpoint: `${base.replace(/\/$/, '')}/models`, count: models.length, models, ids: models.map((m) => m.id) })
   }],
-  ['POST', /^\/llm\/test$/, async () => {
+  ['POST', /^\/llm\/test$/, async ({ body }) => {
     const consent = (S.settings.privacy as { cloud_llm_consent?: boolean }).cloud_llm_consent
-    const provider = String((S.settings.llm as { provider?: string }).provider ?? 'offline')
+    const reqProv = String(((body ?? {}) as { provider?: string }).provider ?? '').trim()
+    const provider = reqProv || String((S.settings.llm as { provider?: string }).provider ?? 'offline')
     await new Promise((res) => setTimeout(res, 1100))
     if (!consent && provider !== 'offline') return ok({ ok: false, provider, model: '', latency_ms: 0, detail: '未开启云端同意，已退回离线规则；开启后才会调用云端模型' })
     return ok({ ok: true, provider, model: String((S.settings.llm as { model?: string }).model ?? ''), latency_ms: 780 + Math.round(Math.random() * 200), detail: '最小调用成功，返回 JSON 校验通过' })

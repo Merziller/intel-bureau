@@ -5,11 +5,22 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+from bureau.core.constants import ALL_LIVE_PLATFORMS
 from bureau.core.timeutil import parse_iso
 
 
+def _active_platforms(app: Any) -> set[str]:
+    """当前实际需要覆盖的真实平台集合（已启用采集器 ∪ 有非演示白名单群的平台）。"""
+    plats = {p for p in ALL_LIVE_PLATFORMS if app.config.get(f"sources.{p}.enabled", False)}
+    for g in app.store.whitelisted_groups(is_demo=False):
+        if g.get("platform"):
+            plats.add(str(g["platform"]))
+    return plats
+
+
 def compute_window(app: Any, *, demo: bool, window_mode: str = "since_last", window_hours: int | None = None,
-                   schedule_id: str | None = None, now: datetime | None = None) -> tuple[datetime, datetime]:
+                   schedule_id: str | None = None, platforms: list[str] | None = None,
+                   group_keys: list[str] | None = None, now: datetime | None = None) -> tuple[datetime, datetime]:
     if demo:
         anchor = app.demo_anchor()
         end = anchor or (now or app.now()).replace(minute=0, second=0, microsecond=0)
@@ -21,9 +32,25 @@ def compute_window(app: Any, *, demo: bool, window_mode: str = "since_last", win
     if fixed:
         hours = min(int(window_hours or 24), 24 * 31)
         return end - timedelta(hours=hours), end
-    last = parse_iso(app.store.last_success_window_end(schedule_id=schedule_id), app.tz)
+    active_plats = _active_platforms(app)
+    last = parse_iso(
+        app.store.last_success_window_end(
+            schedule_id=schedule_id,
+            platforms=platforms,
+            group_keys=group_keys,
+            active_platforms=active_plats,
+        ),
+        app.tz,
+    )
     if last is None and schedule_id is not None:
-        last = parse_iso(app.store.last_success_window_end(), app.tz)
+        last = parse_iso(
+            app.store.last_success_window_end(
+                platforms=platforms,
+                group_keys=group_keys,
+                active_platforms=active_plats,
+            ),
+            app.tz,
+        )
     if last is None:
         start = end - timedelta(hours=int(app.config.get("sources.collect.first_run_hours", 24) or 24))
     else:

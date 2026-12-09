@@ -188,5 +188,5 @@ class MessageMixin:
             "INSERT INTO cursors(group_key, last_ts, last_native_id, collector_cursor, updated_at) VALUES(?,?,?,?,?) "
             "ON CONFLICT(group_key) DO UPDATE SET last_ts=COALESCE(excluded.last_ts, cursors.last_ts), "
             "last_native_id=COALESCE(excluded.last_native_id, cursors.last_native_id), "
-            "collector_cursor=COALESCE(excluded.collector_cursor, cursors.collector_cursor), updated_at=excluded.updated_at",
+            "collector_cursor=excluded.collector_cursor, updated_at=excluded.updated_at",
             (key, last_ts, last_native_id, collector_cursor, self.now_iso()))

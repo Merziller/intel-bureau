@@ -38,26 +38,28 @@ const pulse = (p: string) => now.value - (live.ingestPulse[p as 'qq'] ?? 0) < 16
 </template>
 
 <style scoped>
-.lamps { display: flex; gap: 8px; }
+.lamps { display: flex; gap: 4px; flex: none; }
 .lamp {
   position: relative;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 28px;
-  padding: 0 10px 0 0;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px 0 0;
   border: 1px solid rgba(80, 200, 255, 0.16);
   background: rgba(4, 12, 28, 0.6);
-  border-radius: 14px;
+  border-radius: 13px;
   overflow: visible;
   cursor: default;
   outline: none;
+  flex: none;
+  white-space: nowrap;
 }
 .lamp:hover, .lamp:focus-visible { border-color: var(--line-strong); }
-.bar { width: 3px; height: 14px; border-radius: 2px; margin-left: 10px; box-shadow: 0 0 6px currentColor; }
-.name { font-size: 12.5px; color: var(--text-0); }
-.led { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor, 0 0 2px #fff inset; }
-.st { font-size: 11.5px; color: currentColor; }
+.bar { width: 3px; height: 13px; border-radius: 2px; margin-left: 6px; box-shadow: 0 0 6px currentColor; flex: none; }
+.name { font-size: 11.5px; color: var(--text-0); white-space: nowrap; }
+.led { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor, 0 0 2px #fff inset; flex: none; }
+.st { font-size: 11px; color: currentColor; white-space: nowrap; }
 .h-disabled .st, .h-unconfigured .st { color: var(--text-2); }
 .h-demo { color: var(--demo); }
 .ping { position: absolute; right: -2px; top: -2px; width: 6px; height: 6px; border-radius: 50%; background: var(--cyan); opacity: 0; transition: opacity 0.2s; }

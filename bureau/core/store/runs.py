@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterable
 
-from bureau.core.constants import STAGES
+from bureau.core.constants import ALL_LIVE_PLATFORMS, LIVE_PLATFORMS, STAGES
 from bureau.core.store.base import jdump, jload
 
 
@@ -93,15 +93,56 @@ class RunMixin:
         row = self.db.query_one(sql + " ORDER BY finished_at DESC, rowid DESC LIMIT 1", params)
         return self.get_run(row["id"]) if row else None
 
-    def last_success_window_end(self, *, schedule_id: str | None = None) -> str | None:
-        """上次成功（含部分成功）的真实运行窗口终点；dry_run 与演示运行不算。"""
-        sql = ("SELECT window_end FROM runs WHERE status IN ('success','partial') AND dry_run=0 AND is_demo=0")
+    def last_success_window_end(
+        self,
+        *,
+        schedule_id: str | None = None,
+        platforms: Iterable[str] | None = None,
+        group_keys: Iterable[str] | None = None,
+        active_platforms: Iterable[str] | None = None,
+    ) -> str | None:
+        """上次成功（含部分成功）的真实增量运行窗口终点；dry_run、演示、固定窗口与局部范围补采不污染全平台 since_last。"""
+        sql = "SELECT schedule_id, trigger, window_end, params FROM runs WHERE status IN ('success','partial') AND dry_run=0 AND is_demo=0"
         params: list[Any] = []
         if schedule_id:
             sql += " AND schedule_id=?"
             params.append(schedule_id)
-        row = self.db.query_one(sql + " ORDER BY window_end DESC LIMIT 1", params)
-        return row["window_end"] if row else None
+        rows = self.db.query(sql + " ORDER BY window_end DESC, rowid DESC", params)
+        target_plats = {str(p) for p in (platforms or []) if p}
+        target_groups = {str(k) for k in (group_keys or []) if k}
+        active_plats = {str(p) for p in (active_platforms or []) if p}
+        live_set = set(LIVE_PLATFORMS)
+        all_live_set = set(ALL_LIVE_PLATFORMS)
+        for row in rows:
+            p = jload(row.get("params"), {}) or {}
+            if not isinstance(p, dict):
+                p = {}
+            win_mode = p.get("window_mode")
+            win_hours = p.get("window_hours")
+            is_fixed = (win_mode == "fixed_hours") or (bool(win_hours) and not row.get("schedule_id"))
+            if is_fixed:
+                continue
+            if schedule_id:
+                return row["window_end"]
+            run_groups = {str(k) for k in (p.get("group_keys") or []) if k}
+            if run_groups:
+                if not target_groups or not (target_groups <= run_groups):
+                    continue
+            run_plats = {str(x) for x in (p.get("platforms") or []) if x}
+            if run_plats:
+                if target_plats:
+                    if not (target_plats <= run_plats):
+                        continue
+                elif not row.get("schedule_id"):
+                    # 无 schedule_id 的手动运行若显式筛选了平台（未覆盖全部已知平台），属于局部平台运行，不污染全平台基准
+                    if not (all_live_set <= run_plats):
+                        continue
+                else:
+                    required = active_plats or live_set
+                    if not (required <= run_plats):
+                        continue
+            return row["window_end"]
+        return None
 
     def last_run_for_schedule(self, schedule_id: str) -> dict[str, Any] | None:
         return self.db.query_one("SELECT id, status, finished_at FROM runs WHERE schedule_id=? "

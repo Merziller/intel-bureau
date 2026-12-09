@@ -204,6 +204,8 @@ class RunContext:
     llm_reason: str = ""
     totals: dict[str, Any] = field(default_factory=dict)
     failed_groups: list[str] = field(default_factory=list)
+    collect_warnings: list[str] = field(default_factory=list)
+    collect_notices: list[str] = field(default_factory=list)
     budget_capped: int = 0               # 因达到单次费用/token/时长护栏而改用离线提取的块数
     budget_warned: bool = False
     started_monotonic: float = field(default_factory=time.monotonic)

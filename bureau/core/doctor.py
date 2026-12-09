@@ -97,6 +97,7 @@ async def _platform_checks(app: Any) -> list[dict[str, Any]]:
 def _llm_checks(app: Any) -> list[dict[str, Any]]:
     from bureau.llm.agy_cli import AgyCliProvider, find_agy
     from bureau.llm.claude_code import find_claude
+    from bureau.llm.cli_detect import detect_cli_candidates
     from bureau.llm.codex_cli import find_codex
     from bureau.llm.factory import llm_status
 
@@ -110,25 +111,48 @@ def _llm_checks(app: Any) -> list[dict[str, Any]]:
         hint = "在「智能体」页面配置模型（Magpie / 禾杨算力 / DeepSeek / 通义 / Kimi / 智谱 / Ollama 或本机 CLI）"
     out = [_c("llm", "大模型", status, f"当前使用 {st['provider']}{('（' + st['model'] + '）') if st['model'] else ''}：{st['reason']}"
               f"；云端同意：{'已同意' if consent else '未同意'}", hint)]
-    exe = find_claude(str(app.config.get("llm.claude_code.command") or "claude"))
-    out.append(_c("llm.claude_code", "Claude Code CLI", "ok" if exe else "unconfigured", f"已找到 {exe}" if exe else "没有找到 claude 命令",
-                  None if exe else "需要时安装 Claude Code 并登录"))
-    codex_exe = find_codex(str(app.config.get("llm.codex_cli.command") or "codex"))
-    out.append(_c("llm.codex_cli", "Codex CLI", "ok" if codex_exe else "unconfigured",
-                  f"已找到 {codex_exe}" if codex_exe else "没有找到 codex 命令",
-                  None if codex_exe else "需要时安装 Codex CLI（npm i -g @openai/codex）并登录"))
+
+    def _missing_cli_detail(kind: str, configured: str, default_name: str, default_hint: str) -> tuple[str, str, str]:
+        cands = detect_cli_candidates(kind)
+        if cands and configured.strip().lower() != default_name:
+            return (
+                "degraded",
+                f"当前配置路径不存在（{configured}），但本机已探测到 {cands[0]['path']}",
+                f"前往「智能体」页点「自动探测 → 一键填入」或还原为默认名 {default_name} 后保存",
+            )
+        return ("unconfigured", f"没有找到 {default_name} 命令", default_hint)
+
+    claude_cmd = str(app.config.get("llm.claude_code.command") or "claude")
+    exe = find_claude(claude_cmd)
+    if exe:
+        out.append(_c("llm.claude_code", "Claude Code CLI", "ok", f"已找到 {exe}"))
+    else:
+        st_c, det_c, hint_c = _missing_cli_detail("claude", claude_cmd, "claude", "需要时安装 Claude Code 并登录")
+        out.append(_c("llm.claude_code", "Claude Code CLI", st_c, det_c, hint_c))
+
+    codex_cmd = str(app.config.get("llm.codex_cli.command") or "codex")
+    codex_exe = find_codex(codex_cmd)
+    if codex_exe:
+        out.append(_c("llm.codex_cli", "Codex CLI", "ok", f"已找到 {codex_exe}"))
+    else:
+        st_x, det_x, hint_x = _missing_cli_detail("codex", codex_cmd, "codex", "需要时安装 Codex CLI（npm i -g @openai/codex）并登录")
+        out.append(_c("llm.codex_cli", "Codex CLI", st_x, det_x, hint_x))
+
     agy_cfg = dict(app.config.get("llm.agy_cli", {}) or {})
     agy_provider = AgyCliProvider(agy_cfg, {}, tmp_dir=app.paths.tmp)
-    agy_exe = find_agy(str(agy_cfg.get("command") or "agy"))
+    agy_cmd = str(agy_cfg.get("command") or "agy")
+    agy_exe = find_agy(agy_cmd)
     try:
         agy_sandbox = agy_provider.resolve_sandbox_dir()
         if agy_exe:
             out.append(_c("llm.agy_cli", "Antigravity CLI（agy）", "ok",
                           f"已找到 {agy_exe}（独立沙盒：{agy_sandbox}）"))
         else:
-            out.append(_c("llm.agy_cli", "Antigravity CLI（agy）", "unconfigured",
-                          f"没有找到 agy 命令（独立沙盒配置就绪：{agy_sandbox}）",
-                          "需要时安装 agy CLI 并在独立沙盒内完成登录，严禁指向 ~/.gemini/"))
+            st_a, det_a, hint_a = _missing_cli_detail(
+                "agy", agy_cmd, "agy", "需要时安装 agy CLI 并在独立沙盒内完成登录，严禁指向 ~/.gemini/",
+            )
+            out.append(_c("llm.agy_cli", "Antigravity CLI（agy）", st_a,
+                          f"{det_a}（独立沙盒配置就绪：{agy_sandbox}）", hint_a))
     except Exception as exc:  # noqa: BLE001
         out.append(_c("llm.agy_cli", "Antigravity CLI（agy）", "down", str(exc),
                       "请将 llm.agy_cli.sandbox_dir 留空或指向独立沙盒目录，严禁指向 ~/.gemini/"))

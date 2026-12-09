@@ -130,3 +130,429 @@ def test_fetch_error_is_readable(tmp_path):
         assert "WeChatDataAnalysis" in str(exc)
     else:
         raise AssertionError("应抛出中文异常")
+
+
+EXPIRED_REASON = "Native core get sessions failed: This wechatdb native build has reached its fixed expiration time."
+FAKE_HEX_KEY = "a1b2c3d4" * 8
+
+
+def _expired_wda_handler(*, decrypt_ok: bool = True, has_key: bool = True, failed_files: list[str] | None = None,
+                         after_restart: bool = False):
+    state = {"decrypted": False, "decrypt_calls": 0, "session_calls": 0}
+
+    def h(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/chat/accounts":
+            info = {
+                "account": "wxid_me",
+                "realtimeAvailable": not after_restart,
+                "hasDecryptedDbs": True,
+                "dbKeyPresent": has_key,
+                "dbStoragePath": r"D:\mock_xwechat\wxid_me\db_storage",
+                "realtime": {"error": EXPIRED_REASON if after_restart else ""},
+                "dataSourceStatus": {"fallbackActive": after_restart, "reason": EXPIRED_REASON if after_restart else ""},
+            }
+            return ok_json({"status": "success", "accounts": ["wxid_me"], "default_account": "wxid_me",
+                            "default_switchable_account": "wxid_me", "accountInfos": [info]})
+        if path == "/api/chat/sessions":
+            state["session_calls"] += 1
+            return ok_json({
+                "status": "success",
+                "account": "wxid_me",
+                "source": "decrypted",
+                "sourceRequested": "auto",
+                "sourceFallback": True,
+                "sourceFallbackReason": EXPIRED_REASON,
+                "sourceFallbackMessage": "实时更新暂时不可用",
+                "sessions": [{"id": "1234@chatroom", "username": "1234@chatroom", "name": "AI 创作群", "isGroup": True}],
+            })
+        if path == "/api/keys":
+            if not has_key:
+                return ok_json({"status": "success", "account": "wxid_me", "keys": {"db_key": ""}})
+            return ok_json({
+                "status": "success",
+                "account": "wxid_me",
+                "keys": {
+                    "db_key": FAKE_HEX_KEY,
+                    "db_key_source_db_storage_path": r"D:\mock_xwechat\wxid_me\db_storage",
+                },
+            })
+        if path == "/api/decrypt":
+            state["decrypt_calls"] += 1
+            if not decrypt_ok:
+                return httpx.Response(400, json={"detail": "解密失败：密钥校验未通过"})
+            state["decrypted"] = True
+            fails = list(failed_files or [])
+            return ok_json({
+                "status": "completed",
+                "total_databases": 21,
+                "success_count": 21 - len(fails),
+                "failure_count": len(fails),
+                "processed_files": [r"C:\mock\message_2.db"],
+                "failed_files": fails,
+                "message": f"解密完成: 成功 {21 - len(fails)}/21",
+            })
+        if path == "/api/chat/messages":
+            src = request.url.params.get("source")
+            if src != "decrypted":
+                # 复现 WDA v2.10.0 真实 Bug：native build 过期时 /api/chat/messages 返回假成功 0 条
+                return ok_json({"status": "success", "source": "realtime", "sourceFallback": False,
+                                "total": 0, "hasMore": False, "messages": []})
+            if not state["decrypted"]:
+                return ok_json({"status": "success", "source": "decrypted", "total": 0, "hasMore": False, "messages": []})
+            return ok_json({"status": "success", "source": "decrypted", "hasMore": False,
+                            "messages": [msg(99, "2026-10-28 07:30", content="解密快照里的新微信群消息")]})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    return h, state
+
+
+def test_health_detects_expired_native_build_not_fake_green(tmp_path):
+    h_fn, _ = _expired_wda_handler(after_restart=False)
+    c, _ = make(tmp_path, h_fn)
+    res = run(c.health())
+    assert not res.ok and res.state is Health.DEGRADED
+    assert "45 天有效期" in res.detail and "自动刷新解密快照兜底" in res.detail
+    assert res.data["realtime"] is False and res.data["auto_decrypt_fallback"] is True
+
+
+def test_health_detects_expired_native_build_after_restart(tmp_path):
+    h_fn, _ = _expired_wda_handler(after_restart=True)
+    c, _ = make(tmp_path, h_fn)
+    res = run(c.health())
+    assert not res.ok and res.state is Health.DEGRADED
+    assert "45 天有效期" in res.detail and res.data["realtime"] is False
+
+
+def test_fetch_auto_decrypt_fallback_once_under_concurrency(tmp_path):
+    import asyncio
+
+    h_fn, state = _expired_wda_handler()
+    c, http = make(tmp_path, h_fn)
+    groups = [GroupInfo(platform=Platform.WECHAT, native_id=f"1000{i}@chatroom", name=f"微信群{i}") for i in range(3)]
+
+    async def go():
+        return await asyncio.gather(*(c.fetch_messages(g, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")) for g in groups))
+
+    results = run(go())
+    assert state["session_calls"] == 1
+    assert state["decrypt_calls"] == 1
+    assert all(len(r.messages) == 1 and "新微信群消息" in r.messages[0].text for r in results)
+    assert c.fallback_notice and "45 天有效期" in c.fallback_notice and "21/21" in c.fallback_notice
+    assert FAKE_HEX_KEY not in (c.fallback_notice or "")
+    msg_reqs = [r for r in http.requests if r.url.path == "/api/chat/messages"]
+    assert msg_reqs and all(r.url.params.get("source") == "decrypted" for r in msg_reqs)
+
+
+def test_fetch_expired_raises_when_fallback_disabled_or_forced_realtime(tmp_path):
+    for cfg in ({"auto_decrypt_fallback": False}, {"source": "realtime"}):
+        h_fn, state = _expired_wda_handler()
+        c, _ = make(tmp_path, h_fn, **cfg)
+        try:
+            run(c.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+        except RuntimeError as exc:
+            assert "45 天有效期" in str(exc)
+            assert state["decrypt_calls"] == 0
+        else:
+            raise AssertionError(f"配置 {cfg} 下不应静默返回空消息")
+
+
+def test_fetch_expired_raises_when_key_missing_or_core_msg_db_fails(tmp_path):
+    h_nokey, _ = _expired_wda_handler(has_key=False)
+    c1, _ = make(tmp_path, h_nokey)
+    try:
+        run(c1.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+    except RuntimeError as exc:
+        assert "密钥" in str(exc) and FAKE_HEX_KEY not in str(exc)
+    else:
+        raise AssertionError("缺少密钥时应报错而非静默空采")
+
+    h_badmsg, _ = _expired_wda_handler(failed_files=[r"D:\mock\message_2.db"])
+    c2, _ = make(tmp_path, h_badmsg)
+    try:
+        run(c2.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+    except RuntimeError as exc:
+        assert "message_2.db" in str(exc)
+    else:
+        raise AssertionError("核心消息库解密失败时应中止而非静默漏采")
+
+    # 非核心库（如 sns.db）失败仍放行并写明提示
+    h_noncore, _ = _expired_wda_handler(failed_files=[r"D:\mock\sns.db"])
+    c3, _ = make(tmp_path, h_noncore)
+    r3 = run(c3.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+    assert len(r3.messages) == 1 and "非核心库" in (c3.fallback_notice or "")
+
+
+def test_fetch_refuses_auto_decrypt_on_non_loopback_base_url(tmp_path):
+    h_fn, state = _expired_wda_handler()
+    c, _ = make(tmp_path, h_fn, base_url="http://192.168.1.99:10392")
+    try:
+        run(c.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+    except RuntimeError as exc:
+        assert "回环" in str(exc) and state["decrypt_calls"] == 0
+    else:
+        raise AssertionError("非回环地址严禁触发 /api/keys 与 /api/decrypt")
+
+
+def test_fetch_recovers_mid_run_when_messages_returns_source_fallback(tmp_path):
+    state = {"decrypted": False, "decrypt_calls": 0}
+
+    def h(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/chat/accounts":
+            return ok_json(ACCOUNTS_OK)
+        if path == "/api/chat/sessions":
+            return ok_json({"status": "success", "sessions": []})  # 首次探测时还未过期
+        if path == "/api/keys":
+            return ok_json({"status": "success", "keys": {"db_key": FAKE_HEX_KEY,
+                                                          "db_key_source_db_storage_path": r"D:\mock\db_storage"}})
+        if path == "/api/decrypt":
+            state["decrypted"] = True
+            state["decrypt_calls"] += 1
+            return ok_json({"status": "completed", "total_databases": 5, "success_count": 5, "failure_count": 0})
+        if path == "/api/chat/messages":
+            if request.url.params.get("source") != "decrypted":
+                return ok_json({"status": "success", "source": "decrypted", "sourceFallback": True,
+                                "sourceFallbackReason": EXPIRED_REASON, "messages": []})
+            return ok_json({"status": "success", "source": "decrypted", "hasMore": False,
+                            "messages": [msg(101, "2026-10-28 07:45", content="中途回退后恢复的消息")]})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    c, _ = make(tmp_path, h)
+    res = run(c.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+    assert state["decrypt_calls"] == 1
+    assert len(res.messages) == 1 and "中途回退后恢复的消息" in res.messages[0].text
+
+
+def test_source_auto_normalized_and_health_accurate_messages(tmp_path):
+    # source="auto" / "AUTO" 与缺省空串行为完全一致
+    for src_val in ("auto", "AUTO"):
+        h_fn, _ = _expired_wda_handler(after_restart=False)
+        c, _ = make(tmp_path, h_fn, source=src_val)
+        h = run(c.health())
+        assert not h.ok and h.state is Health.DEGRADED
+        assert h.data["auto_decrypt_fallback"] is True
+        assert "自动刷新解密快照兜底" in h.detail
+
+    # 关闭 auto_decrypt_fallback 且有密钥时，不应误报「未检测到密钥」
+    h_fn, _ = _expired_wda_handler(after_restart=False, has_key=True)
+    c_off, _ = make(tmp_path, h_fn, auto_decrypt_fallback=False)
+    h_off = run(c_off.health())
+    assert not h_off.ok and h_off.state is Health.DEGRADED
+    assert "已关闭自动解密快照兜底" in h_off.detail
+    assert "未检测到可用的自动解密密钥" not in h_off.detail
+
+    # 非回环地址且有密钥时，应明确提示非回环限制而非「未检测到密钥」
+    h_fn2, _ = _expired_wda_handler(after_restart=False, has_key=True)
+    c_remote, _ = make(tmp_path, h_fn2, base_url="http://192.168.1.99:10392")
+    h_remote = run(c_remote.health())
+    assert not h_remote.ok and h_remote.state is Health.DEGRADED
+    assert "非本机回环地址" in h_remote.detail
+    assert "未检测到可用的自动解密密钥" not in h_remote.detail
+
+
+def test_health_catches_fallback_active_without_reason_and_probe_timeout(tmp_path):
+    # fallbackActive=True 但 reason 为空、仅 message 非空时，绝不能假绿
+    def h_fb_msg(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat/accounts":
+            return ok_json({
+                "status": "success", "accounts": ["wxid_me"], "default_account": "wxid_me",
+                "accountInfos": [{
+                    "account": "wxid_me", "realtimeAvailable": False, "hasDecryptedDbs": True,
+                    "dbKeyPresent": True, "dbStoragePath": r"D:\mock\db_storage",
+                    "realtime": {"error": "", "failureReason": ""},
+                    "dataSourceStatus": {"fallbackActive": True, "reason": "", "message": "实时更新暂时不可用"},
+                }],
+            })
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    c1, _ = make(tmp_path, h_fb_msg)
+    r1 = run(c1.health())
+    assert not r1.ok and r1.state is Health.DEGRADED and "实时读取已失效" in r1.detail
+
+    # /api/chat/sessions 探测超时时应诚实报告探测失败，而非谎称已自动兜底
+    def h_timeout(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat/accounts":
+            return ok_json(ACCOUNTS_OK)
+        if request.url.path == "/api/chat/sessions":
+            raise httpx.ReadTimeout("timed out")
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    c2, _ = make(tmp_path, h_timeout)
+    r2 = run(c2.health())
+    assert not r2.ok and r2.state is Health.DEGRADED
+    assert "实时读取探测失败" in r2.detail and "自动刷新解密快照兜底" not in r2.detail
+    assert "probe_error" in r2.data
+
+
+def test_decrypted_only_imported_account_health_and_fetch_consistent(tmp_path):
+    def h_imported(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/chat/accounts":
+            return ok_json({
+                "status": "success", "accounts": ["wxid_imp"], "default_account": "wxid_imp",
+                "accountInfos": [{
+                    "account": "wxid_imp", "realtimeAvailable": False, "hasDecryptedDbs": True,
+                    "dbKeyPresent": False, "realtime": {}, "dataSourceStatus": {},
+                }],
+            })
+        if path == "/api/chat/sessions":
+            return ok_json({"status": "success", "source": "decrypted", "sourceRequested": "auto",
+                            "sourceFallback": False, "sessions": []})
+        if path == "/api/chat/messages":
+            return ok_json({"status": "success", "source": "decrypted", "hasMore": False,
+                            "messages": [msg(201, "2026-10-28 07:30", content="导入解密库里的消息")]})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    c, _ = make(tmp_path, h_imported)
+    h = run(c.health())
+    assert h.ok and h.state is Health.OK
+    res = run(c.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+    assert len(res.messages) == 1 and "导入解密库里的消息" in res.messages[0].text
+
+
+def test_list_groups_auto_refreshes_snapshot_when_realtime_expired(tmp_path):
+    state = {"decrypted": False, "decrypt_calls": 0}
+
+    def h(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/chat/accounts":
+            return ok_json({
+                "status": "success", "accounts": ["wxid_me"], "default_account": "wxid_me",
+                "accountInfos": [{"account": "wxid_me", "realtimeAvailable": True, "hasDecryptedDbs": True,
+                                  "dbKeyPresent": True, "dbStoragePath": r"D:\mock\db_storage"}],
+            })
+        if path == "/api/keys":
+            return ok_json({"status": "success", "keys": {"db_key": FAKE_HEX_KEY,
+                                                          "db_key_source_db_storage_path": r"D:\mock\db_storage"}})
+        if path == "/api/decrypt":
+            state["decrypted"] = True
+            state["decrypt_calls"] += 1
+            return ok_json({"status": "completed", "total_databases": 21, "success_count": 21, "failure_count": 0})
+        if path == "/api/chat/sessions":
+            if request.url.params.get("source") != "decrypted":
+                return ok_json({
+                    "status": "success", "source": "decrypted", "sourceRequested": "auto",
+                    "sourceFallback": True, "sourceFallbackReason": EXPIRED_REASON,
+                    "sessions": [{"id": "1001@chatroom", "username": "1001@chatroom", "name": "老群", "isGroup": True}],
+                })
+            return ok_json({
+                "status": "success", "source": "decrypted", "sourceFallback": False,
+                "sessions": [
+                    {"id": "1001@chatroom", "username": "1001@chatroom", "name": "老群", "isGroup": True},
+                    {"id": "2002@chatroom", "username": "2002@chatroom", "name": "新加入微信群", "isGroup": True},
+                ],
+            })
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    c, _ = make(tmp_path, h)
+    groups = run(c.list_groups())
+    assert state["decrypt_calls"] == 1
+    assert [g.native_id for g in groups] == ["1001@chatroom", "2002@chatroom"]
+
+
+def test_failed_files_variants_and_mid_run_silent_decrypted_fallback(tmp_path):
+    # 1) failed_files 带错误后缀、dict 结构、或单分片 message.db 时，都必须拦截核心消息库失败
+    for bad_entry in (
+        r"D:\mock\message_0.db: file locked",
+        {"file": r"D:\mock\message_1.db", "error": "permission denied"},
+        r"D:\mock\message.db",
+    ):
+        h_fn, _ = _expired_wda_handler(failed_files=[bad_entry])
+        c, _ = make(tmp_path, h_fn)
+        try:
+            run(c.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+        except RuntimeError as exc:
+            assert "关键微信消息库" in str(exc)
+        else:
+            raise AssertionError(f"核心消息库失败条目 {bad_entry!r} 不应被放行")
+
+    # 2) 非核心库（biz_message_0.db / chatbot_message.db / message_fts.db）失败且 failure_count 漏报为 0 时，仍放行并提示
+    def h_noncore_zero_cnt(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/decrypt":
+            return ok_json({
+                "status": "completed", "total_databases": 21, "success_count": 18, "failure_count": 0,
+                "failed_files": [r"D:\mock\biz_message_0.db", r"D:\mock\chatbot_message.db", r"D:\mock\message_fts.db"],
+            })
+        return base_h(request)
+
+    base_h, state = _expired_wda_handler()
+    c_nc, _ = make(tmp_path, h_noncore_zero_cnt)
+    # 标记 state["decrypted"] = True 以便 /api/chat/messages 返回消息
+    orig = h_noncore_zero_cnt
+
+    def h_nc_wrap(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/decrypt":
+            state["decrypted"] = True
+        return orig(req)
+
+    c_nc, _ = make(tmp_path, h_nc_wrap)
+    res_nc = run(c_nc.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+    assert len(res_nc.messages) == 1 and "3 个非核心库" in (c_nc.fallback_notice or "")
+
+    # 3) 中途 /api/chat/messages 无 sourceFallback 标志但 source=decrypted + sourceRequested=auto 时，同样自动兜底
+    st3 = {"decrypt_calls": 0}
+
+    def h_silent_fb(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/chat/accounts":
+            return ok_json(ACCOUNTS_OK)
+        if path == "/api/chat/sessions":
+            return ok_json({"status": "success", "source": "realtime", "sessions": []})
+        if path == "/api/keys":
+            return ok_json({"status": "success", "keys": {"db_key": FAKE_HEX_KEY,
+                                                          "db_key_source_db_storage_path": r"D:\mock\db_storage"}})
+        if path == "/api/decrypt":
+            st3["decrypt_calls"] += 1
+            return ok_json({"status": "completed", "total_databases": 5, "success_count": 5, "failure_count": 0})
+        if path == "/api/chat/messages":
+            if request.url.params.get("source") != "decrypted":
+                return ok_json({"status": "success", "source": "decrypted", "sourceRequested": "auto",
+                                "sourceFallback": False, "messages": []})
+            return ok_json({"status": "success", "source": "decrypted", "hasMore": False,
+                            "messages": [msg(301, "2026-10-28 07:50", content="静默回退后恢复的消息")]})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    c3, _ = make(tmp_path, h_silent_fb)
+    r3 = run(c3.fetch_messages(GROUP, dt("2026-10-28 00:00"), dt("2026-10-28 08:00")))
+    assert st3["decrypt_calls"] == 1 and len(r3.messages) == 1 and "静默回退后恢复的消息" in r3.messages[0].text
+
+
+def test_ensure_source_ready_recovers_single_blip_and_fails_fast_when_down(tmp_path):
+    # 1) 单次闪断超时后，下一群应能自动恢复
+    calls = {"sessions": 0}
+
+    def h_blip(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat/sessions":
+            calls["sessions"] += 1
+            if calls["sessions"] == 1:
+                raise httpx.ReadTimeout("transient blip")
+        return handler(request)
+
+    c1, _ = make(tmp_path, h_blip)
+    try:
+        run(c1.fetch_messages(GROUP, dt("2026-10-28 07:00"), dt("2026-10-28 08:00")))
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("首次超时应抛错")
+    res_ok = run(c1.fetch_messages(GROUP, dt("2026-10-28 07:00"), dt("2026-10-28 08:00")))
+    assert len(res_ok.messages) > 0
+
+    # 2) WDA 持续连不上时，连续 2 次失败后快速失败，不再把 10 个群逐个撞满超时
+    hits = {"count": 0}
+
+    def h_always_down(request: httpx.Request) -> httpx.Response:
+        hits["count"] += 1
+        raise httpx.ConnectError("connection refused")
+
+    c2, _ = make(tmp_path, h_always_down, account="wxid_me")
+    for i in range(10):
+        g = GroupInfo(platform=Platform.WECHAT, native_id=f"990{i}@chatroom", name=f"群{i}")
+        try:
+            run(c2.fetch_messages(g, dt("2026-10-28 07:00"), dt("2026-10-28 08:00")))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("WDA 不可达时应报错")
+    assert hits["count"] == 2

@@ -121,11 +121,21 @@ class PipelineRunner:
             app = self.app
             settings = app.config.settings
             start, end = compute_window(app, demo=req.demo, window_mode=req.window_mode,
-                                        window_hours=req.window_hours, schedule_id=req.schedule_id)
+                                        window_hours=req.window_hours, schedule_id=req.schedule_id,
+                                        platforms=req.platforms, group_keys=req.group_keys)
             run_id = new_id("run", app)
             trigger = "demo" if req.demo and req.trigger == "manual" else req.trigger
-            params = {"platforms": req.platforms, "group_keys": req.group_keys, "channel_ids": req.channel_ids,
-                      "window_hours": req.window_hours, "window_mode": req.window_mode, "demo": req.demo}
+            fixed_window = (not req.demo) and bool(req.window_hours) and (
+                req.window_mode == "fixed_hours" or req.schedule_id is None
+            )
+            params = {
+                "platforms": list(req.platforms or []),
+                "group_keys": list(req.group_keys or []),
+                "channel_ids": req.channel_ids,
+                "window_hours": req.window_hours,
+                "window_mode": "fixed_hours" if fixed_window else req.window_mode,
+                "demo": req.demo,
+            }
             app.store.create_run(run_id, trigger=trigger, schedule_id=req.schedule_id, dry_run=req.dry_run,
                                  is_demo=req.demo, window_start=iso(start, app.tz), window_end=iso(end, app.tz),
                                  params=params)

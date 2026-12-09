@@ -23,17 +23,17 @@
 .txt {
   display: flex;
   align-items: baseline;
-  gap: 12px;
+  gap: 10px;
   font-family: var(--font-display);
-  font-size: 28px;
+  font-size: 27px;
   font-weight: 700;
-  letter-spacing: 6px;
+  letter-spacing: 4.5px;
   line-height: 1.1;
   white-space: nowrap;
 }
-.cn { font-family: var(--font-cn); font-weight: 800; letter-spacing: 8px; }
+.cn { font-family: var(--font-cn); font-weight: 800; letter-spacing: 6px; }
 .dot { letter-spacing: 0; opacity: 0.7; }
-.en { font-size: 26px; }
+.en { font-size: 25px; }
 .main {
   background: linear-gradient(90deg, #22e4ff 0%, #79dcff 38%, #8b5cff 100%);
   -webkit-background-clip: text;

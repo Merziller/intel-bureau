@@ -18,13 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from bureau.llm.base import LLMError, LLMProvider, LLMResult, parse_json_text
-from bureau.llm.cli_detect import find_cli
+from bureau.llm.cli_detect import find_cli, merged_subprocess_env
 
 _SEMAPHORES: dict[int, asyncio.Semaphore] = {}
 
 
 def find_codex(command: str = "codex") -> str | None:
-    """查找本机 codex 可执行文件（自动兼容 PATH、Cherry Studio mise 工具链、npm 等路径）。"""
+    """查找本机 codex 可执行文件（自动兼容 PATH / 注册表最新 PATH、npm 独立目录等路径）。"""
     return find_cli("codex", command)
 
 
@@ -78,7 +78,7 @@ class CodexCliProvider(LLMProvider):
         if not exe:
             raise LLMError(
                 "没有找到 codex 命令",
-                hint="请安装 Codex CLI（npm i -g @openai/codex 或通过 Cherry Studio 工具链安装），或在设置里点击「自动探测」/ 填入绝对路径",
+                hint="请确认已安装 Codex CLI（npm i -g @openai/codex 或独立目录并加入 PATH），或在设置里点击「自动探测」/ 填入绝对路径",
             )
         timeout = float(self.cfg.get("timeout_sec") or 180)
         prompt = self.compose_prompt(system, user)
@@ -91,7 +91,8 @@ class CodexCliProvider(LLMProvider):
     def _run(self, exe: str, prompt: str, schema: dict[str, Any] | None,
              timeout: float) -> subprocess.CompletedProcess[str]:
         base = str(self.tmp_dir) if self.tmp_dir else None
-        with tempfile.TemporaryDirectory(prefix="codex-", dir=base) as cwd:
+        env = merged_subprocess_env()
+        with tempfile.TemporaryDirectory(prefix="codex-", dir=base, ignore_cleanup_errors=True) as cwd:
             schema_path: str | None = None
             if schema and self.cfg.get("use_json_schema", False):
                 sp = Path(cwd) / "schema.json"
@@ -101,7 +102,7 @@ class CodexCliProvider(LLMProvider):
             try:
                 return subprocess.run(
                     args, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                    errors="replace", cwd=cwd, timeout=timeout,
+                    errors="replace", cwd=cwd, env=env, timeout=timeout,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except subprocess.TimeoutExpired as exc:

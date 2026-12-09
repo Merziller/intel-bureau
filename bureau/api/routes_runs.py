@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import secrets
 from typing import Any
 
@@ -37,6 +38,12 @@ async def start_run(ctx: AppContext, req: RunRequest) -> JSONResponse:
     return JSONResponse(dto, status_code=202)
 
 
+def _valid_window_hours(hours: Any) -> bool:
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)):
+        return False
+    return math.isfinite(hours) and float(hours).is_integer() and 1 <= hours <= 744
+
+
 @router.post("/runs")
 async def create_run(request: Request, ctx: AppContext = Depends(get_ctx)) -> JSONResponse:
     body = await json_body(request)
@@ -45,8 +52,8 @@ async def create_run(request: Request, ctx: AppContext = Depends(get_ctx)) -> JS
     if bad:
         raise ApiError(400, "invalid_platform", f"不支持的平台：{'、'.join(bad)}")
     hours = body.get("window_hours")
-    if hours is not None and (not isinstance(hours, (int, float)) or not 1 <= hours <= 744):
-        raise ApiError(400, "invalid_window", "window_hours 必须在 1~744 之间")
+    if hours is not None and not _valid_window_hours(hours):
+        raise ApiError(400, "invalid_window", "window_hours 必须是 1~744 之间的整数")
     demo = body.get("demo")
     demo = (ctx.mode() == "demo") if demo is None else bool(demo)
     channel_ids = body.get("channel_ids")
@@ -127,8 +134,8 @@ def _validate_schedule(ctx: AppContext, body: dict[str, Any], *, partial: bool) 
         out["window_mode"] = body["window_mode"]
     if "window_hours" in body:
         h = body["window_hours"]
-        if not isinstance(h, (int, float)) or not 1 <= h <= 744:
-            raise ApiError(400, "invalid_window", "window_hours 必须在 1~744 之间")
+        if not _valid_window_hours(h):
+            raise ApiError(400, "invalid_window", "window_hours 必须是 1~744 之间的整数")
         out["window_hours"] = int(h)
     if "platforms" in body:
         ps = _str_list(body["platforms"], "platforms")
@@ -146,7 +153,7 @@ def _validate_schedule(ctx: AppContext, body: dict[str, Any], *, partial: bool) 
         out["channel_ids"] = ids
     if "top_n" in body:
         n = body["top_n"]
-        if not isinstance(n, int) or not 1 <= n <= 20:
+        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 20:
             raise ApiError(400, "invalid_top_n", "top_n 必须是 1~20 的整数")
         out["top_n"] = n
     for k in ("enabled", "dry_run"):

@@ -17,7 +17,7 @@ const links = NAV.filter((n) => n.path !== '/')
 </script>
 
 <template>
-  <header class="topbar">
+  <header class="topbar" :class="{ 'is-mock': app.mock }">
     <svg class="bgshape" viewBox="0 0 1888 72" preserveAspectRatio="none" aria-hidden="true">
       <defs>
         <linearGradient id="tb-fill" x1="0" y1="0" x2="0" y2="1">
@@ -32,10 +32,10 @@ const links = NAV.filter((n) => n.path !== '/')
           <stop offset="1" stop-color="#22e4ff" stop-opacity="0" />
         </linearGradient>
       </defs>
-      <path d="M0 0H1888V52H1166L1146 70H562L542 52H0Z" fill="url(#tb-fill)" />
-      <path d="M0 52H542L562 70H1146L1166 52H1888" fill="none" stroke="url(#tb-line)" stroke-width="1.2" />
-      <path d="M582 66H1126" stroke="#22e4ff" stroke-opacity="0.55" stroke-width="2" />
-      <path d="M524 52h12M1172 52h12" stroke="#22e4ff" stroke-width="3" />
+      <path d="M0 0H1888V52H1096L1076 70H476L456 52H0Z" fill="url(#tb-fill)" />
+      <path d="M0 52H456L476 70H1076L1096 52H1888" fill="none" stroke="url(#tb-line)" stroke-width="1.2" />
+      <path d="M496 66H1056" stroke="#22e4ff" stroke-opacity="0.55" stroke-width="2" />
+      <path d="M438 52h12M1102 52h12" stroke="#22e4ff" stroke-width="3" />
     </svg>
     <div class="left">
       <GlitchTitle />
@@ -68,23 +68,26 @@ const links = NAV.filter((n) => n.path !== '/')
 </template>
 
 <style scoped>
-.topbar { position: relative; z-index: 10; display: grid; grid-template-columns: 548px 600px 1fr; align-items: center; height: 72px; padding: 0 4px 6px; }
+.topbar { position: relative; z-index: 10; display: grid; grid-template-columns: 462px 616px 1fr; align-items: center; height: 72px; padding: 0 4px 6px; }
 .bgshape { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .left { position: relative; display: flex; flex-direction: column; gap: 5px; padding-left: 6px; }
 .sub { display: flex; align-items: center; gap: 8px; padding-left: 26px; font-size: 10.5px; color: var(--text-2); }
 .sub .disp { font-size: 9px; letter-spacing: 3px; }
 .sub .sep { width: 18px; height: 1px; background: var(--line-strong); }
-.mid { position: relative; display: flex; align-items: center; justify-content: center; gap: 14px; padding-top: 8px; }
-.mode { display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 12px; border-radius: 2px; font-size: 12px; color: var(--text-1); border: 1px solid; }
+.mid { position: relative; display: flex; align-items: center; justify-content: center; gap: 7px; padding-top: 8px; }
+.mode { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border-radius: 2px; font-size: 12px; color: var(--text-1); border: 1px solid; flex: none; white-space: nowrap; }
 .mode.live { border-color: rgba(43, 255, 154, 0.45); background: rgba(43, 255, 154, 0.07); }
 .mode.demo { border-color: rgba(180, 140, 255, 0.5); background: rgba(139, 92, 255, 0.1); }
 .mode i { width: 7px; height: 7px; border-radius: 50%; }
 .mode.live i { background: var(--green); box-shadow: 0 0 8px var(--green); animation: kf-breathe 2s ease-in-out infinite; }
 .mode.demo i { background: var(--demo); box-shadow: 0 0 8px var(--demo); }
 .mode b { font-size: 11px; letter-spacing: 2px; color: var(--text-0); }
-.right { position: relative; display: flex; align-items: center; justify-content: flex-end; gap: 14px; padding-right: 2px; min-width: 0; }
-.links { display: flex; gap: 0; padding-right: 12px; border-right: 1px solid var(--line); }
-.lk { position: relative; width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; color: var(--text-2); border-radius: 3px; }
+.right { position: relative; display: flex; align-items: center; justify-content: flex-end; gap: 11px; padding-right: 2px; min-width: 0; }
+.links { display: flex; gap: 0; padding-right: 8px; border-right: 1px solid var(--line); }
+.lk { position: relative; width: 27px; height: 28px; display: flex; align-items: center; justify-content: center; color: var(--text-2); border-radius: 3px; }
+.topbar.is-mock .right { gap: 7px; }
+.topbar.is-mock .links { padding-right: 6px; }
+.topbar.is-mock .lk { width: 23px; }
 .lk:hover { color: var(--cyan); background: rgba(34, 228, 255, 0.08); text-decoration: none; }
 .tip {
   position: absolute;

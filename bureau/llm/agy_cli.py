@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from bureau.llm.base import LLMError, LLMProvider, LLMResult, parse_json_text
-from bureau.llm.cli_detect import find_cli
+from bureau.llm.cli_detect import find_cli, merged_subprocess_env
 
 _SEMAPHORES: dict[int, asyncio.Semaphore] = {}
 # Windows CreateProcess 命令行上限约 32767 字符，为 -p=<prompt> 预留安全余量
@@ -27,7 +27,7 @@ _WIN_MAX_PROMPT_CHARS = 24000
 
 
 def find_agy(command: str = "agy") -> str | None:
-    """查找本机 agy（Antigravity CLI）可执行文件（自动兼容 PATH、Cherry Studio 工具链等）。"""
+    """查找本机 agy（Antigravity CLI）可执行文件（自动兼容 PATH / 注册表最新 PATH 与常见安装目录）。"""
     return find_cli("agy", command)
 
 
@@ -93,7 +93,7 @@ class AgyCliProvider(LLMProvider):
         local_appdata_dir = root / "appdata" / "local"
         for d in (root, cfg_dir, gemini_dir, cache_dir, data_dir, appdata_dir, local_appdata_dir):
             d.mkdir(parents=True, exist_ok=True)
-        env = dict(base_env if base_env is not None else os.environ)
+        env = dict(base_env) if base_env is not None else merged_subprocess_env()
         env.update({
             "HOME": str(root),
             "USERPROFILE": str(root),
@@ -173,7 +173,7 @@ class AgyCliProvider(LLMProvider):
         if not exe:
             raise LLMError(
                 "没有找到 agy 命令",
-                hint="请安装 Antigravity CLI（或通过 Cherry Studio 工具链安装），或在设置里点击「自动探测」/ 填入绝对路径",
+                hint="请确认已安装 Antigravity CLI（agy）并加入系统 PATH，或在设置里点击「自动探测」/ 填入绝对路径",
             )
         env = self.sandbox_env()
         timeout = float(self.cfg.get("timeout_sec") or 180)
@@ -185,11 +185,67 @@ class AgyCliProvider(LLMProvider):
             latency = time.perf_counter() - t0
         return self.parse_output(proc.stdout, proc.stderr, proc.returncode, latency)
 
+    @staticmethod
+    def _sweep_stale_run_dirs(sandbox: Path, *, max_age_sec: float = 600.0) -> None:
+        """尽力回收之前因 Windows 句柄延迟释放留下的旧 agy-run-* 临时目录（不触碰近 10 分钟内的并发目录）。"""
+        now = time.time()
+        try:
+            for entry in sandbox.iterdir():
+                if not (entry.is_dir() and entry.name.startswith("agy-run-")):
+                    continue
+                try:
+                    if now - entry.stat().st_mtime > max_age_sec:
+                        shutil.rmtree(entry, ignore_errors=True)
+                except OSError:
+                    continue
+        except OSError:
+            return
+
+    @staticmethod
+    def _sweep_stale_sandbox_artifacts(sandbox: Path, *, max_age_sec: float = 86400.0, keep_recent: int = 20) -> None:
+        """清理独立沙盒内过期的一次性会话 SQLite / brain / 日志，防止高频批跑持续膨胀磁盘。
+        安全硬闸：严禁触碰全局 ~/.gemini/。
+        """
+        if _is_forbidden_global_gemini(sandbox):
+            return
+        cli_root = sandbox / ".gemini" / "antigravity-cli"
+        if not cli_root.is_dir():
+            return
+        now = time.time()
+        for sub in ("conversations", "brain", "implicit", "presence", "log"):
+            target = cli_root / sub
+            if not target.is_dir():
+                continue
+            try:
+                entries: list[tuple[float, Path]] = []
+                for entry in target.iterdir():
+                    try:
+                        entries.append((entry.stat().st_mtime, entry))
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+            entries.sort(key=lambda x: x[0], reverse=True)
+            for mtime, entry in entries[keep_recent:]:
+                if now - mtime <= max_age_sec:
+                    continue
+                try:
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    continue
+
     def _run(self, args: list[str], env: dict[str, str],
              timeout: float) -> subprocess.CompletedProcess[str]:
         sandbox = self.resolve_sandbox_dir()
         sandbox.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="agy-run-", dir=str(sandbox)) as cwd:
+        self._sweep_stale_run_dirs(sandbox)
+        self._sweep_stale_sandbox_artifacts(sandbox)
+        # Windows 下 agy.exe 退出后内部文件监视器可能短时间占用 cwd 句柄；
+        # 必须开启 ignore_cleanup_errors=True，避免 [WinError 32] 吞掉已成功返回的模型输出。
+        with tempfile.TemporaryDirectory(prefix="agy-run-", dir=str(sandbox), ignore_cleanup_errors=True) as cwd:
             try:
                 return subprocess.run(
                     args, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",

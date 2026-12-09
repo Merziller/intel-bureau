@@ -15,9 +15,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
+import time
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -31,12 +35,34 @@ log = logging.getLogger("bureau.collector.wda")
 DEFAULT_BASE_URL = "http://127.0.0.1:10392"
 SECURITY_NOTE = "本地 API 无鉴权且 CORS 为 *，不用时请关闭"
 PAGE_SIZE = 500                 # /api/chat/messages 的上限
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_CORE_MSG_DB_RE = re.compile(r"(?:^|[/\\:\s'\"])(message(?:_\d+)?\.db)(?:$|\s|:|[,;\"')\]])", re.IGNORECASE)
 _KNOWN_ERRORS = {
     "No chat accounts found": "WeChatDataAnalysis 里还没有可用的账号：请先在 WDA 里获取密钥并解密",
     "Account not found": "找不到设置里的微信账号，请留空让程序自动选择，或填写 WDA 账号列表里的名字",
     "No message databases found": "该账号还没有解密出消息数据库，请先在 WDA 里完成解密",
     "Invalid source": "source 参数不正确，可选 auto / realtime / decrypted",
+    "fixed expiration time": "WeChatDataAnalysis 内置实时内核已过 45 天有效期",
+    "NativeCorePolicyError": "WeChatDataAnalysis 实时内核策略受限（已过有效期或未授权）",
 }
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").strip().lower()
+    return host in _LOOPBACK_HOSTS
+
+
+def _is_hex64(value: str) -> bool:
+    return len(value) == 64 and all(c in "0123456789abcdefABCDEF" for c in value)
+
+
+def _extract_failed_file(item: Any) -> str:
+    if isinstance(item, dict):
+        for key in ("file", "path", "db", "db_path", "name"):
+            val = as_str(item.get(key))
+            if val:
+                return val
+    return as_str(item)
 
 
 def wda_fetch_spec(m: dict[str, Any], kind: str, *, account: str | None, username: str) -> dict[str, Any] | None:
@@ -102,10 +128,20 @@ class WdaCollector(Collector):
         self.base_url = (as_str(s.get("base_url")) or DEFAULT_BASE_URL).rstrip("/")
         self.account_setting = as_str(s.get("account")) or None
         self.sync_before_fetch = bool(s.get("sync_before_fetch", False))
-        self.source = as_str(s.get("source")) or None
+        self.auto_decrypt_fallback = bool(s.get("auto_decrypt_fallback", True))
+        raw_source = as_str(s.get("source")).lower()
+        self.source: str | None = None if raw_source in ("", "auto") else raw_source
         self.tz = get_tz(ctx.tz)
         self._transport = transport
         self._account: str | None = None
+        self._account_info: dict[str, Any] = {}
+        self._source_lock: asyncio.Lock | None = None
+        self._source_ready = False
+        self._effective_source: str | None = self.source
+        self._source_error: WdaError | None = None
+        self._down_failures = 0
+        self._decrypted_refreshed = False
+        self.fallback_notice: str | None = None
 
     @classmethod
     def config_schema(cls) -> list[ConfigField]:
@@ -115,21 +151,25 @@ class WdaCollector(Collector):
             ConfigField(key="account", label="微信账号", placeholder="留空自动使用默认账号",
                         help="WDA 账号列表里的名字（通常是 wxid 目录名）；只登录一个号时留空即可"),
             ConfigField(key="source", label="数据来源", type="select", default="",
-                        options=[{"value": "", "label": "自动（优先实时读取）"},
+                        options=[{"value": "", "label": "自动（优先实时，失效自动解密兜底）"},
                                  {"value": "realtime", "label": "只读实时库"},
                                  {"value": "decrypted", "label": "只读解密快照"}],
-                        help="一般保持自动。实时读取需要在 WDA 里开启实时模式"),
+                        help="一般保持自动。实时模式不可用或内核过期时，可自动触发 WDA 纯 Python 解密快照读取最新消息"),
+            ConfigField(key="auto_decrypt_fallback", label="实时失效时自动解密快照兜底", type="bool", default=True,
+                        help="自动模式下探测到 WDA 实时内核失效（如 45 天有效期到期）时，自动调用本机 WDA 纯 Python 解密接口刷新快照"),
             ConfigField(key="sync_before_fetch", label="拉取前先同步到解密快照", type="bool", default=False,
                         help="只在数据来源为「只读解密快照」时有用：先调用 WDA 的实时同步再读取"),
         ]
 
     async def _get(self, path: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0,
-                   method: str = "GET") -> dict[str, Any]:
+                   method: str = "GET", json_body: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
+        req_kw: dict[str, Any] = {"params": {k: v for k, v in (params or {}).items() if v not in (None, "")}}
+        if json_body is not None:
+            req_kw["json"] = json_body
         try:
             async with httpx.AsyncClient(timeout=timeout, transport=self._transport, trust_env=False) as client:
-                resp = await client.request(method, url, params={k: v for k, v in (params or {}).items()
-                                                                   if v not in (None, "")})
+                resp = await client.request(method, url, **req_kw)
         except httpx.ConnectError:
             raise WdaError(f"连不上 WeChatDataAnalysis（{self.base_url}）",
                            "启动 WeChatDataAnalysis 桌面版（或运行 uv run main.py），确认端口是 10392", down=True) from None
@@ -152,9 +192,15 @@ class WdaCollector(Collector):
             raise WdaError("WeChatDataAnalysis 返回格式不正确")
         return data
 
-
     async def _accounts(self, timeout: float = 5.0) -> dict[str, Any]:
         return await self._get("/api/chat/accounts", timeout=timeout)
+
+    @staticmethod
+    def _find_account_info(data: dict[str, Any], account: str | None) -> dict[str, Any]:
+        for item in data.get("accountInfos") or []:
+            if isinstance(item, dict) and as_str(item.get("account")) == (account or ""):
+                return item
+        return {}
 
     async def _resolve_account(self) -> str | None:
         if self.account_setting:
@@ -166,11 +212,193 @@ class WdaCollector(Collector):
                                "在 WDA 里获取密钥并解密后再试")
             self._account = (as_str(data.get("default_switchable_account"))
                              or as_str(data.get("default_account")) or None)
+            self._account_info = self._find_account_info(data, self._account)
         return self._account
+
+    @staticmethod
+    def _account_realtime_error(info: dict[str, Any]) -> str:
+        rt_obj = info.get("realtime") if isinstance(info.get("realtime"), dict) else {}
+        src = info.get("dataSourceStatus") if isinstance(info.get("dataSourceStatus"), dict) else {}
+        err = as_str(rt_obj.get("error")) or as_str(rt_obj.get("failureReason"))
+        if err:
+            return err
+        if src.get("fallbackActive"):
+            return as_str(src.get("reason")) or as_str(src.get("message")) or "实时读取已回退到解密快照"
+        return ""
+
+    async def _ensure_account_info(self, account: str | None) -> dict[str, Any]:
+        if self._account_info and (not account or as_str(self._account_info.get("account")) == account):
+            return self._account_info
+        try:
+            acc_data = await self._accounts(timeout=10.0)
+            info = self._find_account_info(acc_data, account)
+            self._account_info = info
+            return info
+        except WdaError:
+            return self._account_info
+
+    def _check_source_response(self, data: dict[str, Any]) -> tuple[bool, str, bool]:
+        """判断 WDA sessions/messages 响应是否正常走实时源。
+        返回 (是否无需兜底, 原因说明, 是否属于明确实时失效/硬回退)。"""
+        if data.get("status") != "success":
+            return False, as_str(data.get("message")) or "读取会话列表失败", True
+        reason = as_str(data.get("sourceFallbackReason")) or as_str(data.get("sourceFallbackMessage"))
+        if data.get("sourceFallback") or reason:
+            return False, reason or "实时读取已回退到解密快照", True
+        src = as_str(data.get("source")).lower()
+        req = as_str(data.get("sourceRequested")).lower()
+        if self.source == "realtime" and src == "decrypted":
+            return False, "实时读取不可用，WDA 回退到了解密快照", True
+        if self.source is None and src == "decrypted" and req in ("auto", "realtime"):
+            info = self._account_info or {}
+            hard = bool(info.get("realtimeAvailable")) or bool(self._account_realtime_error(info))
+            return False, "实时读取不可用，WDA 回退到了解密快照", hard
+        return True, "", False
+
+    async def _probe_realtime(self, account: str | None, *, timeout: float = 8.0) -> tuple[bool, str, bool]:
+        """探测 WDA 实时查询是否真正可用（弥补 /api/chat/accounts 缓存旧连接导致的假绿与 /api/chat/messages 假空）。"""
+        data = await self._get("/api/chat/sessions", {
+            "account": account, "limit": 1, "include_hidden": "true", "preview": "none", "source": self.source,
+        }, timeout=timeout)
+        return self._check_source_response(data)
+
+    async def _refresh_decrypted_snapshot(self, account: str | None) -> tuple[int, int, float, list[str]]:
+        """调用本机 WDA 纯 Python 解密接口刷新 decrypted 快照（不依赖会过期的 native DLL，严禁记录密钥）。"""
+        if not _is_loopback_url(self.base_url):
+            raise WdaError("出于安全限制，仅允许对本机回环地址的 WDA 触发自动解密快照",
+                           "请确认 WDA 地址为 http://127.0.0.1:10392")
+        kdata = await self._get("/api/keys", {"account": account}, timeout=15.0)
+        keys = kdata.get("keys") if isinstance(kdata.get("keys"), dict) else {}
+        db_key = as_str(keys.get("db_key"))
+        db_storage_path = as_str(keys.get("db_key_source_db_storage_path"))
+        if not db_storage_path:
+            info = await self._ensure_account_info(account)
+            db_storage_path = as_str(info.get("dbStoragePath")) or as_str(info.get("dataSourcePath")) or as_str(info.get("path"))
+        if not _is_hex64(db_key):
+            blocked = as_str(keys.get("db_key_blocked_reason"))
+            suffix = f"（{blocked[:100]}）" if blocked else ""
+            raise WdaError(f"WDA 中未找到有效的已保存数据库密钥，无法自动刷新解密快照{suffix}",
+                           "请在 WDA 界面里重新执行「获取密钥」和「解密数据库」")
+        if not db_storage_path:
+            raise WdaError("WDA 中未找到微信 db_storage 目录路径，无法自动刷新解密快照",
+                           "请在 WDA 界面里重新执行「解密数据库」")
+        t0 = time.monotonic()
+        res = await self._get("/api/decrypt", timeout=300.0, method="POST",
+                              json_body={"key": db_key, "db_storage_path": db_storage_path})
+        elapsed = time.monotonic() - t0
+        status = as_str(res.get("status")).lower()
+        ok_cnt = int(res.get("success_count") or 0)
+        total_cnt = int(res.get("total_databases") or ok_cnt)
+        fail_cnt = int(res.get("failure_count") or 0)
+        if status not in ("completed", "success") or ok_cnt <= 0:
+            raise WdaError(as_str(res.get("message")) or "WDA 纯 Python 解密失败",
+                           "请在 WDA 界面里重新获取密钥并解密数据库")
+        failed_files = [_extract_failed_file(x) for x in (res.get("failed_files") or []) if _extract_failed_file(x)]
+        for fp in failed_files:
+            m = _CORE_MSG_DB_RE.search(fp)
+            if m:
+                name = m.group(1).lower()
+                raise WdaError(f"关键微信消息库 {name} 解密失败，为避免漏采已中止",
+                               "请确认微信处于正常状态后重试，或在 WDA 界面手动重新解密")
+        effective_fail_cnt = max(fail_cnt, len(failed_files))
+        warnings: list[str] = []
+        if effective_fail_cnt > 0:
+            warnings.append(f"有 {effective_fail_cnt} 个非核心库未解密成功")
+        return ok_cnt, total_cnt, elapsed, warnings
+
+    async def _activate_decrypted_fallback_locked(self, account: str | None, probe_reason: str,
+                                                  *, hard_fallback: bool = True) -> str:
+        """调用方已持有 self._source_lock：将失效的实时模式切换为纯 Python 解密快照（每实例只刷新一次）。"""
+        if self._effective_source == "decrypted" and (self._decrypted_refreshed or not hard_fallback):
+            return "decrypted"
+        if self._source_error is not None:
+            raise self._source_error
+        cn_reason = _cn(probe_reason)
+        if self.source == "realtime":
+            self._source_error = WdaError(
+                f"WeChatDataAnalysis 实时读取已失效：{cn_reason}",
+                "请升级最新版 WDA，或将数据来源改为「自动」以启用纯 Python 解密快照兜底",
+            )
+            self._source_ready = True
+            raise self._source_error
+        if not hard_fallback:
+            info = await self._ensure_account_info(account)
+            if not (bool(info.get("realtimeAvailable")) or bool(self._account_realtime_error(info))):
+                has_decrypted = bool(info.get("hasDecryptedDbs"))
+                can_try_refresh = (self.auto_decrypt_fallback and _is_loopback_url(self.base_url)
+                                   and bool(info.get("dbKeyPresent")))
+                if not can_try_refresh and has_decrypted:
+                    self._effective_source = "decrypted"
+                    self._source_ready = True
+                    return "decrypted"
+        if not self.auto_decrypt_fallback:
+            self._source_error = WdaError(
+                f"WeChatDataAnalysis 实时读取已失效：{cn_reason}",
+                "请在「情报源 → 微信」开启「实时失效时自动解密快照兜底」，或升级最新版 WDA",
+            )
+            self._source_ready = True
+            raise self._source_error
+        try:
+            ok_cnt, total_cnt, elapsed, dec_warns = await self._refresh_decrypted_snapshot(account)
+        except WdaError as exc:
+            self._source_error = WdaError(
+                f"WeChatDataAnalysis 实时读取已失效（{cn_reason}），自动解密快照兜底也失败：{exc.message}",
+                exc.hint or "请在 WDA 界面重新获取密钥并解密，或升级最新版 WDA",
+            )
+            self._source_ready = True
+            raise self._source_error from None
+        self._effective_source = "decrypted"
+        self._decrypted_refreshed = True
+        self._source_ready = True
+        extra = f"（{'；'.join(dec_warns)}）" if dec_warns else ""
+        self.fallback_notice = (
+            f"WeChatDataAnalysis 实时读取已失效（{cn_reason}），"
+            f"已自动刷新纯 Python 解密快照（{ok_cnt}/{total_cnt} 个库，耗时 {elapsed:.1f} 秒）并切换快照采集{extra}"
+        )
+        log.warning("%s", self.fallback_notice)
+        return "decrypted"
+
+    async def _activate_decrypted_fallback(self, account: str | None, probe_reason: str,
+                                           *, hard_fallback: bool = True) -> str:
+        if self._source_lock is None:
+            self._source_lock = asyncio.Lock()
+        async with self._source_lock:
+            return await self._activate_decrypted_fallback_locked(account, probe_reason, hard_fallback=hard_fallback)
+
+    async def _ensure_source_ready(self) -> tuple[str | None, str | None]:
+        """并发安全地解析账号并探测数据源，避免并发拉取多个群时重复探测或重复解密。"""
+        if self._source_lock is None:
+            self._source_lock = asyncio.Lock()
+        async with self._source_lock:
+            if self._source_ready:
+                if self._source_error is not None:
+                    raise self._source_error
+                return self._account or self.account_setting, self._effective_source
+            try:
+                account = await self._resolve_account()
+                if self.source == "decrypted":
+                    self._effective_source = "decrypted"
+                    self._source_ready = True
+                    return account, self._effective_source
+                probe_ok, probe_reason, hard = await self._probe_realtime(account, timeout=15.0)
+            except WdaError as exc:
+                if exc.down:
+                    self._down_failures += 1
+                    if self._down_failures >= 2:
+                        self._source_error = exc
+                        self._source_ready = True
+                raise
+            self._down_failures = 0
+            if probe_ok:
+                self._effective_source = self.source
+                self._source_ready = True
+                return account, self._effective_source
+            effective = await self._activate_decrypted_fallback_locked(account, probe_reason, hard_fallback=hard)
+            return account, effective
 
     async def health(self) -> HealthStatus:
         try:
-            data = await self._accounts(timeout=5.0)
+            data = await self._accounts(timeout=3.0)
         except WdaError as exc:
             return HealthStatus(ok=False, state=Health.DOWN, detail=exc.message,
                                 hint=f"{exc.hint or ''}。{SECURITY_NOTE}".lstrip("。"),
@@ -187,11 +415,66 @@ class WdaCollector(Collector):
                                 detail=f"设置里的账号 {self.account_setting} 不在 WDA 账号列表中",
                                 hint=f"清空「微信账号」让程序自动选择。{SECURITY_NOTE}",
                                 data={"base_url": self.base_url, "accounts": len(accounts)})
-        info = next((i for i in data.get("accountInfos") or [] if isinstance(i, dict)
-                     and as_str(i.get("account")) == account), {})
+        info = self._find_account_info(data, account)
+        self._account_info = info
         realtime = bool(info.get("realtimeAvailable"))
-        src = info.get("dataSourceStatus") or {}
+        src = info.get("dataSourceStatus") if isinstance(info.get("dataSourceStatus"), dict) else {}
         fallback = as_str(src.get("message")) or as_str(src.get("reason"))
+        realtime_error = ""
+        if self.source != "decrypted":
+            if realtime:
+                probe_down_error = ""
+                try:
+                    probe_ok, probe_reason, _ = await self._probe_realtime(account, timeout=2.5)
+                except WdaError as exc:
+                    if exc.down:
+                        probe_ok, probe_reason = False, ""
+                        probe_down_error = exc.message
+                    else:
+                        probe_ok, probe_reason = False, exc.message
+                if probe_down_error:
+                    return HealthStatus(
+                        ok=False, state=Health.DEGRADED,
+                        detail=f"已连接 WeChatDataAnalysis，账号 {account}，但实时读取探测失败：{probe_down_error}",
+                        hint=f"WDA 可能正在解密或建索引，请稍后重试；若持续超时请检查 WDA 运行状态。{SECURITY_NOTE}",
+                        data={"base_url": self.base_url, "account": account, "accounts": len(accounts),
+                              "realtime": False, "probe_error": probe_down_error},
+                    )
+                if not probe_ok:
+                    realtime = False
+                    realtime_error = probe_reason
+                    fallback = _cn(probe_reason)
+            else:
+                acc_rt_err = self._account_realtime_error(info)
+                if acc_rt_err:
+                    realtime_error = acc_rt_err
+                    fallback = _cn(acc_rt_err)
+        if realtime_error:
+            has_key = bool(info.get("dbKeyPresent"))
+            has_storage = bool(info.get("dbStoragePath") or info.get("dataSourcePath") or info.get("path"))
+            is_loopback = _is_loopback_url(self.base_url)
+            can_fallback = (self.source is None and self.auto_decrypt_fallback
+                            and has_key and has_storage and is_loopback)
+            if self.source == "realtime":
+                detail = f"已连接 WeChatDataAnalysis，账号 {account}，实时读取已失效：{fallback}"
+                hint = f"请升级最新版 WDA，或将数据来源改为「自动」以启用纯 Python 解密快照兜底。{SECURITY_NOTE}"
+            elif can_fallback:
+                detail = f"已连接 WeChatDataAnalysis，账号 {account}，实时读取已失效（{fallback}），采集时将自动刷新解密快照兜底"
+                hint = f"定时与手动采集会自动通过纯 Python 解密快照读取最新微信消息；如需毫秒级实时请升级最新版 WDA。{SECURITY_NOTE}"
+            elif not self.auto_decrypt_fallback:
+                detail = f"已连接 WeChatDataAnalysis，账号 {account}，实时读取已失效（{fallback}），且已关闭自动解密快照兜底"
+                hint = f"请在「情报源 → 微信」开启「实时失效时自动解密快照兜底」，或升级最新版 WDA。{SECURITY_NOTE}"
+            elif not is_loopback:
+                detail = f"已连接 WeChatDataAnalysis，账号 {account}，实时读取已失效（{fallback}），且非本机回环地址不支持自动解密快照兜底"
+                hint = f"仅允许对本机回环地址触发自动解密；请改用本机 WDA 或升级最新版 WDA。{SECURITY_NOTE}"
+            else:
+                detail = f"已连接 WeChatDataAnalysis，账号 {account}，实时读取已失效（{fallback}），且未检测到可用的自动解密密钥"
+                hint = f"请在 WDA 里重新获取密钥并解密数据库，或升级最新版 WDA。{SECURITY_NOTE}"
+            return HealthStatus(
+                ok=False, state=Health.DEGRADED, detail=detail, hint=hint,
+                data={"base_url": self.base_url, "account": account, "accounts": len(accounts),
+                      "realtime": False, "realtime_error": realtime_error, "auto_decrypt_fallback": can_fallback},
+            )
         detail = f"已连接 WeChatDataAnalysis，账号 {account}（共 {len(accounts)} 个），" + (
             "实时读取可用" if realtime else "实时读取不可用，将读取解密快照")
         state = Health.OK if realtime or info.get("hasDecryptedDbs") else Health.DEGRADED
@@ -202,10 +485,31 @@ class WdaCollector(Collector):
 
     async def list_groups(self) -> list[GroupInfo]:
         account = await self._resolve_account()
+        query_source = self._effective_source if self._decrypted_refreshed else self.source
         data = await self._get("/api/chat/sessions", {"account": account, "limit": 2000, "include_hidden": "true",
-                                                       "preview": "none", "source": self.source}, timeout=60.0)
+                                                       "preview": "none", "source": query_source}, timeout=60.0)
         if data.get("status") != "success":
             raise WdaError(_cn(as_str(data.get("message"))) or "读取会话列表失败")
+        if query_source != "decrypted":
+            src_ok, fb_reason, hard = self._check_source_response(data)
+            if not src_ok:
+                if self.source == "realtime":
+                    raise WdaError(f"WeChatDataAnalysis 实时读取已失效：{_cn(fb_reason)}",
+                                   "请升级最新版 WDA，或将数据来源改为「自动」")
+                if self.auto_decrypt_fallback and _is_loopback_url(self.base_url) and not self._decrypted_refreshed:
+                    try:
+                        effective = await self._activate_decrypted_fallback(account, fb_reason, hard_fallback=hard)
+                        if effective == "decrypted" and self._decrypted_refreshed:
+                            data = await self._get("/api/chat/sessions", {
+                                "account": account, "limit": 2000, "include_hidden": "true",
+                                "preview": "none", "source": "decrypted",
+                            }, timeout=60.0)
+                            if data.get("status") != "success":
+                                raise WdaError(_cn(as_str(data.get("message"))) or "读取会话列表失败")
+                    except WdaError as exc:
+                        log.warning("WDA list_groups 实时模式已回退，自动刷新解密快照失败（%s），继续返回已有快照群列表", exc.message)
+                else:
+                    log.warning("WDA list_groups 实时模式已回退到解密快照：%s", _cn(fb_reason))
         groups: list[GroupInfo] = []
         for s in data.get("sessions") or []:
             uname = as_str(s.get("username")) or as_str(s.get("id"))
@@ -217,7 +521,6 @@ class WdaCollector(Collector):
                                            if s.get(k) not in (None, "")}))
         return groups
 
-
     async def fetch_messages(self, group: GroupInfo, since: datetime, until: datetime, *,
                              cursor: str | None = None, limit: int = 5000) -> FetchResult:
         try:
@@ -226,9 +529,9 @@ class WdaCollector(Collector):
             raise RuntimeError(f"{exc.message}" + (f"（{exc.hint}）" if exc.hint else "")) from None
 
     async def _fetch(self, group: GroupInfo, since: datetime, until: datetime, limit: int) -> FetchResult:
-        account = await self._resolve_account()
+        account, effective_source = await self._ensure_source_ready()
         warnings: list[str] = []
-        if self.sync_before_fetch:
+        if self.sync_before_fetch and not self._decrypted_refreshed:
             try:
                 await self._get("/api/chat/realtime/sync", {"username": group.native_id, "account": account,
                                                             "max_scan": 2000}, timeout=120.0, method="POST")
@@ -241,9 +544,16 @@ class WdaCollector(Collector):
         while True:
             data = await self._get("/api/chat/messages", {
                 "username": group.native_id, "account": account, "limit": PAGE_SIZE, "offset": offset,
-                "order": "desc", "source": self.source}, timeout=90.0)
+                "order": "desc", "source": effective_source}, timeout=90.0)
             if data.get("status") != "success":
                 raise WdaError(_cn(as_str(data.get("message"))) or "读取消息失败")
+            if effective_source != "decrypted":
+                src_ok, fb_reason, hard = self._check_source_response(data)
+                if not src_ok:
+                    effective_source = await self._activate_decrypted_fallback(account, fb_reason, hard_fallback=hard)
+                    collected.clear()
+                    offset = 0
+                    continue
             page = [m for m in data.get("messages") or [] if isinstance(m, dict)]
             reached_start = False
             for m in page:

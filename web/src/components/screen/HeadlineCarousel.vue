@@ -53,10 +53,10 @@ function pick(i: number): void { go(i); timer.restart() }
 .rep { font-size: 11px; color: var(--text-2); }
 .pager { font-size: 13px; color: var(--cyan); }
 .pager em { font-style: normal; color: var(--text-2); font-size: 11px; }
-.wrap { display: grid; grid-template-columns: 1fr 268px; gap: 12px; height: 100%; }
-.card { position: relative; min-width: 0; overflow: hidden; }
-.queue { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; justify-content: space-between; }
-.q { position: relative; display: grid; grid-template-columns: 14px 1fr 28px; align-items: center; gap: 8px; width: 100%; height: 22px; padding: 0 8px; font-size: 12px; text-align: left; color: var(--text-2); border-left: 2px solid transparent; overflow: hidden; }
+.wrap { display: grid; grid-template-columns: minmax(0, 1fr) 268px; gap: 12px; height: 100%; min-height: 0; }
+.card { position: relative; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
+.queue { list-style: none; margin: 0; padding: 0; height: 100%; display: flex; flex-direction: column; justify-content: space-between; }
+.q { position: relative; display: grid; grid-template-columns: 14px 1fr 28px; align-items: center; gap: 8px; width: 100%; height: 26px; padding: 0 8px; font-size: 12px; text-align: left; color: var(--text-2); border-left: 2px solid transparent; overflow: hidden; }
 .q:hover { color: var(--text-0); background: rgba(34, 228, 255, 0.04); }
 .on .q { color: var(--text-0); border-left-color: var(--cc); background: linear-gradient(90deg, color-mix(in srgb, var(--cc) 14%, transparent), transparent); }
 .n { font-size: 11px; }

@@ -104,12 +104,15 @@ async def run(rc: RunContext) -> StageResult:
                                                              for s in it.sources)] or [g["name"] for g in rc.stats.get("top_groups", [])]
     meta = summary_meta(groups=groups, date_label=ctx["date_label"], titles=[a["title"] for a in model["articles"]],
                         resources=model["resources"], risky=risky, dashboard_url=ctx["dashboard_url"],
-                        dashboard_base=rc.app.dashboard_url(), demo=rc.demo)
+                        dashboard_base=rc.app.dashboard_url(), demo=rc.demo,
+                        warnings=list(getattr(rc, "collect_warnings", []) or []))
     summary_md, summary_text = build_summary(meta)
     v2 = {"version": 2, "sections": sections, "section_counts": model["counts"], "articles": model["articles"],
           "resources": model["resources"], "media": model["media"], "groups": rc.digests,
           "summary": rc.v2.get("summary", ""), "summary_meta": meta, "doc_links": {},
           "risk_policy": policy, "privacy_dropped": int(rc.v2.get("privacy_dropped") or 0),
+          "collect_warnings": list(getattr(rc, "collect_warnings", []) or []),
+          "collect_notices": list(getattr(rc, "collect_notices", []) or []),
           "assets": copied, "confidential": 0}
     rc.report.update({
         "id": report_id, "run_id": rc.run_id, "title": ctx["title"], "date_label": ctx["date_label"],

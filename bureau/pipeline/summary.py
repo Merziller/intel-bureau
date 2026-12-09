@@ -13,10 +13,15 @@ RES_KEYS = (("github", "🐙 GitHub", "项"), ("x", "🐦 X", "条"), ("wechat_a
 
 
 def summary_meta(*, groups: list[str], date_label: str, titles: list[str], resources: list[dict[str, Any]],
-                 risky: int, dashboard_url: str, dashboard_base: str, demo: bool) -> dict[str, Any]:
+                 risky: int, dashboard_url: str, dashboard_base: str, demo: bool,
+                 warnings: list[str] | None = None) -> dict[str, Any]:
     counts = {k: sum(1 for r in resources if r.get("kind") == k) for k, _, _ in RES_KEYS}
-    return {"groups": groups, "date_label": date_label, "titles": titles, "res_counts": counts, "risky": risky,
+    out: dict[str, Any] = {"groups": groups, "date_label": date_label, "titles": titles, "res_counts": counts, "risky": risky,
             "dashboard_url": dashboard_url, "kb_url": f"{dashboard_base.rstrip('/')}/kb", "demo": demo}
+    clean_warnings = [str(w).strip() for w in (warnings or []) if str(w).strip()]
+    if clean_warnings:
+        out["warnings"] = clean_warnings
+    return out
 
 
 def _scope(groups: list[str]) -> str:
@@ -45,6 +50,8 @@ def render_summary(meta: dict[str, Any], doc_links: dict[str, str] | None = None
     L += ["", "🔥 外部精选资源：" + " · ".join(f"{label} {c.get(k, 0)} {unit}" for k, label, unit in RES_KEYS)]
     if meta.get("risky"):
         L += ["", f"⚠️ {meta['risky']} 条带风险提示（详见风险板块）"]
+    for warn in (meta.get("warnings") or [])[:3]:
+        L += ["", f"🚨 采集异常：{md_inline(str(warn)[:120])}"]
     doc = links.get("feishu_doc") or next((v for k, v in links.items() if k != "feishu_wiki" and v), None)
     L += ["", f"👉 今日风向标直达：{doc or meta['dashboard_url']}"]
     kb = links.get("feishu_wiki") or meta.get("kb_url")

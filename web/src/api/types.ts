@@ -195,8 +195,8 @@ export interface LlmProviderDTO { key: string; label: string; config_schema: Con
 export interface LlmStatusDTO { provider: string; model?: string | null; ready: boolean; cloud_consent: boolean;
   requested?: string; reason?: string; offline_mode?: boolean; blocked_by_consent?: boolean }
 export interface CliCandidateDTO { path: string; source: string; version?: string }
-export interface CliDetectItemDTO { provider: string; kind: string; configured: string; found: boolean;
-  best: string | null; candidates: CliCandidateDTO[] }
+export interface CliDetectItemDTO { provider: string; kind: string; configured: string; configured_valid?: boolean;
+  configured_missing?: boolean; found: boolean; best: string | null; candidates: CliCandidateDTO[] }
 export interface CliDetectResult { ok: boolean; clis: Record<string, CliDetectItemDTO> }
 export interface LlmModelItemDTO { id: string; label: string; owned_by?: string }
 export interface LlmModelsRequest { provider?: string; preset?: string; base_url?: string; api_key?: string }

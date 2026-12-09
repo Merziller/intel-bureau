@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from bureau.llm.base import LLMError, LLMProvider, LLMResult
-from bureau.llm.cli_detect import find_cli
+from bureau.llm.cli_detect import find_cli, merged_subprocess_env
 
 _SEMAPHORES: dict[int, asyncio.Semaphore] = {}
 
@@ -84,10 +84,11 @@ class ClaudeCodeProvider(LLMProvider):
 
     def _run(self, args: list[str], user: str, timeout: float) -> subprocess.CompletedProcess[str]:
         base = str(self.tmp_dir) if self.tmp_dir else None
-        with tempfile.TemporaryDirectory(prefix="claude-", dir=base) as cwd:
+        env = merged_subprocess_env()
+        with tempfile.TemporaryDirectory(prefix="claude-", dir=base, ignore_cleanup_errors=True) as cwd:
             try:
                 return subprocess.run(args, input=user, capture_output=True, text=True, encoding="utf-8",
-                                      errors="replace", cwd=cwd, timeout=timeout,
+                                      errors="replace", cwd=cwd, env=env, timeout=timeout,
                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except subprocess.TimeoutExpired as exc:
                 raise LLMError(f"claude 调用超时（{timeout:.0f} 秒）", retryable=True) from exc

@@ -42,6 +42,19 @@ const schema = computed(() => providers.value.find((p) => p.key === provider.val
 const consent = computed(() => readFirst(props.settings, SP.cloudConsent, false))
 const isCliProvider = computed(() => CLI_PROVIDERS.has(provider.value))
 const currentCliDetect = computed<CliDetectItemDTO | null>(() => cliDetectMap.value[provider.value] ?? null)
+const configuredCliMissing = computed(() => {
+  const cur = currentCliDetect.value
+  if (!cur) return false
+  const cmd = String(values.value.command ?? '').trim()
+  if (!cmd) return false
+  if (cur.configured_missing && cmd === cur.configured) return true
+  if ((cmd.includes('\\') || cmd.includes('/')) && cur.candidates.length > 0) {
+    const low = cmd.toLowerCase()
+    const known = cur.candidates.some((c) => c.path.toLowerCase() === low)
+    if (!known && cur.configured_valid === false && cmd === cur.configured) return true
+  }
+  return false
+})
 
 const filteredModels = computed(() => {
   const q = modelFilter.value.trim().toLowerCase()
@@ -86,9 +99,9 @@ const DESC: Record<string, string> = {
   auto: '优先已配置密钥的 API（含本机 Magpie/Ollama），其次本机 CLI，最后离线规则',
   openai_compat: '置顶 Magpie (:3425) 与禾杨算力，支持实时拉取模型列表；兼容 DeepSeek、通义、Kimi、智谱、硅基流动、OpenRouter、Ollama',
   anthropic: 'Anthropic Messages API（base_url 可改）',
-  claude_code: '调用本机 claude CLI（支持自动探测 Cherry Studio / PATH / npm），提示词经 stdin 传入',
-  codex_cli: '调用本机 codex CLI（只读沙盒模式，支持自动探测 Cherry Studio / PATH 路径）',
-  agy_cli: '调用本机 Antigravity CLI（自动探测路径 + 强制独立隔离沙盒，绝不污染 ~/.gemini/）',
+  claude_code: '调用本机 claude CLI（自动探测系统 PATH / 注册表最新 PATH / npm 目录），提示词经 stdin 传入',
+  codex_cli: '调用本机 codex CLI（只读沙盒模式，自动探测系统 PATH / 注册表最新 PATH 与独立安装目录）',
+  agy_cli: '调用本机 Antigravity CLI（自动探测系统 PATH / 注册表最新 PATH + 强制独立隔离沙盒，绝不污染 ~/.gemini/）',
   offline: '不调用任何模型：按关键词、线索词和链接打分，只摘录原文',
 }
 
@@ -146,7 +159,7 @@ async function detectClis(silent = false): Promise<void> {
       if (cur.found && cur.best) {
         notify.ok(`已探测到 ${cur.candidates.length} 个本机 ${cur.kind} 路径`, { detail: cur.best })
       } else {
-        notify.warn(`未探测到本机 ${cur.kind} 可执行文件`, { detail: '请确认已在 Cherry Studio 工具链或系统 PATH 中安装，也可手动填写绝对路径' })
+        notify.warn(`未探测到本机 ${cur.kind} 可执行文件`, { detail: '请确认已安装并加入系统 PATH，也可手动填写绝对路径' })
       }
     }
   } catch (e) {
@@ -159,6 +172,13 @@ async function detectClis(silent = false): Promise<void> {
 function fillCliPath(path: string): void {
   values.value = { ...values.value, command: path }
   notify.ok('已填入命令路径', { detail: '点击右下角「保存」后立即生效' })
+}
+
+function resetCliDefault(): void {
+  const kind = currentCliDetect.value?.kind
+  if (!kind) return
+  values.value = { ...values.value, command: kind }
+  notify.ok(`已还原默认命令名「${kind}」`, { detail: '点击右下角「保存」后后端将自动探测 PATH / 注册表最新路径' })
 }
 
 async function fetchModels(): Promise<void> {
@@ -216,7 +236,7 @@ async function save(): Promise<void> {
 async function test(): Promise<void> {
   testing.value = true
   result.value = null
-  try { result.value = await api.testLlm() } catch { /* toast */ } finally { testing.value = false }
+  try { result.value = await api.testLlm(provider.value || undefined) } catch { /* toast */ } finally { testing.value = false }
 }
 </script>
 
@@ -239,12 +259,23 @@ async function test(): Promise<void> {
           <div class="assist-title">
             <Icon name="terminal" :size="14" />
             <b>本机 CLI 自动探测</b>
-            <span v-if="currentCliDetect?.found" class="badge green">已发现 {{ currentCliDetect.candidates.length }} 处</span>
+            <span v-if="configuredCliMissing" class="badge amber">当前配置路径已失效</span>
+            <span v-else-if="currentCliDetect?.found" class="badge green">已发现 {{ currentCliDetect.candidates.length }} 处</span>
             <span v-else-if="currentCliDetect" class="badge amber">未检测到</span>
           </div>
-          <button type="button" class="btn sm primary" :disabled="detectingCli" data-testid="btn-detect-cli" @click="detectClis(false)">
-            <Icon name="search" :size="13" />{{ detectingCli ? '探测中…' : '自动探测' }}
-          </button>
+          <div class="row">
+            <button v-if="configuredCliMissing" type="button" class="btn sm" data-testid="btn-reset-cli-default" @click="resetCliDefault">
+              还原默认名
+            </button>
+            <button type="button" class="btn sm primary" :disabled="detectingCli" data-testid="btn-detect-cli" @click="detectClis(false)">
+              <Icon name="search" :size="13" />{{ detectingCli ? '探测中…' : '自动探测' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="configuredCliMissing" class="callout warn compact" data-testid="cli-missing-warn">
+          <b>当前命令栏中的旧路径已不存在</b>
+          <div class="sub-hint">例如旧版 Cherry Studio 已卸载或 CLI 已迁移；请点下方「一键填入」或上方「还原默认名」，再点右下角「保存」生效。</div>
         </div>
 
         <div v-if="cliDetectErr" class="err-line">{{ cliDetectErr }}</div>
@@ -270,7 +301,7 @@ async function test(): Promise<void> {
         </div>
 
         <div v-else-if="currentCliDetect" class="assist-empty">
-          已在系统 PATH、Cherry Studio 工具链（mise installs / shims）、npm 全局目录与用户目录中扫描，暂未找到 <code>{{ currentCliDetect.kind }}</code>。
+          已在系统 PATH（含注册表最新 PATH）、npm 全局目录、独立安装目录与常见工具目录中扫描，暂未找到 <code>{{ currentCliDetect.kind }}</code>。
           如已安装在其它位置，请将可执行文件绝对路径直接粘贴到上方命令框。
         </div>
       </div>
@@ -340,7 +371,7 @@ async function test(): Promise<void> {
       </div>
       <div class="row">
         <button class="btn" :disabled="testing" data-testid="btn-test-llm" @click="test"><Icon name="beaker" />{{ testing ? '调用中…' : '测试调用' }}</button>
-        <span class="dim">测试用当前已保存的设置做一次最小调用</span>
+        <span class="dim">测试当前所选提供方（使用已保存配置；修改表单后请先保存）</span>
         <span class="spacer" />
         <button class="btn primary" :disabled="busy" data-testid="btn-save-llm" @click="save"><Icon name="check" />{{ busy ? '保存中…' : '保存' }}</button>
       </div>

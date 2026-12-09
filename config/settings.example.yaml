@@ -20,6 +20,7 @@ sources:
     adapter: wechat.wda
     wda:
       base_url: http://127.0.0.1:10392
+      auto_decrypt_fallback: true
     weflow:
       base_url: http://127.0.0.1:5031
     file_import: {}

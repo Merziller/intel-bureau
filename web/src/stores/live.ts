@@ -6,7 +6,7 @@
 import { computed, reactive } from 'vue'
 import { api } from '@/api/endpoints'
 import { EventStream, type StreamState } from '@/api/sse'
-import type { AgentCode, ChannelDTO, LogDTO, OverviewDTO, Platform, RunDTO, SettingsDTO } from '@/api/types'
+import type { AgentCode, ChannelDTO, LogDTO, OverviewDTO, Platform, RunCreate, RunDTO, SettingsDTO } from '@/api/types'
 import { agentsFromOverview, agentsFromRun, isActive, runProgress, type AgentView } from '@/utils/agents'
 import { STAGE_AGENT, platformLabel } from '@/utils/meta'
 import { fmtTime } from '@/utils/format'
@@ -214,12 +214,13 @@ export function startLive(): void {
   s.start()
 }
 
-/** 立即出报；运行中再次调用 = 取消（调用方先确认） */
-export async function runNow(): Promise<void> {
-  const r = await api.createRun({})
+/** 立即出报（可传 window_hours / platforms / dry_run）；运行中再次调用 = 取消（调用方先确认） */
+export async function runNow(body: RunCreate = {}): Promise<RunDTO> {
+  const r = await api.createRun(body)
   live.run = r
   live.sessionRun = true
   live.taskOverride = {}
+  return r
 }
 export async function cancelRun(): Promise<void> {
   if (!live.run) return
