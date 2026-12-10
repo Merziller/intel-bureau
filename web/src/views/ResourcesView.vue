@@ -25,7 +25,6 @@ import type {
   PanCheckAndRelayResultDTO,
   PanImportSourcesResultDTO,
   PanWorkbenchStatusDTO,
-  SettingsDTO,
   VaultLinkDTO,
   WindowBackfillJobDTO,
 } from '@/api/types'
@@ -142,7 +141,6 @@ const backfillingThree = ref(false)
 const enrichBatchBusy = ref(false)
 const enrichSingleBusyId = ref<number | null>(null)
 const drawerCostNote = ref('')
-const autoBatchPolicy = ref<'free_only' | 'budget_capped'>('free_only')
 
 // ── 云盘工坊连接器 ──
 const panStatus = ref<PanWorkbenchStatusDTO>({
@@ -288,14 +286,6 @@ async function loadConnectorStatus(): Promise<void> {
   }
 }
 
-async function loadBatchPolicyHint(): Promise<void> {
-  try {
-    const s = await request<SettingsDTO>('GET', '/settings', { silent: true })
-    const pol = String((s?.llm as Record<string, unknown> | undefined)?.auto_batch_policy ?? 'free_only')
-    autoBatchPolicy.value = pol === 'budget_capped' ? 'budget_capped' : 'free_only'
-  } catch { /* ignore */ }
-}
-
 async function refreshAll(): Promise<void> {
   await Promise.all([loadLinks(false), loadGroupAuthSummary()])
 }
@@ -340,7 +330,6 @@ onMounted(() => {
   void loadLinks(true)
   void loadGroupAuthSummary()
   void loadConnectorStatus()
-  void loadBatchPolicyHint()
 })
 
 onBeforeUnmount(() => {
@@ -512,14 +501,12 @@ async function triggerEnrichBatch(): Promise<void> {
     const metaCnt = res.metadata_enriched ?? res.enriched ?? res.updated ?? 0
     const llmCnt = res.llm_enriched ?? res.ai_enriched ?? 0
     const skipped = res.skipped ?? 0
-    const blockedPaid = res.blocked_paid ?? 0
     const parts: string[] = []
     if (metaCnt > 0) parts.push(`补全标题/信息 ${metaCnt} 条`)
     if (llmCnt > 0) parts.push(`生成中文简介 ${llmCnt} 条`)
     if (skipped > 0) parts.push(`跳过 ${skipped} 条`)
-    if (blockedPaid > 0) parts.push(`已拦付费调用 ${blockedPaid} 次`)
     notify.ok(parts.length ? `补全完成：${parts.join('，')}` : '已完成本轮检查', {
-      detail: res.detail || res.message || res.ai_skipped_reason || '严格遵守免费模型护栏，不自动扣费',
+      detail: res.detail || res.message || res.ai_skipped_reason || '已自动抓取网页/GitHub 真实标题，并用你当前选定的模型生成中文简介',
     })
     if (Array.isArray(res.items)) {
       for (const it of res.items) patchLinkInList(it)
@@ -1069,7 +1056,7 @@ function goPage(delta: number): void {
               <span class="dm-ico"><Icon name="bolt" :size="14" /></span>
               <span class="dm-body">
                 <b>补全标题和中文简介</b>
-                <span>自动抓网页/GitHub 真实标题并用免费模型写简介（绝不走付费 API）</span>
+                <span>自动抓网页/GitHub 真实标题，并用你当前选定的模型生成中文简介</span>
               </span>
             </button>
             <button type="button" class="dm-item" role="menuitem" @click="openManualPaste">

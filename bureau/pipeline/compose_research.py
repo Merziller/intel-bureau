@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from bureau.core.nlp import NLP_INSTANCE
 from bureau.core.textutil import URL_RE, desensitize, norm_url, truncate
 from bureau.llm.base import parse_json_text
+from bureau.llm.factory import resolve_research_provider
 from bureau.llm.prompts import render_prompt
 from bureau.llm.schemas import QUERIES_SCHEMA, QueriesOut
 from bureau.pipeline.b2 import research_api, research_secret_sections, scoped_secrets
@@ -105,14 +106,27 @@ async def llm_queries(rc: RunContext, provider: Any, feats: list[Item], n: int) 
     return {p.id: p.queries for p in out.plans}
 
 
+def resolve_active_research_provider(rc: RunContext, main_provider: Any) -> tuple[Any, str]:
+    """解析联网研究大模型：默认跟随顶部唯一主模型/CLI；开启 research.llm_override_enabled 时严格使用独立覆盖模型。"""
+    if bool(rc.cfg("research.llm_override_enabled", False)):
+        res = resolve_research_provider(rc.app)
+        if res.ready and res.provider.name != "offline":
+            return res.provider, ""
+        return None, f"联网研究自定义覆盖模型不可用（{res.reason}）"
+    if main_provider is None or getattr(main_provider, "name", "offline") == "offline":
+        return None, "没有可用的模型（扩展研究需要模型把检索结果写成结论）"
+    return main_provider, ""
+
+
 def research_gate(rc: RunContext, provider: Any) -> tuple[Any, str]:
     """返回 (research 模块, 跳过原因)。模块为 None 时调用方跳过研究。"""
     if not rc.cfg("research.enabled", True) or str(rc.cfg("research.provider", "follow_llm")) == "none":
         return None, "设置里关闭了联网研究"
     if not consent_ok(rc):
         return None, "未同意使用云端服务（联网搜索要求 privacy.cloud_llm_consent=true）"
-    if provider is None or getattr(provider, "name", "offline") == "offline":
-        return None, "没有可用的模型（扩展研究需要模型把检索结果写成结论）"
+    eff_provider, p_why = resolve_active_research_provider(rc, provider)
+    if eff_provider is None:
+        return None, p_why
     mod, why = research_api()
     if mod is None:
         return None, why
@@ -128,9 +142,10 @@ async def run_research(rc: RunContext, provider: Any, ctx_holder: dict[str, Any]
         stats["skipped"] = why
         rc.log.info("WRITER", f"跳过扩展研究：{why}", "compose")
         return stats
+    eff_provider, _ = resolve_active_research_provider(rc, provider)
     n = max(1, min(3, int(rc.cfg("research.per_article_queries", 2) or 2)))
     try:
-        ctx = ctx_holder.setdefault("ctx", make_ctx(rc, mod, provider))
+        ctx = ctx_holder.setdefault("ctx", make_ctx(rc, mod, eff_provider))
     except Exception as exc:                                         # noqa: BLE001
         stats["skipped"] = f"研究上下文创建失败：{exc}"
         rc.log.warn("WRITER", f"跳过扩展研究：{stats['skipped']}", "compose")
@@ -138,7 +153,7 @@ async def run_research(rc: RunContext, provider: Any, ctx_holder: dict[str, Any]
     last = ctx_holder.setdefault("usd", [0.0])
     plans: dict[str, list[str]] = {}
     try:
-        plans = await llm_queries(rc, provider, feats, n)
+        plans = await llm_queries(rc, eff_provider, feats, n)
     except Exception as exc:                                         # noqa: BLE001
         rc.log.warn("WRITER", f"检索词生成失败，改按话题和工具名拼检索词：{exc}", "compose")
     names = forbidden_names(rc, {t for it in rc.items for t in it.tools})
@@ -237,10 +252,11 @@ async def run_enrich(rc: RunContext, ctx_holder: dict[str, Any], provider: Any =
     if stats["skipped"]:
         rc.log.info("WRITER", f"跳过链接增强（{stats['skipped']}）：{len(links)} 个链接只按规则分类", "compose")
         return stats
+    eff_provider, _ = resolve_active_research_provider(rc, provider)
     try:
-        ctx = ctx_holder.setdefault("ctx", make_ctx(rc, mod, provider))
-        if provider is not None and hasattr(ctx, "llm_provider") and getattr(ctx, "llm_provider", None) is None:
-            ctx.llm_provider = provider
+        ctx = ctx_holder.setdefault("ctx", make_ctx(rc, mod, eff_provider))
+        if eff_provider is not None and hasattr(ctx, "llm_provider") and getattr(ctx, "llm_provider", None) is None:
+            ctx.llm_provider = eff_provider
     except Exception as exc:                                         # noqa: BLE001
         rc.log.warn("WRITER", f"跳过链接增强：研究上下文创建失败：{exc}", "compose")
         return stats

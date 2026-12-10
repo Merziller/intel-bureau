@@ -44,6 +44,10 @@ class CodexCliProvider(LLMProvider):
     def exe(self) -> str | None:
         return find_codex(str(self.cfg.get("command") or "codex"))
 
+    @property
+    def supports_vision(self) -> bool:
+        return True
+
     def ready(self) -> tuple[bool, str]:
         exe = self.exe
         if not exe:
@@ -58,12 +62,15 @@ class CodexCliProvider(LLMProvider):
             _SEMAPHORES[loop_id] = sem
         return sem
 
-    def build_args(self, exe: str, *, schema_path: str | None = None) -> list[str]:
+    def build_args(self, exe: str, *, schema_path: str | None = None,
+                   image_path: str | None = None) -> list[str]:
         args = [exe, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--json"]
         if self.model:
             args += ["--model", self.model]
         if schema_path:
             args += ["--output-schema", schema_path]
+        if image_path:
+            args += ["-i", str(image_path)]
         args.append("-")
         return args
 
@@ -88,8 +95,27 @@ class CodexCliProvider(LLMProvider):
             latency = time.perf_counter() - t0
         return self.parse_output(proc.stdout, proc.stderr, proc.returncode, latency)
 
+    async def complete_vision(self, image_path: Path, prompt: str, *, max_tokens: int = 4096) -> LLMResult:
+        exe = self.exe
+        if not exe:
+            raise LLMError(
+                "没有找到 codex 命令",
+                hint="请确认已安装 Codex CLI 并在设置里配置正确命令路径",
+            )
+        img = Path(image_path).resolve()
+        if not img.is_file():
+            raise LLMError(f"图片文件不存在：{img}")
+        timeout = float(self.cfg.get("timeout_sec") or 120)
+        async with self._sem():
+            t0 = time.perf_counter()
+            proc = await asyncio.to_thread(self._run, exe, prompt, None, timeout, str(img))
+            latency = time.perf_counter() - t0
+        res = self.parse_output(proc.stdout, proc.stderr, proc.returncode, latency)
+        res.text = (res.text or "").strip()
+        return res
+
     def _run(self, exe: str, prompt: str, schema: dict[str, Any] | None,
-             timeout: float) -> subprocess.CompletedProcess[str]:
+             timeout: float, image_path: str | None = None) -> subprocess.CompletedProcess[str]:
         base = str(self.tmp_dir) if self.tmp_dir else None
         env = merged_subprocess_env()
         with tempfile.TemporaryDirectory(prefix="codex-", dir=base, ignore_cleanup_errors=True) as cwd:
@@ -98,7 +124,7 @@ class CodexCliProvider(LLMProvider):
                 sp = Path(cwd) / "schema.json"
                 sp.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
                 schema_path = str(sp)
-            args = self.build_args(exe, schema_path=schema_path)
+            args = self.build_args(exe, schema_path=schema_path, image_path=image_path)
             try:
                 return subprocess.run(
                     args, input=prompt, capture_output=True, text=True, encoding="utf-8",

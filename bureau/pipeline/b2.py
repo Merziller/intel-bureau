@@ -66,11 +66,13 @@ def scoped_secrets(secrets: dict[str, Any], *sections: str) -> dict[str, Any]:
 
 
 def research_secret_sections(settings: dict[str, Any] | None = None) -> tuple[str, ...]:
-    """按当前配置返回研究与 GitHub 补全所需的最小密钥段，跟随当前激活模型而非死绑 DeepSeek。"""
+    """按当前配置返回研究与 GitHub 补全所需的最小密钥段（兼容主模型与独立 research.llm_override）。"""
     s = settings or {}
     llm = s.get("llm") if isinstance(s.get("llm"), dict) else {}
-    prov = str(llm.get("provider") or "auto").strip().lower()
-    sections = ["research", "llm.openai_compat"]
-    if prov in ("anthropic", "auto"):
+    prov = str(llm.get("provider") or "offline").strip().lower()
+    sections = ["research"]
+    if prov == "openai_compat":
+        sections.append("llm.openai_compat")
+    elif prov == "anthropic":
         sections.append("llm.anthropic")
     return tuple(dict.fromkeys(sections))

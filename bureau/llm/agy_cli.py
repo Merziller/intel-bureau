@@ -66,6 +66,10 @@ class AgyCliProvider(LLMProvider):
     def exe(self) -> str | None:
         return find_agy(str(self.cfg.get("command") or "agy"))
 
+    @property
+    def supports_vision(self) -> bool:
+        return True
+
     def resolve_sandbox_dir(self) -> Path:
         """解析并校验独立隔离沙盒目录，严禁指向全局 ~/.gemini/。"""
         raw = str(self.cfg.get("sandbox_dir") or "").strip()
@@ -186,6 +190,37 @@ class AgyCliProvider(LLMProvider):
         return self.parse_output(proc.stdout, proc.stderr, proc.returncode, latency)
 
     @staticmethod
+    def _staged_image_name(img: Path) -> str:
+        """生成纯 ASCII 的暂存图片文件名，规避无头 CLI 跨目录权限拦截与中文/空格路径问题。"""
+        ext = img.suffix.lower()
+        if not ext or len(ext) > 10 or not ext.startswith(".") or not ext[1:].isalnum():
+            ext = ".png"
+        return f"vision_input{ext}"
+
+    async def complete_vision(self, image_path: Path, prompt: str, *, max_tokens: int = 4096) -> LLMResult:
+        exe = self.exe
+        if not exe:
+            raise LLMError(
+                "没有找到 agy 命令",
+                hint="请确认已安装 Antigravity CLI（agy）并加入系统 PATH，或在设置里填入绝对路径",
+            )
+        img = Path(image_path).resolve()
+        if not img.is_file():
+            raise LLMError(f"图片文件不存在：{img}")
+        env = self.sandbox_env()
+        timeout = float(self.cfg.get("timeout_sec") or 120)
+        staged_name = self._staged_image_name(img)
+        full_prompt = f"请读取并识别当前工作目录中的本地图片文件：{staged_name}\n\n{prompt}"
+        args = self.build_args(exe, schema=None, prompt=full_prompt)
+        async with self._sem():
+            t0 = time.perf_counter()
+            proc = await asyncio.to_thread(self._run, args, env, timeout, stage_image=img)
+            latency = time.perf_counter() - t0
+        res = self.parse_output(proc.stdout, proc.stderr, proc.returncode, latency)
+        res.text = (res.text or "").strip()
+        return res
+
+    @staticmethod
     def _sweep_stale_run_dirs(sandbox: Path, *, max_age_sec: float = 600.0) -> None:
         """尽力回收之前因 Windows 句柄延迟释放留下的旧 agy-run-* 临时目录（不触碰近 10 分钟内的并发目录）。"""
         now = time.time()
@@ -238,7 +273,7 @@ class AgyCliProvider(LLMProvider):
                     continue
 
     def _run(self, args: list[str], env: dict[str, str],
-             timeout: float) -> subprocess.CompletedProcess[str]:
+             timeout: float, *, stage_image: Path | None = None) -> subprocess.CompletedProcess[str]:
         sandbox = self.resolve_sandbox_dir()
         sandbox.mkdir(parents=True, exist_ok=True)
         self._sweep_stale_run_dirs(sandbox)
@@ -246,6 +281,13 @@ class AgyCliProvider(LLMProvider):
         # Windows 下 agy.exe 退出后内部文件监视器可能短时间占用 cwd 句柄；
         # 必须开启 ignore_cleanup_errors=True，避免 [WinError 32] 吞掉已成功返回的模型输出。
         with tempfile.TemporaryDirectory(prefix="agy-run-", dir=str(sandbox), ignore_cleanup_errors=True) as cwd:
+            if stage_image is not None:
+                try:
+                    src = Path(stage_image)
+                    dst = Path(cwd) / self._staged_image_name(src)
+                    shutil.copy2(src, dst)
+                except OSError as exc:
+                    raise LLMError(f"无法准备待识别图片：{exc}") from exc
             try:
                 return subprocess.run(
                     args, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",

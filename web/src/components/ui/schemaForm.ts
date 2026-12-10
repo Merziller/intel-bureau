@@ -18,12 +18,18 @@ export function initForm(fields: ConfigField[], current: Record<string, unknown>
   return { values, masks }
 }
 
-export function validateForm(fields: ConfigField[], values: Record<string, unknown>, masks: Record<string, string>): Record<string, string> {
+export function validateForm(
+  fields: ConfigField[],
+  values: Record<string, unknown>,
+  masks: Record<string, string>,
+  clearedSecrets: Record<string, boolean> = {},
+): Record<string, string> {
   const errs: Record<string, string> = {}
   for (const f of fields) {
     const v = values[f.key]
     const empty = v === '' || v === undefined || v === null
-    if (f.required && empty && !(f.type === 'secret' && masks[f.key])) errs[f.key] = `请填写${f.label}`
+    const hasActiveMask = f.type === 'secret' && Boolean(masks[f.key]) && !clearedSecrets[f.key]
+    if (f.required && empty && !hasActiveMask) errs[f.key] = `请填写${f.label}`
     else if (!empty && f.type === 'url' && !/^https?:\/\/[^\s]+$/i.test(String(v))) errs[f.key] = '需要以 http:// 或 https:// 开头的地址'
     else if (!empty && f.type === 'number' && !Number.isFinite(Number(v))) errs[f.key] = '需要是数字'
   }

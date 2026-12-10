@@ -72,11 +72,26 @@ def cloud_consent(ctx: ResearchContext) -> bool:
 
 
 def api_key(ctx: ResearchContext) -> str:
+    """DeepSeek Search / Fetch 独立密钥：严格只读 secrets.research.deepseek_api_key，绝不偷借 llm.openai_compat.api_key。"""
     sec = ctx.secrets or {}
-    key = str(((sec.get("research") or {}).get("deepseek_api_key")) or "").strip()
-    if not key:
-        key = str((((sec.get("llm") or {}).get("openai_compat") or {}).get("api_key")) or "").strip()
-    return key
+    return str(((sec.get("research") or {}).get("deepseek_api_key")) or "").strip()
+
+
+def _magpie_api_key(ctx: ResearchContext) -> str:
+    """仅读取明确属于本机 Magpie 网关的可选密钥，绝不误把 research.deepseek_api_key 或云端 Key 发往 Magpie。"""
+    sec = ctx.secrets or {}
+    explicit = str(((sec.get("research") or {}).get("magpie_api_key")) or "").strip()
+    if explicit:
+        return explicit
+    s = ctx.settings or {}
+    llm = s.get("llm") if isinstance(s.get("llm"), dict) else {}
+    oc = llm.get("openai_compat") if isinstance(llm.get("openai_compat"), dict) else {}
+    preset = str(oc.get("preset") or "").strip().lower()
+    burl = str(oc.get("base_url") or "").strip().lower()
+    is_magpie = preset == "magpie" and (not burl or "127.0.0.1" in burl or "localhost" in burl)
+    if is_magpie:
+        return str((((sec.get("llm") or {}).get("openai_compat") or {}).get("api_key")) or "").strip()
+    return ""
 
 
 def _magpie_base_url(ctx: ResearchContext) -> str:
@@ -92,34 +107,13 @@ def _magpie_base_url(ctx: ResearchContext) -> str:
     return MAGPIE_BASE_URL
 
 
-def _is_magpie_configured(ctx: ResearchContext) -> bool:
-    s = ctx.settings or {}
-    llm = s.get("llm") if isinstance(s.get("llm"), dict) else {}
-    prov = str(llm.get("provider") or "auto").strip().lower()
-    if prov not in ("auto", "openai_compat"):
-        return False
-    oc = llm.get("openai_compat") if isinstance(llm.get("openai_compat"), dict) else {}
-    preset = str(oc.get("preset") or "").strip().lower()
-    burl = str(oc.get("base_url") or "").strip().lower()
-    return preset == "magpie" or "127.0.0.1:3425" in burl or "localhost:3425" in burl
-
-
-def _is_deepseek_llm(ctx: ResearchContext) -> bool:
-    s = ctx.settings or {}
-    llm = s.get("llm") if isinstance(s.get("llm"), dict) else {}
-    prov = str(llm.get("provider") or "auto").strip().lower()
-    if prov not in ("auto", "openai_compat"):
-        return False
-    oc = llm.get("openai_compat") if isinstance(llm.get("openai_compat"), dict) else {}
-    preset = str(oc.get("preset") or "").strip().lower()
-    burl = str(oc.get("base_url") or "").strip().lower()
-    return preset == "deepseek" or "deepseek.com" in burl
-
-
 def resolve_search_mode(ctx: ResearchContext) -> str:
-    """解析联网搜索执行模式：follow_llm（默认）/ magpie / deepseek / none。
-    - follow_llm：配置了 Magpie (:3425) 时优先走号池；否则若明确配了 DeepSeek key 且走 DeepSeek 兼容走 DeepSeek；
-      通用任意激活模型走 generic_web（内置 netsafe.py 安全网页抓取 + 当前激活模型提炼）。
+    """解析联网搜索执行模式：follow_llm（默认免费内置通用抓取）/ magpie / deepseek / none。
+
+    - follow_llm：统一走免费内置 netsafe 通用网页抓取 + 当前所选/覆盖模型提炼，绝不因主模型是 DeepSeek 而暗调付费 DeepSeek Search；
+    - magpie：仅用户显式选 magpie 时优先尝试本机 Magpie 搜索端点，不可用降级通用抓取；
+    - deepseek：仅用户显式选 deepseek 且配好独立 research.deepseek_api_key 时调用 DeepSeek Search/Fetch；
+    - none：不联网搜索。
     """
     rs = research_settings(ctx)
     if rs.get("enabled") is False:
@@ -131,11 +125,6 @@ def resolve_search_mode(ctx: ResearchContext) -> str:
         return "deepseek"
     if raw == "magpie":
         return "magpie"
-    # follow_llm：自动跟随当前激活模型，绝不死绑 DeepSeek
-    if _is_magpie_configured(ctx):
-        return "magpie"
-    if api_key(ctx) and _is_deepseek_llm(ctx):
-        return "deepseek"
     return "generic_web"
 
 
@@ -150,26 +139,24 @@ def search_unavailable(ctx: ResearchContext) -> str | None:
     if not cloud_consent(ctx):
         return "未同意使用云端服务（privacy.cloud_llm_consent=false）"
     if mode == "deepseek" and not api_key(ctx):
-        return "没有配置 DeepSeek API Key（research.deepseek_api_key 或 llm.openai_compat.api_key）"
+        return "没有配置独立 DeepSeek Search API Key（research.deepseek_api_key）"
     return None
 
 
 def deepseek_unavailable(ctx: ResearchContext) -> str | None:
-    """返回不能调用 DeepSeek Search/Fetch 的原因（中文）；可以调用时返回 None。"""
+    """返回不能调用 DeepSeek Search/Fetch 的原因（中文）；仅显式选 deepseek 且配好独立密钥时返回 None。"""
     rs = research_settings(ctx)
     if rs.get("enabled") is False:
         return "联网研究已关闭（research.enabled=false）"
     raw = str(rs.get("provider") or "follow_llm").strip().lower()
     if raw == "none":
         return "联网研究提供方为 none"
-    if raw not in ("deepseek", "follow_llm"):
-        return f"当前联网提供方为 {raw}，不走 DeepSeek 官方接口"
-    if raw == "follow_llm" and not (_is_deepseek_llm(ctx) and api_key(ctx)):
-        return "follow_llm 模式下当前模型非 DeepSeek"
+    if raw != "deepseek":
+        return f"当前联网搜索模式为 {raw}，不调用按次计费的 DeepSeek Search/Fetch"
     if not cloud_consent(ctx):
         return "未同意使用云端服务（privacy.cloud_llm_consent=false）"
     if not api_key(ctx):
-        return "没有配置 DeepSeek API Key（research.deepseek_api_key 或 llm.openai_compat.api_key）"
+        return "没有配置独立 DeepSeek Search API Key（research.deepseek_api_key）"
     return None
 
 
@@ -344,9 +331,32 @@ def _search_endpoints(ctx: ResearchContext) -> list[str]:
     return out
 
 
-async def _refine_hits_with_active_llm(ctx: ResearchContext, query: str, hits: list[SearchHit]) -> list[SearchHit]:
-    """真正调用当前激活模型提炼检索要点，并将 token/费用计入预算与 rc.add_usage。"""
+def _resolve_ctx_llm_provider(ctx: ResearchContext) -> Any:
+    """获取当前研究上下文的大模型：优先显式注入的 ctx.llm_provider，其次按统一严格锁模工厂解析（支持 research.llm_override）。"""
     provider = getattr(ctx, "llm_provider", None)
+    if provider is not None:
+        return provider
+    try:
+        from pathlib import Path
+        from bureau.llm.factory import resolve_research_provider
+
+        tmp_dir = (Path(ctx.data_dir) / "tmp") if getattr(ctx, "data_dir", None) else None
+        res = resolve_research_provider(
+            ctx.settings or {},
+            secrets=ctx.secrets or {},
+            transport=ctx.transport,
+            tmp_dir=tmp_dir,
+        )
+        if res.ready and res.provider.name != "offline":
+            return res.provider
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+async def _refine_hits_with_active_llm(ctx: ResearchContext, query: str, hits: list[SearchHit]) -> list[SearchHit]:
+    """真正调用当前激活模型（或研究覆盖模型）提炼检索要点，并将 token/费用计入预算与 rc.add_usage。"""
+    provider = _resolve_ctx_llm_provider(ctx)
     if not hits or provider is None or getattr(provider, "name", "offline") == "offline":
         return hits
     if ctx.is_budget_exhausted():
@@ -415,17 +425,24 @@ async def _refine_hits_with_active_llm(ctx: ResearchContext, query: str, hits: l
 
 
 async def _magpie_search(ctx: ResearchContext, query: str, count: int) -> list[SearchHit] | None:
-    """优先调用本机 Magpie (:3425) 号池联网搜索；不可用时返回 None 交给通用安全抓网页兜底。"""
+    """仅当显式选择 magpie 时调用本机 Magpie (:3425) 搜索；绝不把 research.deepseek_api_key 发给 Magpie。"""
     base = _magpie_base_url(ctx)
     headers = {"Content-Type": "application/json"}
-    key = api_key(ctx)
+    key = _magpie_api_key(ctx)
     if key:
         headers["Authorization"] = f"Bearer {key}"
     try:
-        async with httpx.AsyncClient(transport=ctx.transport, timeout=httpx.Timeout(12.0, connect=3.0),
-                                     follow_redirects=False) as client:
-            resp = await client.post(f"{base}/tools/search", json={"query": query, "count": count, "need_content": True},
-                                     headers=headers)
+        async with httpx.AsyncClient(
+            transport=ctx.transport,
+            timeout=httpx.Timeout(12.0, connect=3.0),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            resp = await client.post(
+                f"{base}/tools/search",
+                json={"query": query, "count": count, "need_content": True},
+                headers=headers,
+            )
             if resp.status_code == 200:
                 data = resp.json()
                 results = data.get("results") if isinstance(data, dict) else None
@@ -570,6 +587,8 @@ async def fetch_page(ctx: ResearchContext, url: str, *, max_chars: int = 12000) 
     rs = research_settings(ctx)
     if rs.get("enabled") is False:
         return PageContent(url=url, title=None, markdown="", ok=False, error="联网研究已关闭")
+    if not cloud_consent(ctx):
+        return PageContent(url=url, title=None, markdown="", ok=False, error="未同意使用云端服务（privacy.cloud_llm_consent=false）")
     cache = _cache(ctx, "fetch", FETCH_TTL)
     cached = cache.get(f"fetch|{url}")
     if isinstance(cached, dict) and cached.get("ok"):

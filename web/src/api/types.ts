@@ -248,20 +248,63 @@ export interface TestResult { ok: boolean; detail: string }
 
 export interface LlmProviderDTO { key: string; label: string; config_schema: ConfigField[] }
 export interface LlmStatusDTO { provider: string; model?: string | null; ready: boolean; cloud_consent: boolean;
-  requested?: string; reason?: string; offline_mode?: boolean; blocked_by_consent?: boolean }
+  requested?: string; reason?: string; offline_mode?: boolean; blocked_by_consent?: boolean; legacy_auto?: boolean }
 export interface CliCandidateDTO { path: string; source: string; version?: string }
 export interface CliDetectItemDTO { provider: string; kind: string; configured: string; configured_valid?: boolean;
   configured_missing?: boolean; found: boolean; best: string | null; candidates: CliCandidateDTO[] }
 export interface CliDetectResult { ok: boolean; clis: Record<string, CliDetectItemDTO> }
 export interface LlmModelItemDTO { id: string; label: string; owned_by?: string }
-export interface LlmModelsRequest { provider?: string; preset?: string; base_url?: string; api_key?: string }
+export interface LlmModelsRequest { provider?: string; preset?: string; base_url?: string; api_key?: string;
+  secret_scope?: 'llm' | 'media_vision' | 'research_override'; clear_api_key?: boolean }
 export interface LlmModelsResult { ok: boolean; base_url: string; endpoint: string; count: number;
   models: LlmModelItemDTO[]; ids: string[]; detail?: string; hint?: string }
+export interface OpenAICompatPresetDTO { label: string; base_url: string }
+export type VisionMode = 'follow_llm' | 'custom'
+export type OverrideProviderKey = '' | 'openai_compat' | 'anthropic' | 'codex_cli' | 'claude_code' | 'agy_cli'
+export interface LlmOverrideConfig {
+  provider?: OverrideProviderKey | string
+  preset?: string
+  base_url?: string
+  model?: string
+  api_key?: string | null
+  cli_command?: string
+}
+export interface MediaSettings {
+  enabled?: boolean
+  ocr?: 'windows' | 'llm' | 'off'
+  max_images?: number
+  max_files?: number
+  max_file_mb?: number
+  vision_mode?: VisionMode
+  vision_llm?: LlmOverrideConfig
+  clear_vision_api_key?: boolean
+  [k: string]: unknown
+}
+export interface ResearchSettings {
+  enabled?: boolean
+  provider?: 'follow_llm' | 'magpie' | 'deepseek' | 'none'
+  max_searches?: number
+  max_fetches?: number
+  per_article_queries?: number
+  github_enrich?: boolean
+  x_enrich?: boolean
+  github_token?: string | null
+  clear_github_token?: boolean
+  deepseek_api_key?: string | null
+  clear_deepseek_api_key?: boolean
+  llm_override_enabled?: boolean
+  llm_override?: LlmOverrideConfig
+  clear_override_api_key?: boolean
+  allow_tun_fake_ip?: boolean
+  proxy_url?: string
+  [k: string]: unknown
+}
 /** GET /api/settings：各节内部结构由后端决定，前端按 settingsPaths.ts 读写 */
 export interface SettingsDTO { app: Record<string, unknown>; llm: Record<string, unknown>;
   pipeline: Record<string, unknown>; interests: Record<string, unknown>; privacy: Record<string, unknown>;
   delivery?: Partial<DeliverySettings>; remote?: Partial<RemoteSettings>;
   link_enrich?: Partial<LinkEnrichSettings>; connectors?: Partial<ConnectorsSettings>;
+  openai_compat_presets?: Record<string, OpenAICompatPresetDTO>;
   llm_providers: LlmProviderDTO[]; llm_status?: LlmStatusDTO; [section: string]: unknown }
 export type SettingsPatch = Partial<Record<'app' | 'llm' | 'pipeline' | 'interests' | 'privacy' | 'sources' | 'research' | 'media' | 'delivery' | 'remote' | 'link_enrich' | 'connectors',
   Record<string, unknown>>>
@@ -622,9 +665,7 @@ export interface WindowBackfillJobDTO {
   detail?: string | null
 }
 
-// ── M3：深度解析、协议声明、费用策略与可选外部连接器 DTO ──
-
-export type AutoBatchPolicy = 'free_only' | 'budget_capped'
+// ── M3：深度解析、协议声明与可选外部连接器 DTO ──
 
 export interface LinkEnrichSettings {
   enabled?: boolean

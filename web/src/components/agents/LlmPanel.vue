@@ -1,7 +1,7 @@
 <script setup lang="ts">
-/** 模型提供方：选择与配置、CLI 自动探测、OpenAI 实时拉取模型列表、测试调用、并发与预算 */
+/** 模型提供方：严格锁模（所选即所用）、防预设串台、CLI 自动探测、OpenAI 实时拉取模型列表、测试调用、并发与预算 */
 import { computed, ref, watch } from 'vue'
-import type { CliDetectItemDTO, LlmModelItemDTO, LlmTestResult, SettingsDTO } from '@/api/types'
+import type { CliDetectItemDTO, ConfigField, LlmModelItemDTO, LlmTestResult, SettingsDTO } from '@/api/types'
 import { api } from '@/api/endpoints'
 import { SP, mergePatch, patchAt, providerConfigPaths, readFirst } from '@/api/settingsPaths'
 import { notify } from '@/stores/toast'
@@ -9,12 +9,14 @@ import HudPanel from '../hud/HudPanel.vue'
 import SchemaForm from '../ui/SchemaForm.vue'
 import Icon from '../Icon.vue'
 import { initForm, serializeForm } from '../ui/schemaForm'
+import { CLI_PROVIDERS, getPresetBaseUrl, isProviderConfigCloud } from './llmMeta'
 
 const props = defineProps<{ settings: SettingsDTO }>()
 const emit = defineEmits<{ saved: [s: SettingsDTO] }>()
 const provider = ref('')
 const values = ref<Record<string, unknown>>({})
 const masks = ref<Record<string, string>>({})
+const clearedSecrets = ref<Record<string, boolean>>({})
 const concurrency = ref(3)
 const maxChunks = ref(40)
 const budget = ref(5)
@@ -22,9 +24,10 @@ const form = ref<InstanceType<typeof SchemaForm> | null>(null)
 const busy = ref(false)
 const testing = ref(false)
 const result = ref<LlmTestResult | null>(null)
+const presetSwitchedNotice = ref(false)
+let hydrating = false
 
 // ── 本机 CLI 自动探测（codex_cli / agy_cli / claude_code） ──
-const CLI_PROVIDERS = new Set(['codex_cli', 'agy_cli', 'claude_code'])
 const detectingCli = ref(false)
 const cliDetectMap = ref<Record<string, CliDetectItemDTO>>({})
 const cliDetectErr = ref('')
@@ -37,9 +40,45 @@ const fetchModelsErr = ref('')
 const fetchModelsHint = ref('')
 const modelFilter = ref('')
 
-const providers = computed(() => props.settings.llm_providers ?? [])
-const schema = computed(() => providers.value.find((p) => p.key === provider.value)?.config_schema ?? [])
-const consent = computed(() => readFirst(props.settings, SP.cloudConsent, false))
+const providers = computed(() => (props.settings.llm_providers ?? []).filter((p) => p.key !== 'auto'))
+const isLegacyAuto = computed(() =>
+  provider.value === 'auto'
+  || (readFirst<string>(props.settings, SP.llmProvider, '') === 'auto' && provider.value === 'auto')
+  || Boolean(props.settings.llm_status?.legacy_auto && provider.value === 'auto'),
+)
+
+const schema = computed<ConfigField[]>(() => {
+  const raw = providers.value.find((p) => p.key === provider.value)?.config_schema ?? []
+  if (provider.value === 'openai_compat') {
+    return raw.map((f) => {
+      if (f.key === 'model') {
+        return {
+          ...f,
+          required: true,
+          placeholder: '必填具体模型名，例如 deepseek-chat / gpt-5.4',
+          help: '必填具体模型名（可点右侧「拉取列表」一键挑选）；所选即所用——选免费跑免费、选付费跑付费，绝不私自切换其他模型',
+        }
+      }
+      if (f.key === 'base_url') {
+        return {
+          ...f,
+          placeholder: '留空用当前预设默认地址；自定义网关必填完整地址',
+        }
+      }
+      return f
+    })
+  }
+  if (provider.value === 'anthropic') {
+    return raw.map((f) =>
+      f.key === 'model'
+        ? { ...f, required: true, help: '必填具体模型名；所选即所用——选免费跑免费、选付费跑付费，绝不私自切换其他模型' }
+        : f,
+    )
+  }
+  return raw
+})
+
+const consent = computed(() => readFirst<boolean>(props.settings, SP.cloudConsent, false) === true)
 const isCliProvider = computed(() => CLI_PROVIDERS.has(provider.value))
 const currentCliDetect = computed<CliDetectItemDTO | null>(() => cliDetectMap.value[provider.value] ?? null)
 const configuredCliMissing = computed(() => {
@@ -70,38 +109,14 @@ const currentModelInList = computed(() => {
   return !!cur && fetchedModels.value.some((m) => m.id === cur)
 })
 
-function isLoopbackUrl(raw: unknown): boolean {
-  const s = String(raw ?? '').trim()
-  if (!s) return false
-  try {
-    const h = new URL(s).hostname.toLowerCase()
-    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
-  } catch {
-    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(s)
-  }
-}
-const isLocalOpenAICompat = computed(() => {
-  const cfg = provider.value === 'openai_compat'
-    ? values.value
-    : readFirst<Record<string, unknown>>(props.settings, providerConfigPaths('openai_compat'), {})
-  const baseUrl = String(cfg?.base_url ?? '').trim()
-  if (baseUrl) return isLoopbackUrl(baseUrl)
-  const preset = String(cfg?.preset || 'magpie').trim().toLowerCase()
-  return preset === 'magpie' || preset === 'ollama'
-})
-const isCloud = computed(() => {
-  if (provider.value === 'offline') return false
-  if (provider.value === 'openai_compat') return !isLocalOpenAICompat.value
-  if (provider.value === 'auto') return !isLocalOpenAICompat.value
-  return true
-})
+const isCloud = computed(() => isProviderConfigCloud(provider.value, values.value))
+
 const DESC: Record<string, string> = {
-  auto: '优先已配置密钥的 API（含本机 Magpie/Ollama），其次本机 CLI，最后离线规则',
-  openai_compat: '置顶 Magpie (:3425) 与禾杨算力，支持实时拉取模型列表；兼容 DeepSeek、通义、Kimi、智谱、硅基流动、OpenRouter、Ollama',
-  anthropic: 'Anthropic Messages API（base_url 可改）',
+  openai_compat: '支持本机 Magpie (:3425)、禾杨算力、DeepSeek、通义、Kimi、智谱、硅基流动、OpenRouter、Ollama 及自定义网关；支持实时拉取模型列表',
+  anthropic: 'Anthropic Messages API（接口地址可改，支持官方或兼容中转）',
   claude_code: '调用本机 claude CLI（自动探测系统 PATH / 注册表最新 PATH / npm 目录），提示词经 stdin 传入',
   codex_cli: '调用本机 codex CLI（只读沙盒模式，自动探测系统 PATH / 注册表最新 PATH 与独立安装目录）',
-  agy_cli: '调用本机 Antigravity CLI（自动探测系统 PATH / 注册表最新 PATH + 强制独立隔离沙盒，绝不污染 ~/.gemini/）',
+  agy_cli: '调用本机 Antigravity CLI（自动探测安装路径 + 强制独立隔离沙盒，绝不污染 ~/.gemini/）',
   offline: '不调用任何模型：按关键词、线索词和链接打分，只摘录原文',
 }
 
@@ -114,18 +129,31 @@ function resetModelFetch(): void {
 }
 
 function initProvider(key: string, keepModels = false): void {
-  const cfg = readFirst<Record<string, unknown>>(props.settings, providerConfigPaths(key), {})
-  const f = initForm(providers.value.find((p) => p.key === key)?.config_schema ?? [], cfg)
-  values.value = f.values
-  masks.value = f.masks
-  if (!keepModels) resetModelFetch()
-  if (CLI_PROVIDERS.has(key) && !cliDetectMap.value[key]) {
-    void detectClis(true)
+  hydrating = true
+  try {
+    const cfg = readFirst<Record<string, unknown>>(props.settings, providerConfigPaths(key), {})
+    const activeSchema = providers.value.find((p) => p.key === key)?.config_schema ?? []
+    const f = initForm(activeSchema, cfg)
+    // OpenAI 兼容若配置为预设且 base_url 留空，展示层直接回显该预设默认地址，避免用户误判当前实际请求终点
+    if (key === 'openai_compat' && !String(f.values.base_url ?? '').trim()) {
+      const presetUrl = getPresetBaseUrl(props.settings, String(f.values.preset ?? ''))
+      if (presetUrl) f.values.base_url = presetUrl
+    }
+    values.value = f.values
+    masks.value = f.masks
+    clearedSecrets.value = {}
+    presetSwitchedNotice.value = false
+    if (!keepModels) resetModelFetch()
+    if (CLI_PROVIDERS.has(key) && !cliDetectMap.value[key]) {
+      void detectClis(true)
+    }
+  } finally {
+    hydrating = false
   }
 }
 
 watch(() => props.settings, (s, prev) => {
-  const nextProv = readFirst(s, SP.llmProvider, 'auto')
+  const nextProv = readFirst(s, SP.llmProvider, 'offline')
   const sameProv = prev !== undefined && nextProv === provider.value
   provider.value = nextProv
   concurrency.value = Number(readFirst(s, SP.llmConcurrency, 3))
@@ -141,12 +169,39 @@ watch(provider, (k, old) => {
   }
 })
 
-// 切换 OpenAI 兼容预设时清空上一次拉取的模型候选，防止选错模型
+// 切换 OpenAI 兼容预设时（仅用户交互触发）：同步重置 base_url，并立刻清空旧 model 防串台
 watch(() => values.value.preset, (next, prev) => {
+  if (hydrating) return
   if (provider.value === 'openai_compat' && prev !== undefined && next !== prev) {
+    const nextPreset = String(next ?? '').trim()
+    const prevPreset = String(prev ?? '').trim()
+    const nextDefaultUrl = getPresetBaseUrl(props.settings, nextPreset)
+    const prevDefaultUrl = getPresetBaseUrl(props.settings, prevPreset)
+    const curBaseUrl = String(values.value.base_url ?? '').trim()
+    const nextBaseUrl = nextPreset === 'custom'
+      ? (curBaseUrl === prevDefaultUrl ? '' : curBaseUrl)
+      : nextDefaultUrl
     resetModelFetch()
+    const hasSavedMask = Boolean(masks.value.api_key)
+    if (hasSavedMask) {
+      clearedSecrets.value = { ...clearedSecrets.value, api_key: true }
+    }
+    values.value = {
+      ...values.value,
+      base_url: nextBaseUrl,
+      model: '',
+      ...(hasSavedMask ? { api_key: '' } : {}),
+    }
+    presetSwitchedNotice.value = true
   }
-})
+}, { flush: 'sync' })
+
+watch(() => values.value.model, (next) => {
+  if (hydrating) return
+  if (String(next ?? '').trim()) {
+    presetSwitchedNotice.value = false
+  }
+}, { flush: 'sync' })
 
 async function detectClis(silent = false): Promise<void> {
   detectingCli.value = true
@@ -191,6 +246,8 @@ async function fetchModels(): Promise<void> {
       preset: String(values.value.preset ?? ''),
       base_url: String(values.value.base_url ?? ''),
       api_key: String(values.value.api_key ?? ''),
+      secret_scope: 'llm',
+      clear_api_key: Boolean(clearedSecrets.value.api_key),
     })
     if (res.ok && res.models.length) {
       fetchedModels.value = res.models
@@ -200,7 +257,7 @@ async function fetchModels(): Promise<void> {
       fetchedModels.value = []
       fetchedEndpoint.value = ''
       fetchModelsErr.value = res.detail || '未能获取到可用模型列表'
-      fetchModelsHint.value = res.hint || '可直接在上方的「模型」输入框手动输入模型名'
+      fetchModelsHint.value = res.hint || '可直接在上方的「模型」输入框手动输入具体模型名'
     }
   } catch (e) {
     fetchModelsErr.value = e instanceof Error ? e.message : '拉取模型列表失败'
@@ -212,14 +269,23 @@ async function fetchModels(): Promise<void> {
 
 function pickModel(id: string): void {
   if (!id) return
+  presetSwitchedNotice.value = false
   values.value = { ...values.value, model: id }
 }
 
 async function save(): Promise<void> {
+  if (!provider.value || provider.value === 'auto') {
+    notify.warn('请先点选下方任一具体模型提供方', { detail: '旧版自动选择已升级为严格锁模，保存前需明确选定提供方' })
+    return
+  }
   if (form.value && !form.value.validate()) return
   busy.value = true
   try {
     const cfg = serializeForm(schema.value, values.value)
+    if (clearedSecrets.value.api_key && !String(cfg.api_key ?? '').trim()) {
+      cfg.api_key = null
+      cfg.clear_api_key = true
+    }
     const parts = [
       patchAt(SP.llmProvider[0], provider.value),
       patchAt(SP.llmConcurrency[0], concurrency.value),
@@ -228,12 +294,17 @@ async function save(): Promise<void> {
     ]
     if (schema.value.length) parts.push(patchAt(providerConfigPaths(provider.value)[0]!, cfg))
     const s = await api.updateSettings(mergePatch(...parts))
+    presetSwitchedNotice.value = false
     emit('saved', s)
-    notify.ok('模型设置已保存')
+    notify.ok('模型设置已保存', { detail: '系统将严格仅使用当前所选提供方与模型执行' })
   } catch { /* toast */ } finally { busy.value = false }
 }
 
 async function test(): Promise<void> {
+  if (!provider.value || provider.value === 'auto') {
+    notify.warn('请先点选任一模型提供方并保存后再测试')
+    return
+  }
   testing.value = true
   result.value = null
   try { result.value = await api.testLlm(provider.value || undefined) } catch { /* toast */ } finally { testing.value = false }
@@ -243,15 +314,53 @@ async function test(): Promise<void> {
 <template>
   <HudPanel lite title="模型提供方" code="LLM PROVIDER">
     <div class="lp">
+      <div v-if="isLegacyAuto" class="callout warn" data-testid="legacy-auto-banner">
+        <b>旧版自动选择已升级为严格锁模</b>，请直接点选下方任一模型提供方并保存，系统将 100% 只跑你选中的模型。
+      </div>
+
       <div class="provs">
         <label v-for="p in providers" :key="p.key" class="pv" :class="{ on: provider === p.key }">
           <input v-model="provider" type="radio" :value="p.key" name="llm-provider" />
           <b>{{ p.label }}</b><span>{{ DESC[p.key] ?? p.key }}</span>
         </label>
       </div>
-      <div v-if="isCloud && !consent" class="callout warn">尚未开启「云端同意」：运行时会自动退回离线规则，不会把群聊内容发给云端模型（本机 Claude Code / Codex / AGY CLI 也会将文本送往对应云端模型，同样需要同意）。</div>
 
-      <SchemaForm v-if="schema.length" ref="form" v-model="values" :fields="schema" :masks="masks" />
+      <div class="sovereignty-strip" data-testid="strict-mode-banner">
+        <Icon name="shield" :size="14" />
+        <span>
+          <b>所选即所用（严格锁模）：</b>选免费跑免费、选付费跑付费，绝不私自换模或跨服务商跳转；所有 API 与本机 CLI（Claude Code / Codex / AGY）均严格遵守右侧「云端同意」开关，不留暗门。
+        </span>
+      </div>
+
+      <div v-if="isCloud && !consent" class="callout warn" data-testid="cloud-consent-warn">
+        尚未开启右侧「云端同意」：所有云端接口与本机 CLI（Claude Code / Codex / AGY）均严格受此开关约束，未同意前不会发送任何聊天内容，运行时将停留在离线规则。
+      </div>
+
+      <div v-if="presetSwitchedNotice && provider === 'openai_compat'" class="callout warn compact" data-testid="preset-switch-notice">
+        <b>切换服务商后请重新选择或填写对应模型名</b>（接口地址已同步重置为当前预设默认地址，旧模型名已清空防串台<template v-if="clearedSecrets.api_key">；已切换服务商，旧密钥已标记待清除，若新网关复用同一密钥可点「撤销清除」或直接输入新密钥</template>）。
+      </div>
+
+      <SchemaForm
+        v-if="schema.length"
+        ref="form"
+        v-model="values"
+        v-model:cleared-secrets="clearedSecrets"
+        clearable-secrets
+        :fields="schema"
+        :masks="masks"
+      >
+        <template v-if="provider === 'openai_compat'" #action-model>
+          <button
+            type="button"
+            class="btn sm primary"
+            :disabled="fetchingModels"
+            data-testid="btn-fetch-models-inline"
+            @click="fetchModels"
+          >
+            <Icon name="refresh" :size="12" />{{ fetchingModels ? '拉取中…' : '拉取列表' }}
+          </button>
+        </template>
+      </SchemaForm>
 
       <!-- 本机 CLI 自动探测面板（Codex / AGY / Claude Code） -->
       <div v-if="isCliProvider" class="assist-box" data-testid="cli-detect-box">
@@ -275,7 +384,7 @@ async function test(): Promise<void> {
 
         <div v-if="configuredCliMissing" class="callout warn compact" data-testid="cli-missing-warn">
           <b>当前命令栏中的旧路径已不存在</b>
-          <div class="sub-hint">例如旧版 Cherry Studio 已卸载或 CLI 已迁移；请点下方「一键填入」或上方「还原默认名」，再点右下角「保存」生效。</div>
+          <div class="sub-hint">请点下方「一键填入」或上方「还原默认名」，再点右下角「保存」生效。</div>
         </div>
 
         <div v-if="cliDetectErr" class="err-line">{{ cliDetectErr }}</div>
@@ -296,7 +405,7 @@ async function test(): Promise<void> {
             </button>
           </div>
           <div class="assist-foot">
-            即使命令栏保持默认名（<code>{{ currentCliDetect.kind }}</code>），保存与调用时后端也会自动回落使用首位探测路径；点击「一键填入」并保存可锁定特定版本。
+            即使命令栏保持默认名（<code>{{ currentCliDetect.kind }}</code>），保存与调用时后端也会自动定位探测路径；点击「一键填入」并保存可锁定特定路径。
           </div>
         </div>
 
@@ -350,12 +459,12 @@ async function test(): Promise<void> {
             <span v-if="filteredModels.length > 24" class="more-tip">还有 {{ filteredModels.length - 24 }} 个模型，可用上方搜索框或下拉菜单选择</span>
           </div>
           <div class="assist-foot">
-            拉取源：<code>{{ fetchedEndpoint }}</code>；选中后会同步填入上方「模型」栏，仍可随时手动修改。点右下角「保存」生效。
+            拉取源：<code>{{ fetchedEndpoint }}</code>；选中后会填入上方「模型」栏并严格锁定该模型。点右下角「保存」生效。
           </div>
         </div>
 
         <div v-else-if="!fetchModelsErr" class="assist-foot">
-          点击「拉取模型列表」可实时读取本机 Magpie（<code>http://127.0.0.1:3425/v1</code>）、禾杨算力或任意 OpenAI 兼容网关的真实模型清单（留空 API Key 时自动复用已保存密钥）；如目标中转站关闭了 <code>/models</code>，直接在上方「模型」框手打即可。
+          点击「拉取列表」可读取当前网关（如本机 Magpie <code>http://127.0.0.1:3425/v1</code> 或云端中转）的真实模型清单；如网关关闭了 <code>/models</code>，直接在上方「模型」框手填具体模型名即可。
         </div>
       </div>
 
@@ -388,6 +497,21 @@ async function test(): Promise<void> {
 .pv span { font-size: 11.5px; color: var(--text-2); line-height: 1.5; }
 .pv.on { border-color: var(--cyan); background: rgba(34, 228, 255, 0.07); box-shadow: inset 0 0 0 1px rgba(34, 228, 255, 0.2); }
 .pv:focus-within { outline: 1px solid var(--cyan); }
+
+.sovereignty-strip {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid rgba(34, 228, 255, 0.25);
+  border-radius: 3px;
+  background: rgba(34, 228, 255, 0.045);
+  font-size: 12px;
+  color: var(--text-1);
+  line-height: 1.6;
+}
+.sovereignty-strip :deep(svg) { color: var(--cyan); flex: none; margin-top: 2px; }
+.sovereignty-strip b { color: var(--text-0); }
 
 .assist-box {
   display: flex;

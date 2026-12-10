@@ -535,27 +535,20 @@ def test_p1_3_wecom_drag_import_and_cli_platforms(client):
 # ---------------------------------------------------------------- P1-4：默认预设 magpie / 探活 / qrcode 400 / doctor / sync 脚本
 
 def test_p1_4_defaults_probe_qrcode_validation_doctor_and_sync_script(app, client, monkeypatch):
-    # 1. 默认预设统一为 magpie
+    # 1. 默认提供方为 offline（严格锁模零配置安全启动），openai_compat 默认预设为 magpie
+    assert app.config.get("llm.provider") == "offline"
     assert app.config.get("llm.openai_compat.preset") == "magpie"
     assert OpenAICompatProvider({}, {}).base_url == "http://127.0.0.1:3425/v1"
+    assert OpenAICompatProvider({}, {}).model == ""
 
-    # 2. auto + magpie 轻量探活：端口未开则跳过；端口开启则直连选中（且无需云端同意）
-    monkeypatch.setattr("bureau.llm.factory._local_endpoint_alive", lambda _u, **_kw: False)
-    r_down = resolve_provider(app)
-    assert r_down.provider.name != "openai_compat"
+    # 2. 旧版 auto 不跨通道偷跳；显式选 openai_compat + magpie + 具体模型名则直接就绪（无需云端同意）
+    app.config.update_settings({"llm": {"provider": "auto"}})
+    r_auto = resolve_provider(app)
+    assert r_auto.provider.name == "offline" and r_auto.legacy_auto is True and r_auto.ready is False
 
-    monkeypatch.setattr("bureau.llm.factory._local_endpoint_alive", lambda _u, **_kw: True)
+    app.config.update_settings({"llm": {"provider": "openai_compat", "openai_compat": {"preset": "magpie", "model": "gptfree-pool/gpt-6-mini"}}})
     r_up = resolve_provider(app)
-    assert r_up.provider.name == "openai_compat" and r_up.provider.base_url == "http://127.0.0.1:3425/v1"
-
-    # 真实端口探活测试（绑定一个临时本机端口确认真可探活）
-    from bureau.llm.factory import _local_endpoint_alive
-
-    with socket.socket() as srv:
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-        assert _local_endpoint_alive(f"http://127.0.0.1:{port}/v1") is True
+    assert r_up.ready is True and r_up.provider.name == "openai_compat" and r_up.provider.base_url == "http://127.0.0.1:3425/v1"
 
     # 3. POST /api/v2/cli/qrcode 非法 box_size / border 返回 400 绝不 500
     for bad_body in (

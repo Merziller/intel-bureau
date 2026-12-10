@@ -1733,9 +1733,13 @@ function getPanConnectorConfig(): { enabled: boolean; baseUrl: string } {
   }
 }
 
-function getBatchPolicy(): 'free_only' | 'budget_capped' {
-  const pol = String((S.settings.llm as Record<string, unknown> | undefined)?.auto_batch_policy ?? 'free_only')
-  return pol === 'budget_capped' ? 'budget_capped' : 'free_only'
+function getMockActiveLlmDesc(): string {
+  const llm = (S.settings.llm ?? {}) as Record<string, unknown>
+  const prov = String(llm.provider ?? 'offline').trim()
+  if (prov === 'offline' || prov === 'auto') return '离线规则引擎（未调用大模型）'
+  const sub = (llm[prov] ?? {}) as Record<string, unknown>
+  const mod = String(sub.model ?? '').trim()
+  return mod ? `${prov} · ${mod}` : prov
 }
 
 function buildMockLicenseNotice(item: VaultLinkDTO): string {
@@ -1829,14 +1833,10 @@ function enrichMockItem(item: VaultLinkDTO, userExplicit: boolean): {
   item.meta = meta
   item.enrich_status = 'done'
 
-  const policy = getBatchPolicy()
-  const costNote = policy === 'free_only'
-    ? (userExplicit
-      ? '当前处于免费白名单模式（free_only）：优先走规则与免费模型池，本次估算费用 ¥0.00'
-      : '后台免费白名单模式（free_only）：仅消耗免费额度，预计费用 ¥0.00')
-    : (userExplicit
-      ? '按日预算上限模式（budget_capped）：单条手动触发估算消耗 ~680 tokens（日上限 25 条 / 60,000 tokens）'
-      : '按日预算上限模式（budget_capped）：受日上限（25 条 / 60,000 tokens）保护')
+  const llmDesc = getMockActiveLlmDesc()
+  const costNote = userExplicit
+    ? `当前按选定模型执行（${llmDesc}）：单条手动触发估算消耗 ~680 tokens`
+    : `当前按选定模型执行（${llmDesc}）：受每日条数与 Token 上限保护`
 
   return {
     warnings,
@@ -2170,7 +2170,7 @@ export const ROUTES_LINKS: Route[] = [
       blocked_paid: 0,
       tokens_used: mode === 'metadata_only' ? 0 : enriched * 420,
       ai_skipped_reason: null,
-      detail: `已完成免费标题/简介补全（共处理 ${candidates.length} 条，增强 ${enriched} 条）`,
+      detail: `已完成标题/简介补全（模型：${getMockActiveLlmDesc()} · 共处理 ${candidates.length} 条，增强 ${enriched} 条）`,
       items: updatedItems,
     })
   }],

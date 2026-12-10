@@ -17,10 +17,8 @@ from bureau.core.db import Database
 from bureau.core.store import Store
 from bureau.integrations.htmltext import extract_all_anchors, html_to_markdown
 from bureau.llm.factory import (
-    DEFAULT_FREE_MODEL_ALLOWLIST,
-    PaidModelBlockedError,
-    is_free_allowlisted,
-    resolve_llm_for_mode,
+    LEGACY_AUTO_HINT,
+    resolve_provider,
 )
 from bureau.research.link_enricher import (
     build_license_notice_txt,
@@ -111,142 +109,15 @@ def _resp(status: int = 200, *, text: str = "", json_data=None, url: str = "http
     return SimpleNamespace(status=status, status_code=status, url=url, headers=hdrs, content=raw, text=text)
 
 
-# ---------------------------------------------------------------- 1. 双态零付费硬闸
+# ---------------------------------------------------------------- 1. 严格锁模（所选即所用）+ 解除强制免费锁 + 统一云端同意
 
-def test_zero_paid_guard_blocks_price_zero_escape_in_auto_batch():
-    """price_in_per_m == 0 的云端 OpenAI/Anthropic/DeepSeek 与非白名单模型在 auto_batch + free_only 下必须被 403 硬拦截。"""
-    # 1) DeepSeek 云端，故意将单价填 0 试图逃逸
-    cfg_deepseek = {
+def test_strict_model_lock_allows_paid_models_and_enforces_cloud_consent(monkeypatch):
+    """解除强制免费白名单 403 锁：所有显式付费/免费模型在云端同意后 100% 放行；未开云端同意统一拦截云端与 CLI；旧 auto 不偷跳。"""
+    # 1) DeepSeek 云端付费模型：未开云端同意时被隐私护栏拦截，开启同意后 100% 放行不拦 403
+    cfg_deepseek_no_consent = {
+        "privacy": {"cloud_llm_consent": False},
         "llm": {
             "provider": "openai_compat",
-            "auto_batch_policy": "free_only",
-            "free_model_allowlist": list(DEFAULT_FREE_MODEL_ALLOWLIST),
-            "openai_compat": {
-                "preset": "deepseek",
-                "model": "deepseek-chat",
-                "price_in_per_m": 0,
-                "price_out_per_m": 0,
-            },
-        },
-        "secrets": {"llm": {"openai_compat": {"api_key": "sk-test-fake-00001"}}},
-    }
-    assert is_free_allowlisted(cfg_deepseek, "openai_compat", "deepseek-chat") is False
-    assert is_free_allowlisted(cfg_deepseek, "deepseek", "deepseek-chat") is False
-    with pytest.raises(PaidModelBlockedError) as exc_info:
-        resolve_llm_for_mode(cfg_deepseek, mode="auto_batch")
-    assert exc_info.value.status_code == 403
-
-    # provider=auto 但只配置了 DeepSeek（price=0）同样必须拦截
-    cfg_auto_ds = {**cfg_deepseek, "llm": {**cfg_deepseek["llm"], "provider": "auto"}}
-    with pytest.raises(PaidModelBlockedError) as exc_info2:
-        resolve_llm_for_mode(cfg_auto_ds, mode="auto_batch")
-    assert exc_info2.value.status_code == 403
-
-    # 2) Anthropic 云端（price=0）拦截
-    cfg_anth = {
-        "llm": {
-            "provider": "anthropic",
-            "auto_batch_policy": "free_only",
-            "anthropic": {"model": "claude-3-7-sonnet", "price_in_per_m": 0, "price_out_per_m": 0},
-        },
-        "secrets": {"llm": {"anthropic": {"api_key": "sk-ant-test-00001"}}},
-    }
-    assert is_free_allowlisted(cfg_anth, "anthropic", "claude-3-7-sonnet") is False
-    with pytest.raises(PaidModelBlockedError) as exc_anth:
-        resolve_llm_for_mode(cfg_anth, mode="auto_batch")
-    assert exc_anth.value.status_code == 403
-
-    # 3) 云端 OpenAI 自定义地址，即便把模型伪装成 free/gpt-4o 且单价 0 也绝不放行
-    cfg_fake_free_cloud = {
-        "llm": {
-            "provider": "openai_compat",
-            "auto_batch_policy": "free_only",
-            "openai_compat": {
-                "preset": "custom",
-                "base_url": "https://api.openai.com/v1",
-                "model": "free/gpt-4o",
-                "price_in_per_m": 0,
-                "price_out_per_m": 0,
-            },
-        },
-        "secrets": {"llm": {"openai_compat": {"api_key": "sk-test-fake-00002"}}},
-    }
-    assert is_free_allowlisted(cfg_fake_free_cloud, "openai_compat", "free/gpt-4o") is False
-    with pytest.raises(PaidModelBlockedError):
-        resolve_llm_for_mode(cfg_fake_free_cloud, mode="auto_batch")
-
-    # 4) 本地 Magpie 但选了非白名单付费模型 gpt-5.4（单价 0）必须拦截
-    cfg_magpie_paid = {
-        "llm": {
-            "provider": "openai_compat",
-            "auto_batch_policy": "free_only",
-            "openai_compat": {
-                "preset": "magpie",
-                "base_url": "http://127.0.0.1:3425/v1",
-                "model": "gpt-5.4",
-                "price_in_per_m": 0,
-                "price_out_per_m": 0,
-            },
-        }
-    }
-    assert is_free_allowlisted(cfg_magpie_paid, "openai_compat", "gpt-5.4") is False
-    with pytest.raises(PaidModelBlockedError):
-        resolve_llm_for_mode(cfg_magpie_paid, mode="auto_batch")
-
-
-def test_zero_paid_guard_allows_free_whitelist_and_user_explicit():
-    """验证免费白名单放行（offline/ollama/本地magpie免费池/日限额内免费CLI）及 user_explicit 放行与费率提示。"""
-    # 1) offline 放行
-    r_off = resolve_llm_for_mode({"llm": {"provider": "offline", "auto_batch_policy": "free_only"}}, mode="auto_batch")
-    assert r_off.provider_name == "offline" and r_off.is_free is True
-
-    # 2) 本地 Ollama 放行
-    cfg_ollama = {
-        "llm": {
-            "provider": "openai_compat",
-            "auto_batch_policy": "free_only",
-            "openai_compat": {"preset": "ollama", "model": "qwen2.5:7b"},
-        }
-    }
-    assert is_free_allowlisted(cfg_ollama, "openai_compat", "qwen2.5:7b") is True
-    r_oll = resolve_llm_for_mode(cfg_ollama, mode="auto_batch")
-    assert r_oll.provider_name == "openai_compat" and r_oll.is_free is True and "¥0" in r_oll.estimated_cost_note
-
-    # 3) 本地 Magpie + gptfree-pool/* 放行
-    cfg_magpie_free = {
-        "llm": {
-            "provider": "auto",
-            "auto_batch_policy": "free_only",
-            "openai_compat": {
-                "preset": "magpie",
-                "base_url": "http://127.0.0.1:3425/v1",
-                "model": "gptfree-pool/gpt-6-mini",
-            },
-        }
-    }
-    assert is_free_allowlisted(cfg_magpie_free, "openai_compat", "gptfree-pool/gpt-6-mini") is True
-    r_mp = resolve_llm_for_mode(cfg_magpie_free, mode="auto_batch")
-    assert r_mp.provider_name == "openai_compat" and r_mp.model == "gptfree-pool/gpt-6-mini" and r_mp.is_free is True
-
-    # 4) 日限额内显式白名单免费 CLI 放行，超额阻断
-    cfg_cli_ok = {
-        "llm": {
-            "provider": "agy_cli",
-            "auto_batch_policy": "free_only",
-            "free_model_allowlist": ["offline", "agy_cli/*"],
-            "free_cli_daily_limit": 10,
-            "free_cli_daily_used": 3,
-        }
-    }
-    assert is_free_allowlisted(cfg_cli_ok, "agy_cli", "gemini-flash") is True
-    cfg_cli_over = {**cfg_cli_ok, "llm": {**cfg_cli_ok["llm"], "free_cli_daily_used": 10}}
-    assert is_free_allowlisted(cfg_cli_over, "agy_cli", "gemini-flash") is False
-
-    # 5) user_explicit 允许手动点选云端模型并返回清晰费率提示
-    cfg_ds_paid = {
-        "llm": {
-            "provider": "openai_compat",
-            "auto_batch_policy": "free_only",
             "openai_compat": {
                 "preset": "deepseek",
                 "model": "deepseek-chat",
@@ -254,19 +125,88 @@ def test_zero_paid_guard_allows_free_whitelist_and_user_explicit():
                 "price_out_per_m": 8,
             },
         },
-        "secrets": {"llm": {"openai_compat": {"api_key": "sk-test-fake-00003"}}},
+        "secrets": {"llm": {"openai_compat": {"api_key": "sk-test-fake-00001"}}},
     }
-    r_exp = resolve_llm_for_mode(cfg_ds_paid, mode="user_explicit")
-    assert r_exp.provider_name == "openai_compat" and r_exp.is_free is False
-    assert "输入 ¥2/百万 token" in r_exp.estimated_cost_note and "输出 ¥8/百万 token" in r_exp.estimated_cost_note
+    r_block = resolve_provider(cfg_deepseek_no_consent)
+    assert r_block.provider.name == "offline" and r_block.blocked_by_consent is True and r_block.ready is False
 
-    # 单价为 0 时 user_explicit 依然明确提示非免费
-    r_exp_zero = resolve_llm_for_mode(
-        {"llm": {"anthropic": {"model": "claude-3-7-sonnet", "price_in_per_m": 0}}},
-        mode="user_explicit",
-        explicit_provider="anthropic",
-    )
-    assert r_exp_zero.provider_name == "anthropic" and "非免费" in r_exp_zero.estimated_cost_note
+    cfg_deepseek_ok = {**cfg_deepseek_no_consent, "privacy": {"cloud_llm_consent": True}}
+    r_ds = resolve_provider(cfg_deepseek_ok)
+    assert r_ds.ready is True and r_ds.provider.name == "openai_compat" and r_ds.provider.model == "deepseek-chat"
+    assert "输入 ¥2/百万 token" in r_ds.estimated_cost_note
+
+    # 2) 旧版 provider=auto 即使配置了 DeepSeek/Anthropic/CLI，也绝不跨通道偷跳，安全退回 offline 并给升级提示
+    cfg_legacy_auto = {**cfg_deepseek_ok, "llm": {**cfg_deepseek_ok["llm"], "provider": "auto"}}
+    r_auto = resolve_provider(cfg_legacy_auto)
+    assert r_auto.provider.name == "offline" and r_auto.ready is False and r_auto.legacy_auto is True
+    assert r_auto.reason == LEGACY_AUTO_HINT
+
+    # 3) Anthropic 云端模型开启云端同意后 100% 放行；本机回环 Anthropic 无需云端同意也可就绪
+    cfg_anth_cloud = {
+        "privacy": {"cloud_llm_consent": True},
+        "llm": {
+            "provider": "anthropic",
+            "anthropic": {"model": "claude-sonnet-4-5", "price_in_per_m": 0, "price_out_per_m": 0},
+        },
+        "secrets": {"llm": {"anthropic": {"api_key": "sk-ant-test-00001"}}},
+    }
+    r_anth = resolve_provider(cfg_anth_cloud)
+    assert r_anth.ready is True and r_anth.provider.name == "anthropic" and r_anth.is_cloud is True
+
+    cfg_anth_local = {
+        "privacy": {"cloud_llm_consent": False},
+        "llm": {
+            "provider": "anthropic",
+            "anthropic": {"base_url": "http://127.0.0.1:3425", "model": "claude-local"},
+        },
+    }
+    r_anth_loc = resolve_provider(cfg_anth_local)
+    assert r_anth_loc.ready is True and r_anth_loc.provider.name == "anthropic" and r_anth_loc.is_cloud is False
+
+    # 4) 本地 Magpie 网关无论选免费池还是付费路由模型，均直接放行（无需云端同意）
+    for mod in ("gptfree-pool/gpt-6-mini", "sub2api/gpt-5.4"):
+        cfg_mp = {
+            "privacy": {"cloud_llm_consent": False},
+            "llm": {
+                "provider": "openai_compat",
+                "openai_compat": {
+                    "preset": "magpie",
+                    "base_url": "http://127.0.0.1:3425/v1",
+                    "model": mod,
+                },
+            },
+        }
+        r_mp = resolve_provider(cfg_mp)
+        assert r_mp.ready is True and r_mp.provider.name == "openai_compat" and r_mp.provider.model == mod
+
+    # 5) 本机 CLI（codex_cli / claude_code / agy_cli）同样统一受 cloud_llm_consent 约束
+    monkeypatch.setattr("bureau.llm.codex_cli.find_codex", lambda _cmd="codex": "C:/mock/codex.exe")
+    r_cli_no = resolve_provider({"privacy": {"cloud_llm_consent": False}, "llm": {"provider": "codex_cli"}})
+    assert r_cli_no.provider.name == "offline" and r_cli_no.blocked_by_consent is True and r_cli_no.ready is False
+    r_cli_yes = resolve_provider({"privacy": {"cloud_llm_consent": True}, "llm": {"provider": "codex_cli"}})
+    assert r_cli_yes.ready is True and r_cli_yes.provider.name == "codex_cli"
+
+
+def test_strict_model_lock_offline_and_legacy_ignored_fields():
+    """offline 默认就绪；旧版残留 auto_batch_policy / free_model_allowlist 优雅忽略不报错。"""
+    r_off = resolve_provider({
+        "llm": {
+            "provider": "offline",
+            "auto_batch_policy": "free_only",
+            "free_model_allowlist": ["offline"],
+        }
+    })
+    assert r_off.provider.name == "offline" and r_off.ready is True and "¥0" in r_off.estimated_cost_note
+
+    # 本地 Ollama（显式填模型名）直接放行
+    cfg_ollama = {
+        "llm": {
+            "provider": "openai_compat",
+            "openai_compat": {"preset": "ollama", "model": "qwen2.5:7b"},
+        }
+    }
+    r_oll = resolve_provider(cfg_ollama)
+    assert r_oll.ready is True and r_oll.provider.name == "openai_compat" and r_oll.is_cloud is False
 
 
 # ---------------------------------------------------------------- 2. htmltext 微信二跳提取
@@ -633,19 +573,20 @@ def test_x_fallback_chain_and_site_tier3_batch_llm_and_budget(paths):
                 ],
             }
 
-        cfg_paid_blocked = {
+        # A) 云端 DeepSeek 未开云端同意时被隐私护栏拦截（0 次调 LLM，L1 照常成功）
+        cfg_paid_no_consent = {
+            "privacy": {"cloud_llm_consent": False},
             "llm": {
                 "provider": "openai_compat",
-                "auto_batch_policy": "free_only",
-                "openai_compat": {"preset": "deepseek", "model": "deepseek-chat", "price_in_per_m": 0, "price_out_per_m": 0},
+                "openai_compat": {"preset": "deepseek", "model": "deepseek-chat", "price_in_per_m": 2, "price_out_per_m": 8},
             },
             "secrets": {"llm": {"openai_compat": {"api_key": "sk-test-fake-00009"}}},
         }
-        res_blocked = asyncio.run(enrich_batch(store, cfg_paid_blocked, limit=10, http_client=client, llm_fn=mock_llm))
+        res_blocked = asyncio.run(enrich_batch(store, cfg_paid_no_consent, limit=10, http_client=client, llm_fn=mock_llm))
         assert res_blocked["enriched"] == 6
-        assert res_blocked["blocked_paid"] == 6
-        assert res_blocked["ai_skipped_reason"] == "paid_model_blocked"
-        assert len(llm_calls) == 0  # 零付费硬闸下 0 次调用 LLM
+        assert res_blocked["blocked_paid"] == 0
+        assert res_blocked["ai_skipped_reason"] == "cloud_consent_required"
+        assert len(llm_calls) == 0  # 未开启云端同意时绝不外发 LLM
 
         # 验证 X 三源回退与 2-hop 挖链成功
         x_children = store.get_child_links(x_id, public_only=True)
@@ -656,25 +597,19 @@ def test_x_fallback_chain_and_site_tier3_batch_llm_and_budget(paths):
         s0 = store.get_link(site_ids[0], public_only=True)
         assert s0 is not None and s0["kind"] == "pan_search" and s0["meta"]["site_category"] == "pan_search"
 
-        # B) 重置为 pending，换用本地免费白名单模型 + 批合并（6 条合并 1 批 JSON 仅 1 次 LLM 调用）
-        store.db.execute("UPDATE extracted_links SET enrich_status='pending' WHERE id IN (?,?,?,?,?,?)", [x_id, *site_ids])
-        cfg_free = {
-            "llm": {
-                "provider": "openai_compat",
-                "auto_batch_policy": "free_only",
-                "openai_compat": {
-                    "preset": "magpie",
-                    "base_url": "http://127.0.0.1:3425/v1",
-                    "model": "gptfree-pool/gpt-6-mini",
-                },
-            },
+        # B) 开启云端同意后，使用付费云端 DeepSeek 模型在 mode="auto" 下 100% 放行不拦 403，复用已有 metadata_only 合并 1 批 JSON！
+        cfg_paid_allowed = {
+            **cfg_paid_no_consent,
+            "privacy": {"cloud_llm_consent": True},
             "link_enrich": {"ai_batch_size": 8, "max_ai_items_per_day": 25, "max_tokens_per_day": 60000},
         }
-        res_free = asyncio.run(enrich_batch(store, cfg_free, limit=10, http_client=client, llm_fn=mock_llm))
-        assert res_free["blocked_paid"] == 0
-        assert res_free["ai_enriched"] == 6
+        res_paid = asyncio.run(enrich_batch(store, cfg_paid_allowed, limit=10, mode="auto", http_client=client, llm_fn=mock_llm))
+        assert res_paid["blocked_paid"] == 0
+        assert res_paid["ai_enriched"] == 6
+        assert res_paid["provider"] == "openai_compat" and res_paid["model"] == "deepseek-chat"
+        assert "免费模型" not in res_paid["detail"] and "deepseek-chat" in res_paid["detail"]
         assert len(llm_calls) == 1  # 6 条合并为 1 次批量 JSON 调用
-        assert res_free["tokens_used"] == 500
+        assert res_paid["tokens_used"] == 500
 
         x_after = store.get_link(x_id, public_only=True)
         assert x_after["meta"]["article_card"]["card_type"] == "resource_roundup"
@@ -747,21 +682,25 @@ def test_confidential_links_never_send_http_or_llm_requests(paths):
 # ---------------------------------------------------------------- 7. 示例配置开源中性默认校验
 
 def test_settings_example_m3_defaults_open_source_neutral(paths):
-    """验证 settings.example.yaml 中 M3 配置项齐备、pan_workbench 默认关闭，且运行时默认白名单自动包含 codex_cli。"""
+    """验证 settings.example.yaml 中默认 offline 严格锁模、无废弃免费硬锁、视觉/研究自由覆盖字段齐备。"""
     from bureau.core.config import ConfigManager
 
     example_path = paths.root / "config" / "settings.example.yaml"
     data = yaml.safe_load(example_path.read_text(encoding="utf-8"))
-    assert data["llm"]["auto_batch_policy"] == "free_only"
-    assert set(DEFAULT_FREE_MODEL_ALLOWLIST) <= set(data["llm"]["free_model_allowlist"])
+    assert data["llm"]["provider"] == "offline"
+    assert "auto_batch_policy" not in data["llm"]
+    assert "free_model_allowlist" not in data["llm"]
+    assert data["media"]["vision_mode"] == "follow_llm"
+    assert isinstance(data["media"]["vision_llm"], dict)
+    assert data["research"]["llm_override_enabled"] is False
+    assert isinstance(data["research"]["llm_override"], dict)
     assert data["link_enrich"]["wechat_max_per_day"] == 20
     assert data["link_enrich"]["max_ai_items_per_day"] == 25
     assert data["link_enrich"]["max_tokens_per_day"] == 60000
     assert data["link_enrich"]["max_hop_depth"] == 1
     assert data["connectors"]["pan_workbench"]["enabled"] is False
-    # 运行时 ConfigManager 平滑升级旧默认 4 项白名单，补齐 codex_cli / codex_cli/*
     cm = ConfigManager(paths)
-    assert set(DEFAULT_FREE_MODEL_ALLOWLIST) <= set(cm.get("llm.free_model_allowlist"))
+    assert cm.get("llm.provider") == "offline"
     assert classify_site_category("https://t.me/open_resources", kind="tg_channel")[0] == "tg_channel"
 
 
@@ -773,9 +712,9 @@ def test_github_local_bucket_archived_and_ai_daily_budget_and_wechat_7d_window(a
         whitelisted=True,
         confidential=False,
     )
-    # 1) 默认 AppContext（无云端 key）在 auto_batch + free_only 下安全解析不报错
-    r_app = resolve_llm_for_mode(app, mode="auto_batch", probe_local=False)
-    assert r_app.is_free is True
+    # 1) 默认 AppContext（默认 offline）安全解析不报错
+    r_app = resolve_provider(app)
+    assert r_app.provider.name == "offline" and r_app.ready is True
 
     # 2) GitHub 已归档 MIT 仓：不查 releases / README；无 PAT 本地限速桶耗尽时直接标 pending_verify 且 0 请求
     arch_id = _seed_link(store, "https://github.com/acme/archived-mit", kind="github")
@@ -838,7 +777,7 @@ def test_github_local_bucket_archived_and_ai_daily_budget_and_wechat_7d_window(a
         }
 
     cfg_budget = {
-        "llm": {"provider": "openai_compat", "auto_batch_policy": "free_only", "openai_compat": {"preset": "ollama", "model": "qwen2.5:7b"}},
+        "llm": {"provider": "openai_compat", "openai_compat": {"preset": "ollama", "model": "qwen2.5:7b"}},
         "link_enrich": {"max_ai_items_per_day": 1, "max_tokens_per_day": 60000, "ai_batch_size": 5},
     }
     res_b1 = asyncio.run(enrich_single_link(store, cfg_budget, s1, http_client=site_client, llm_fn=tiny_llm))

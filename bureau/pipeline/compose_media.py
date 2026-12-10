@@ -7,6 +7,7 @@ OCR 选 llm（视觉模型）时需要云端同意，否则跳过 OCR 并在日�
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 from pathlib import Path
@@ -107,15 +108,20 @@ async def run_media(rc: RunContext) -> dict[str, Any]:
         return stats
     max_img, max_file = int(rc.cfg("media.max_images", 40) or 0), int(rc.cfg("media.max_files", 15) or 0)
     max_bytes = int(float(rc.cfg("media.max_file_mb", 20) or 20) * 1024 * 1024)
-    # Windows 自带 OCR 只在 Windows 上可用；其它系统默认关闭，想用请改成 llm（视觉模型，需云端同意）
+    # Windows 自带 OCR 只在 Windows 上可用；视觉模型默认跟随上方主模型或自定义覆盖（不可用时自动降级回退本机 Windows OCR）
     ocr_mode = str(rc.cfg("media.ocr", "windows" if os.name == "nt" else "off") or "off")
     if ocr_mode == "windows" and os.name != "nt":
         rc.log.warn("WRITER", "Windows 自带 OCR 在当前系统不可用：本次跳过 OCR（可把「设置 → 媒体 → OCR」改成 llm 或 off）",
                     "compose")
         ocr_mode = "off"
-    if ocr_mode == "llm" and not rc.cfg("privacy.cloud_llm_consent", False):
-        rc.log.warn("WRITER", "OCR 选了 llm（视觉模型），但未同意使用云端模型：本次跳过 OCR", "compose")
-        ocr_mode = "off"
+    if ocr_mode == "llm":
+        from bureau.llm.factory import resolve_vision_provider
+
+        v_res = resolve_vision_provider(rc.app)
+        if v_res.blocked_by_consent:
+            rc.log.warn("WRITER", f"OCR 选了视觉模型，但{v_res.reason}：将自动降级回退本机免费 Windows OCR", "compose")
+        elif not v_res.ready or v_res.provider.name == "offline":
+            rc.log.info("WRITER", f"OCR 选了视觉模型，但当前不可用（{v_res.reason}）：将自动降级回退本机免费 Windows OCR", "compose")
     images = [e for e in entries if e["kind"] == "image"][:max_img]
     files = [e for e in entries if e["kind"] == "file"][:max_file]
     for e in entries:
@@ -162,8 +168,16 @@ async def run_media(rc: RunContext) -> dict[str, Any]:
                     e["note"] = "涉密媒体严禁外发云端视觉模型 OCR，已强制跳过"
                     rc.log.warn("WRITER", f"涉密图片 {e['ref']} 已阻断云端视觉模型 OCR", "compose", confidential=1)
                 elif e["kind"] == "image" and item_ocr_mode != "off":
-                    text = await asyncio.wait_for(mod.ocr_image(Path(res.path), mode=item_ocr_mode, settings=app_cfg,
-                                                                secrets=secrets), FETCH_TIMEOUT)
+                    ocr_kw: dict[str, Any] = {"mode": item_ocr_mode, "settings": app_cfg, "secrets": secrets}
+                    try:
+                        sig = inspect.signature(mod.ocr_image)
+                        if "tmp_dir" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        ):
+                            ocr_kw["tmp_dir"] = rc.app.paths.tmp
+                    except (TypeError, ValueError):
+                        pass
+                    text = await asyncio.wait_for(mod.ocr_image(Path(res.path), **ocr_kw), FETCH_TIMEOUT)
                     e["ocr_text"] = (text or "").strip()[:4000]
                     e["points"] = key_lines(e["ocr_text"], 4)
                     stats["ocr"] += bool(e["ocr_text"])

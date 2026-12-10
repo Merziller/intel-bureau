@@ -224,26 +224,26 @@ def test_config_llm_models_route_reuses_saved_secret(app, client, monkeypatch):
 # ---------------------------------------------------------------- 4. 专题研究跟随主模型（不误判 Magpie 也不死绑 DeepSeek）
 
 def test_research_follow_llm_respects_active_cli_or_cloud_provider(tmp_path):
-    """当主模型切到 codex_cli / agy_cli / claude_code / anthropic 时，即使 openai_compat.preset 默认仍是 magpie，follow_llm 也应走 generic_web。"""
-    for prov in ("codex_cli", "agy_cli", "claude_code", "anthropic"):
+    """follow_llm 默认始终走免费内置 generic_web（绝不因主模型是 DeepSeek 或 Magpie 暗自切换）；仅显式选 magpie/deepseek 才走对应引擎。"""
+    for prov in ("codex_cli", "agy_cli", "claude_code", "anthropic", "openai_compat"):
         ctx = ResearchContext(
             settings={
                 "privacy": {"cloud_llm_consent": True},
                 "research": {"enabled": True, "provider": "follow_llm"},
-                "llm": {"provider": prov, "openai_compat": {"preset": "magpie"}},
+                "llm": {"provider": prov, "openai_compat": {"preset": "deepseek", "model": "deepseek-chat"}},
             },
-            secrets={},
+            secrets={"llm": {"openai_compat": {"api_key": "sk-ds-key"}}},
             data_dir=tmp_path / prov,
             max_searches=5,
             max_fetches=5,
         )
-        assert resolve_search_mode(ctx) == "generic_web", f"provider={prov} 不应误判为 magpie"
+        assert resolve_search_mode(ctx) == "generic_web", f"provider={prov} 在 follow_llm 下必须走免费 generic_web"
 
-    # 主模型为 openai_compat + magpie 时才走 magpie
+    # 显式选择 research.provider == "magpie" 时才走 magpie
     ctx_m = ResearchContext(
         settings={
             "privacy": {"cloud_llm_consent": True},
-            "research": {"enabled": True, "provider": "follow_llm"},
+            "research": {"enabled": True, "provider": "magpie"},
             "llm": {"provider": "openai_compat", "openai_compat": {"preset": "magpie"}},
         },
         secrets={},

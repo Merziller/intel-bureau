@@ -45,6 +45,10 @@ class ClaudeCodeProvider(LLMProvider):
     def exe(self) -> str | None:
         return find_claude(str(self.cfg.get("command") or "claude"))
 
+    @property
+    def supports_vision(self) -> bool:
+        return True
+
     def ready(self) -> tuple[bool, str]:
         exe = self.exe
         if not exe:
@@ -81,6 +85,35 @@ class ClaudeCodeProvider(LLMProvider):
             proc = await asyncio.to_thread(self._run, args, user, timeout)
             latency = time.perf_counter() - t0
         return self.parse_output(proc.stdout, proc.stderr, proc.returncode, latency)
+
+    def build_vision_args(self, exe: str, image_path: Path) -> list[str]:
+        args = [
+            exe, "-p", "--output-format", "json", "--no-session-persistence",
+            "--tools", "Read", "--allowedTools", "Read", "--add-dir", str(image_path.parent),
+            "--strict-mcp-config", "--disable-slash-commands",
+            "--system-prompt", "你是图片文字转写助手，仅读取指定图片并按要求原样输出文字。",
+        ]
+        if self.model:
+            args += ["--model", self.model]
+        return args
+
+    async def complete_vision(self, image_path: Path, prompt: str, *, max_tokens: int = 4096) -> LLMResult:
+        exe = self.exe
+        if not exe:
+            raise LLMError("没有找到 claude 命令", hint="安装 Claude Code 后执行 claude 登录")
+        img = Path(image_path).resolve()
+        if not img.is_file():
+            raise LLMError(f"图片文件不存在：{img}")
+        timeout = float(self.cfg.get("timeout_sec") or 120)
+        args = self.build_vision_args(exe, img)
+        user_prompt = f"请使用 Read 工具读取并识别这张本地图片：{img}\n\n{prompt}"
+        async with self._sem():
+            t0 = time.perf_counter()
+            proc = await asyncio.to_thread(self._run, args, user_prompt, timeout)
+            latency = time.perf_counter() - t0
+        res = self.parse_output(proc.stdout, proc.stderr, proc.returncode, latency)
+        res.text = (res.text or "").strip()
+        return res
 
     def _run(self, args: list[str], user: str, timeout: float) -> subprocess.CompletedProcess[str]:
         base = str(self.tmp_dir) if self.tmp_dir else None

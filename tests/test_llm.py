@@ -1,4 +1,4 @@
-"""大模型提供方：openai_compat / anthropic 用 MockTransport，claude_code 测参数与输出解析；auto 选择与云端同意。"""
+"""大模型提供方：openai_compat / anthropic（含回环与多模态识图）、claude_code 测参数与输出解析；严格锁模与云端同意。"""
 
 from __future__ import annotations
 
@@ -11,20 +11,24 @@ import pytest
 from bureau.llm.anthropic_api import AnthropicProvider
 from bureau.llm.base import INJECTION_GUARD, LLMError, parse_json_text
 from bureau.llm.claude_code import ClaudeCodeProvider
-from bureau.llm.factory import resolve_provider
+from bureau.llm.factory import LEGACY_AUTO_HINT, resolve_provider
 from bureau.llm.openai_compat import PRESETS, OpenAICompatProvider
 from bureau.llm.prompts import render_prompt, validate_prompt
 
 
-def test_presets_base_urls():
+def test_presets_base_urls_and_no_default_paid_models():
+    assert PRESETS["magpie"]["base_url"] == "http://127.0.0.1:3425/v1"
+    assert PRESETS["heyang"]["base_url"] == "https://api.heyangai.com/v1"
     assert PRESETS["deepseek"]["base_url"] == "https://api.deepseek.com"
-    assert PRESETS["deepseek"]["model"] == "deepseek-flash"
     assert PRESETS["dashscope"]["base_url"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
     assert PRESETS["moonshot"]["base_url"] == "https://api.moonshot.cn/v1"
     assert PRESETS["zhipu"]["base_url"] == "https://open.bigmodel.cn/api/paas/v4"
     assert PRESETS["siliconflow"]["base_url"] == "https://api.siliconflow.cn/v1"
     assert PRESETS["openrouter"]["base_url"] == "https://openrouter.ai/api/v1"
     assert PRESETS["ollama"]["base_url"] == "http://127.0.0.1:11434/v1"
+    # 绝不预设默认付费模型名（尤其是 gpt-5.4），留空须明确要求用户填写或点选
+    for key, preset in PRESETS.items():
+        assert preset["model"] == "", f"preset {key} 不应预设默认模型名"
 
 
 def test_openai_compat_call_and_errors():
@@ -38,30 +42,46 @@ def test_openai_compat_call_and_errors():
         return httpx.Response(200, json={"model": "deepseek-chat", "choices": [{"message": {"content": '{"ok": true}'}}],
                                          "usage": {"prompt_tokens": 1000, "completion_tokens": 200}})
 
-    p = OpenAICompatProvider({"preset": "deepseek", "price_in_per_m": 2, "price_out_per_m": 8}, {"api_key": "sk-test-123456"},
-                             transport=httpx.MockTransport(handler))
+    p = OpenAICompatProvider(
+        {"preset": "deepseek", "model": "deepseek-chat", "price_in_per_m": 2, "price_out_per_m": 8},
+        {"api_key": "sk-test-123456"},
+        transport=httpx.MockTransport(handler),
+    )
     res = asyncio.run(p.complete_json("sys", "user"))
     assert seen["url"] == "https://api.deepseek.com/chat/completions" and seen["auth"] == "Bearer sk-test-123456"
     assert parse_json_text(res.text) == {"ok": True}
     assert res.usage == {"input_tokens": 1000, "output_tokens": 200} and res.cost == pytest.approx(0.0036)
-    bad = OpenAICompatProvider({"preset": "deepseek"}, {"api_key": "sk-x-123456"},
-                               transport=httpx.MockTransport(lambda r: httpx.Response(401, json={})))
+
+    bad = OpenAICompatProvider(
+        {"preset": "deepseek", "model": "deepseek-chat"},
+        {"api_key": "sk-x-123456"},
+        transport=httpx.MockTransport(lambda r: httpx.Response(401, json={})),
+    )
     with pytest.raises(LLMError, match="API Key 无效"):
         asyncio.run(bad.complete_json("s", "u"))
-    assert not OpenAICompatProvider({"preset": "deepseek"}, {}).ready()[0]
-    assert not OpenAICompatProvider({"preset": "ollama"}, {}).is_cloud
+
+    # 缺模型名或云端缺 API Key 时 ready() 为 False
+    assert not OpenAICompatProvider({"preset": "deepseek", "model": "deepseek-chat"}, {}).ready()[0]
+    assert not OpenAICompatProvider({"preset": "deepseek"}, {"api_key": "sk-x-123456"}).ready()[0]
+    assert not OpenAICompatProvider({"preset": "ollama"}, {}).ready()[0]
+    assert OpenAICompatProvider({"preset": "ollama", "model": "qwen2.5:7b"}, {}).ready()[0]
+    assert not OpenAICompatProvider({"preset": "ollama", "model": "qwen2.5:7b"}, {}).is_cloud
 
 
 def test_deepseek_thinking_disabled_and_others_untouched():
-    """DeepSeek 默认开思考模式，推理会挤掉 JSON 输出：默认关闭；别的服务商不发这个参数；被拒绝时去掉重试。"""
+    """DeepSeek 默认开思考模式，推理会挤掉 JSON 输出：默认关闭；别的服务商不发这个参数；被拒绝时去掉重试（同模型）。"""
     bodies: list[dict] = []
 
     def ok(req: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(req.content))
         return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}], "usage": {}})
 
-    for cfg in ({"preset": "deepseek"}, {"preset": "deepseek", "thinking": "enabled"}, {"preset": "dashscope"},
-                {"preset": "custom", "base_url": "https://api.deepseek.com", "model": "deepseek-v4-pro"}):
+    for cfg in (
+        {"preset": "deepseek", "model": "deepseek-flash"},
+        {"preset": "deepseek", "model": "deepseek-flash", "thinking": "enabled"},
+        {"preset": "dashscope", "model": "qwen-plus"},
+        {"preset": "custom", "base_url": "https://api.deepseek.com", "model": "deepseek-v4-pro"},
+    ):
         asyncio.run(OpenAICompatProvider(cfg, {"api_key": "sk-x-123456"}, transport=httpx.MockTransport(ok))
                     .complete_json("s", "u"))
     assert bodies[0]["thinking"] == {"type": "disabled"}
@@ -78,21 +98,30 @@ def test_deepseek_thinking_disabled_and_others_untouched():
             return httpx.Response(400, text="unknown parameter: thinking")
         return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}], "usage": {}})
 
-    res = asyncio.run(OpenAICompatProvider({"preset": "deepseek"}, {"api_key": "sk-x-123456"},
-                                           transport=httpx.MockTransport(picky)).complete_json("s", "u"))
+    res = asyncio.run(OpenAICompatProvider(
+        {"preset": "deepseek", "model": "deepseek-flash"},
+        {"api_key": "sk-x-123456"},
+        transport=httpx.MockTransport(picky),
+    ).complete_json("s", "u"))
     assert parse_json_text(res.text) == {"ok": True}
     assert len(seen) == 2 and "thinking" not in seen[1] and "response_format" in seen[1]
 
 
-def test_anthropic_call():
+def test_anthropic_call_and_loopback_is_cloud():
     def handler(req: httpx.Request) -> httpx.Response:
         assert req.headers["x-api-key"] == "ak-123456789" and str(req.url).endswith("/v1/messages")
         return httpx.Response(200, json={"model": "m", "content": [{"type": "text", "text": "```json\n{\"a\": 1}\n```"}],
                                          "usage": {"input_tokens": 5, "output_tokens": 3}})
 
     p = AnthropicProvider({"model": "m"}, {"api_key": "ak-123456789"}, transport=httpx.MockTransport(handler))
+    assert p.is_cloud is True
     res = asyncio.run(p.complete_json("s", "u"))
     assert parse_json_text(res.text) == {"a": 1} and res.usage["output_tokens"] == 3
+
+    # 本机回环地址应识别为非云端（本地代理），且免 Key 也能就绪
+    p_local = AnthropicProvider({"base_url": "http://127.0.0.1:3425", "model": "claude-local"}, {})
+    assert p_local.is_cloud is False
+    assert p_local.ready()[0] is True
 
 
 def test_claude_code_args_and_output_parsing():
@@ -115,20 +144,32 @@ def test_claude_code_args_and_output_parsing():
         p.parse_output(json.dumps({"is_error": True, "subtype": "error_max_turns", "result": "x"}), "", 1, 0.1)
 
 
-def test_auto_respects_cloud_consent(app):
+def test_strict_lock_respects_cloud_consent_and_deprecates_auto(app):
     assert app.config.get("privacy.cloud_llm_consent") is False
+    assert app.config.get("llm.provider") == "offline"
     r = resolve_provider(app)
-    assert r.provider.name in ("offline",) or not r.provider.is_cloud
-    # 切换为云端预设（deepseek）验证云端同意拦截
-    app.config.update_settings({"llm": {"openai_compat": {"preset": "deepseek"}}})
+    assert r.provider.name == "offline" and r.ready is True
+
+    # 显式切换云端预设（deepseek + model），未开云端同意必拦截
+    app.config.update_settings({"llm": {"provider": "openai_compat", "openai_compat": {"preset": "deepseek", "model": "deepseek-chat"}}})
     app.config.update_secrets({"llm": {"openai_compat": {"api_key": "sk-test-abcdef123"}}})
     r = resolve_provider(app)
-    assert r.provider.name == "offline" and r.blocked_by_consent
+    assert r.provider.name == "offline" and r.blocked_by_consent is True and r.ready is False
+
     app.config.update_settings({"privacy": {"cloud_llm_consent": True}})
-    assert resolve_provider(app).provider.name == "openai_compat"
+    r_ok = resolve_provider(app)
+    assert r_ok.provider.name == "openai_compat" and r_ok.provider.model == "deepseek-chat" and r_ok.ready is True
+
+    # 老配置残留 provider="auto" 绝不偷跳已配好的 deepseek，明确退回 offline 并标 legacy_auto=True
+    app.config.update_settings({"llm": {"provider": "auto"}})
+    r_auto = resolve_provider(app)
+    assert r_auto.provider.name == "offline" and r_auto.legacy_auto is True and r_auto.ready is False
+    assert r_auto.reason == LEGACY_AUTO_HINT
+
+    # 显式选 anthropic 且关闭云端同意时被隐私拦截
     app.config.update_settings({"privacy": {"cloud_llm_consent": False}, "llm": {"provider": "anthropic"}})
-    r = resolve_provider(app)
-    assert r.provider.name == "offline" and r.blocked_by_consent
+    r_anth = resolve_provider(app)
+    assert r_anth.provider.name == "offline" and r_anth.blocked_by_consent is True
 
 
 def test_prompts_render_and_validate(paths):
@@ -142,46 +183,63 @@ def test_prompts_render_and_validate(paths):
     assert validate_prompt("extract", "没有占位符") != []
 
 
-def test_magpie_local_model_discovery_and_error_detail_and_no_proxy(monkeypatch):
-    """真机 Magpie 兼容回归：自动探测 /models 跳过生图模型优选轻量文本模型、404 未知模型自愈、透传上游报错、回环不走系统代理。"""
+def test_magpie_strict_lock_no_auto_discovery_no_404_switch_and_no_proxy(monkeypatch):
+    """严格锁模回归：留空 model 绝不自动查 /models 盲选；404 绝不换模重试；透传上游 502 错误；回环绕过系统代理。"""
+    seen_paths: list[str] = []
     seen_models: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
+        seen_paths.append(req.url.path)
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": [
                 {"id": "gpt-image-2"},
-                {"id": "gemini/gemini-3.1-pro-preview"},
                 {"id": "gemini/gemini-3-flash-preview"},
             ]})
         body = json.loads(req.content)
         seen_models.append(body["model"])
-        if body["model"] == "gpt-5.4":
-            return httpx.Response(404, json={"error": {"message": 'magpie knows no model "gpt-5.4"'}})
+        if body["model"] == "nonexistent-model":
+            return httpx.Response(404, json={"error": {"message": 'magpie knows no model "nonexistent-model"'}})
         return httpx.Response(200, json={
             "model": body["model"],
             "choices": [{"message": {"content": [{"type": "text", "text": '{"items": [1]}'}]}}],
             "usage": {"prompt_tokens": 12, "completion_tokens": 8},
         })
 
-    # 1) preset=magpie 不手填 model 时自动探活 /models，跳过生图模型与重型 pro 模型，选出 gemini-3-flash-preview
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-    p = OpenAICompatProvider({"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1"}, {},
-                             transport=httpx.MockTransport(handler))
-    res = asyncio.run(p.complete_json("sys", "user"))
-    assert seen_models == ["gemini/gemini-3-flash-preview"]
-    assert res.model == "gemini/gemini-3-flash-preview"
-    assert parse_json_text(res.text) == {"items": [1]}
 
-    # 2) 显式填写了失效模型名时，遇本地 404 自动查 /models 切换真实文本模型重试 1 次
+    # 1) 留空 model：ready() 为 False，调用直接 Fail-Fast 报错，0 次 HTTP 请求（绝不自动查 /models 盲选）
+    p_empty = OpenAICompatProvider({"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1"}, {},
+                                   transport=httpx.MockTransport(handler))
+    assert p_empty.ready()[0] is False
+    with pytest.raises(LLMError, match="模型名"):
+        asyncio.run(p_empty.complete_json("sys", "user"))
+    assert seen_paths == []
+
+    # 2) 显式填写不存在的模型名：404 直接抛出明确中文 LLMError（含所选模型与网关地址），绝不查 /models 换模重试
+    p_404 = OpenAICompatProvider(
+        {"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1", "model": "nonexistent-model"},
+        {},
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(LLMError) as exc_404:
+        asyncio.run(p_404.complete_json("sys", "user"))
+    assert "nonexistent-model" in str(exc_404.value) and "127.0.0.1:3425" in str(exc_404.value)
+    assert seen_models == ["nonexistent-model"]
+    assert all(not path.endswith("/models") for path in seen_paths)
+
+    # 3) 显式填写有效模型名：本机回环绕过系统代理正常执行
     seen_models.clear()
-    p2 = OpenAICompatProvider({"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1", "model": "gpt-5.4"}, {},
-                              transport=httpx.MockTransport(handler))
-    res2 = asyncio.run(p2.complete_json("sys", "user"))
-    assert seen_models == ["gpt-5.4", "gemini/gemini-3-flash-preview"]
-    assert res2.model == "gemini/gemini-3-flash-preview"
+    p_ok = OpenAICompatProvider(
+        {"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1", "model": "gemini/gemini-3-flash-preview"},
+        {},
+        transport=httpx.MockTransport(handler),
+    )
+    res = asyncio.run(p_ok.complete_json("sys", "user"))
+    assert seen_models == ["gemini/gemini-3-flash-preview"]
+    assert res.model == "gemini/gemini-3-flash-preview" and parse_json_text(res.text) == {"items": [1]}
 
-    # 3) 上游 502 时完整透传 error.message 详情（不再吞错）
+    # 4) 上游 502 时完整透传 error.message 详情（不再吞错）
     p_err = OpenAICompatProvider(
         {"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1", "model": "gemini/gemini-3-flash-preview"}, {},
         transport=httpx.MockTransport(lambda r: httpx.Response(

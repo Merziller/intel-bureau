@@ -297,33 +297,100 @@ def test_extract_encrypted_corrupt_and_unknown_return_empty(tmp_path, caplog):
 
 # ---------------------------------------------------------------- ocr_image
 
-def test_ocr_off_and_llm_without_consent_return_empty(tmp_path):
+def test_ocr_off_and_llm_without_consent_fallback_windows_never_call_http(tmp_path, monkeypatch, caplog):
     p = tmp_path / "a.png"
     p.write_bytes(png_bytes())
     never = MockHTTP(lambda r: (_ for _ in ()).throw(AssertionError("不应调用视觉模型")))
+    win_calls: list[Path] = []
+
+    async def fake_win(path: Path, _settings: dict | None) -> str:
+        win_calls.append(path)
+        return "本机Windows回退文字"
+
+    monkeypatch.setattr(ocr_mod, "_ocr_windows", fake_win)
     assert run(ocr_image(p, mode="off")) == ""
-    assert run(ocr_image(p, mode="llm", settings={"privacy": {"cloud_llm_consent": False}},
-                         secrets={"llm": {"openai_compat": {"api_key": "sk-x"}}}, transport=never.transport)) == ""
-    assert run(ocr_image(p, mode="llm", settings={"privacy": {"cloud_llm_consent": True}}, secrets={},
-                         transport=never.transport)) == ""
+    with caplog.at_level(logging.INFO, logger="bureau.media"):
+        # 未开启云端同意：绝不调 HTTP，自动降级回退本机免费 Windows OCR
+        out_no_consent = run(ocr_image(
+            p,
+            mode="llm",
+            settings={
+                "privacy": {"cloud_llm_consent": False},
+                "llm": {"provider": "openai_compat", "openai_compat": {"preset": "deepseek", "model": "deepseek-chat"}},
+            },
+            secrets={"llm": {"openai_compat": {"api_key": "sk-x"}}},
+            transport=never.transport,
+        ))
+        assert out_no_consent == "本机Windows回退文字"
+        # 仅填了 research.deepseek_api_key 但主模型是 offline：绝不偷借 Key 发往 DeepSeek，降级回退 Windows OCR
+        out_offline = run(ocr_image(
+            p,
+            mode="llm",
+            settings={"privacy": {"cloud_llm_consent": True}, "llm": {"provider": "offline"}},
+            secrets={"research": {"deepseek_api_key": "sk-ds-should-not-use"}},
+            transport=never.transport,
+        ))
+        assert out_offline == "本机Windows回退文字"
     assert run(ocr_image(tmp_path / "missing.png", mode="windows")) == ""
     assert never.requests == []
+    assert len(win_calls) == 2
+    assert "降级回退本机免费 Windows OCR" in caplog.text
 
 
-def test_ocr_llm_request_format(tmp_path):
+def test_ocr_llm_follows_main_and_supports_custom_override_without_stealing_key(tmp_path):
     p = tmp_path / "a.png"
     p.write_bytes(png_bytes())
+
+    # 1) 默认 follow_llm：跟随顶部唯一主模型（OpenAI 兼容，按其自身 base_url/model/api_key 调用）
     http = MockHTTP(lambda r: ok_json({"choices": [{"message": {"content": "图里的文字"}}]}))
-    out = run(ocr_image(p, mode="llm", settings={"privacy": {"cloud_llm_consent": True}},
-                        secrets={"research": {"deepseek_api_key": "sk-ds"}}, transport=http.transport))
+    out = run(ocr_image(
+        p,
+        mode="llm",
+        settings={
+            "privacy": {"cloud_llm_consent": True},
+            "llm": {
+                "provider": "openai_compat",
+                "openai_compat": {"preset": "custom", "base_url": "https://api.example-vision.com/v1", "model": "gpt-4o"},
+            },
+            "media": {"vision_mode": "follow_llm"},
+        },
+        secrets={"llm": {"openai_compat": {"api_key": "sk-main-vision-key"}}},
+        transport=http.transport,
+    ))
     assert out == "图里的文字"
     req = http.requests[0]
     body = json.loads(req.content)
-    assert str(req.url) == "https://api.deepseek.com/chat/completions" and req.headers["authorization"] == "Bearer sk-ds"
-    assert body["model"] == "deepseek-flash" and body["thinking"] == {"type": "disabled"}
+    assert str(req.url) == "https://api.example-vision.com/v1/chat/completions"
+    assert req.headers["authorization"] == "Bearer sk-main-vision-key"
+    assert body["model"] == "gpt-4o"
     parts = body["messages"][0]["content"]
     assert parts[0]["type"] == "text" and parts[1]["type"] == "image_url"
     assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+    # 2) custom 覆盖为 Anthropic 视觉模型（使用独立 media.vision_api_key，不依赖主模型）
+    http_anth = MockHTTP(lambda r: ok_json({"content": [{"type": "text", "text": "Anthropic 识图结果"}]}))
+    out_anth = run(ocr_image(
+        p,
+        mode="llm",
+        settings={
+            "privacy": {"cloud_llm_consent": True},
+            "llm": {"provider": "offline"},
+            "media": {
+                "vision_mode": "custom",
+                "vision_llm": {"provider": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-sonnet-4-5"},
+            },
+        },
+        secrets={"media": {"vision_api_key": "sk-ant-vision-only"}},
+        transport=http_anth.transport,
+    ))
+    assert out_anth == "Anthropic 识图结果"
+    req_a = http_anth.requests[0]
+    body_a = json.loads(req_a.content)
+    assert str(req_a.url) == "https://api.anthropic.com/v1/messages"
+    assert req_a.headers["x-api-key"] == "sk-ant-vision-only"
+    assert body_a["model"] == "claude-sonnet-4-5"
+    assert body_a["messages"][0]["content"][0]["type"] == "image"
+    assert body_a["messages"][0]["content"][0]["source"]["type"] == "base64"
 
 
 # Windows 自带 OCR 只在 Windows 上可用（_ocr_windows 在其它系统直接返回空串），Linux / macOS 的 CI 一律跳过

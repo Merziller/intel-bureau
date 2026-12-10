@@ -45,7 +45,7 @@ def make_ctx(tmp_path, handler, *, key="sk-test-key-123456", consent=True, provi
              max_searches=5, max_fetches=5, extra_research=None, secrets=None):
     http = MockHTTP(handler)
     research = {"enabled": True, "provider": provider} | (extra_research or {})
-    sec = secrets if secrets is not None else ({"llm": {"openai_compat": {"api_key": key}}} if key else {})
+    sec = secrets if secrets is not None else ({"research": {"deepseek_api_key": key}} if key else {})
     ctx = ResearchContext(settings={"research": research, "privacy": {"cloud_llm_consent": consent}},
                           secrets=sec, data_dir=tmp_path, max_searches=max_searches, max_fetches=max_fetches,
                           logger=logging.getLogger("test.research"), transport=http.transport,
@@ -74,11 +74,17 @@ def test_search_request_format_and_parsing(tmp_path):
     assert ctx.used_searches == 1 and ctx.cost_usd == pytest.approx(0.00075)
 
 
-def test_search_prefers_research_key_then_llm_key(tmp_path):
+def test_search_requires_dedicated_research_key_and_never_borrows_llm_key(tmp_path):
+    # 配了独立 research.deepseek_api_key 时正常使用
     secrets = {"research": {"deepseek_api_key": "sk-research-only"}, "llm": {"openai_compat": {"api_key": "sk-llm"}}}
-    ctx, http = make_ctx(tmp_path, lambda r: ok_json(SEARCH_OK), secrets=secrets)
+    ctx, http = make_ctx(tmp_path / "ok", lambda r: ok_json(SEARCH_OK), secrets=secrets)
     run(web_search(ctx, "q"))
     assert http.requests[0].headers["authorization"] == "Bearer sk-research-only"
+
+    # 仅配了 llm.openai_compat.api_key 但没配独立 research.deepseek_api_key：绝不偷借 llm Key 发给 DeepSeek Search
+    ctx2, http2 = make_ctx(tmp_path / "no_borrow", never, secrets={"llm": {"openai_compat": {"api_key": "sk-llm-other"}}})
+    assert run(web_search(ctx2, "q")) == []
+    assert http2.requests == [] and ctx2.cost_usd == 0
 
 
 @pytest.mark.parametrize("kw", [dict(key=""), dict(provider="none"), dict(consent=False),

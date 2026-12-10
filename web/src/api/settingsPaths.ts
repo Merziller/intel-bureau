@@ -50,10 +50,24 @@ export const RUN_GUARDRAILS = { max_tokens_per_run: 500000, max_duration_sec: 18
 
 /** research.* 非密钥字段及默认值（与 settings.example.yaml 一致） */
 export const RESEARCH_DEFAULTS = {
-  enabled: true, provider: 'follow_llm', max_searches: 30, max_fetches: 30, per_article_queries: 2, github_enrich: true, x_enrich: true,
+  enabled: true,
+  provider: 'follow_llm',
+  max_searches: 30,
+  max_fetches: 30,
+  per_article_queries: 2,
+  github_enrich: true,
+  x_enrich: true,
+  llm_override_enabled: false,
 } as const
 /** media.* 字段及默认值 */
-export const MEDIA_DEFAULTS = { enabled: true, ocr: 'windows', max_images: 40, max_files: 15, max_file_mb: 20 } as const
+export const MEDIA_DEFAULTS = {
+  enabled: true,
+  ocr: 'windows',
+  max_images: 40,
+  max_files: 15,
+  max_file_mb: 20,
+  vision_mode: 'follow_llm',
+} as const
 
 /**
  * 研究用的密钥：GET 时是掩码，PUT 时空串或掩码 = 不修改，null = 删除。

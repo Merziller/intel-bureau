@@ -1,8 +1,9 @@
-"""链接金库深度增强引擎（M3）：GitHub 3 色版权严控灯 + 公众号/X/精品站 2-hop 挖链 + 零付费硬闸按需提炼。
+"""链接金库深度增强引擎（M3）：GitHub 3 色版权严控灯 + 公众号/X/精品站 2-hop 挖链 + 严格锁模按需提炼。
 
 安全与合规铁律：
 1. 涉密物理禁网：任何未通过 ``NOT_CONFIDENTIAL_SQL`` 实时校验的链接，绝对禁止发任何外部 HTTP 或 LLM 请求；
-2. 零付费硬闸：后台批量提炼严格经 ``resolve_llm_for_mode(..., mode="auto_batch")`` 放行，绝不以 ``price_in_per_m == 0`` 逃逸；
+2. 所选即所用：AI 中文简介补全严格经统一 ``resolve_provider`` 放行（选免费跑免费、选付费跑付费、选离线跑离线），
+   并遵守 ``privacy.cloud_llm_consent`` 与用户可选每日预算上限；
 3. 版权严控：GitHub 按 SPDX 分为绿 / 黄（禁收费整合包且须附源码） / 红 / 灰态待核验（限流不误杀红灯），并扫描 README 隐雷；
 4. 2-hop 硬封顶：仅提取 ``hop_depth=0`` 正文中的网盘/口令/GitHub/精品站并落库为 ``hop_depth=1``，严禁递归爬取；
 5. 反爬克制：公众号限近 7 天高热 ≤20 篇/日、随机抖动 10–20s，撞 ``_WX_BLOCK`` 立即 24h 熔断不硬撞。
@@ -32,7 +33,7 @@ from bureau.core.timeutil import iso, now, parse_iso
 from bureau.integrations.htmltext import extract_all_anchors, html_to_markdown
 from bureau.integrations.netsafe import FetchError, UnsafeURLError, check_url_static, safe_get
 from bureau.llm.base import LLMError, LLMResult, parse_json_text
-from bureau.llm.factory import PaidModelBlockedError, _cfg_get, _cfg_secret, resolve_llm_for_mode
+from bureau.llm.factory import _cfg_get, _cfg_secret, resolve_provider
 from bureau.pipeline.link_vault import (
     _call_canonicalize_url,
     _call_classify_link_v2,
@@ -627,6 +628,10 @@ async def _http_get(
 
 def _enrich_cfg(cfg: Any, key: str, default: Any) -> Any:
     val = _cfg_get(cfg, f"link_enrich.{key}", None)
+    if val is None and key == "max_ai_items_per_day":
+        val = _cfg_get(cfg, "link_vault.ai_daily_max_items", None)
+    elif val is None and key == "max_tokens_per_day":
+        val = _cfg_get(cfg, "link_vault.ai_daily_max_tokens", None)
     if val is None and isinstance(cfg, dict):
         val = cfg.get(key, None)
     return default if val is None else val
@@ -1868,7 +1873,7 @@ def _enrich_netdisk_l1(store: Any, cfg: Any, link: dict[str, Any]) -> dict[str, 
     }
 
 
-# ---------------------------------------------------------------- Tier 3 分级按需免费 LLM 批提炼
+# ---------------------------------------------------------------- Tier 3 分级按需模型批提炼
 
 _TIER3_SYSTEM_PROMPT = (
     "你是开源情报局的链接提炼助手。请根据给定的多条公开链接摘要，只输出合法 JSON 对象："
@@ -1995,32 +2000,65 @@ async def _run_tier3_ai_batch(
     user_explicit: bool = False,
     llm_fn: Any = None,
 ) -> dict[str, Any]:
-    """严格经双态零付费硬闸 + 日预算硬顶执行 5~10 条批合并 JSON 提炼。"""
+    """严格按用户所选模型（统一 resolve_provider）+ 可选日预算护栏执行 5~10 条批合并 JSON 提炼。"""
     if not candidates:
-        return {"ai_enriched": 0, "tokens_used": 0, "blocked_paid": 0, "skipped_reason": None, "estimated_cost_note": "", "by_id": {}}
-
-    mode = "user_explicit" if user_explicit else "auto_batch"
-    try:
-        resolved = resolve_llm_for_mode(cfg, mode=mode)
-    except PaidModelBlockedError as exc:
-        log.info("Tier 3 链接提炼被零付费硬闸拦截：%s", exc)
         return {
             "ai_enriched": 0,
             "tokens_used": 0,
-            "blocked_paid": len(candidates),
-            "skipped_reason": "paid_model_blocked",
-            "estimated_cost_note": str(exc),
+            "blocked_paid": 0,
+            "skipped_reason": None,
+            "estimated_cost_note": "",
+            "provider": "",
+            "model": "",
             "by_id": {},
         }
 
-    # 若解析结果为 offline（无可用免费在线模型）且未提供 mock llm_fn，直接优雅退回 L0+L1
-    if resolved.provider_name == "offline" and llm_fn is None:
+    resolved = resolve_provider(cfg)
+    prov_name = resolved.provider.name
+    mod_name = resolved.provider.model
+
+    if resolved.legacy_auto:
+        return {
+            "ai_enriched": 0,
+            "tokens_used": 0,
+            "blocked_paid": 0,
+            "skipped_reason": "legacy_auto_upgrade_needed",
+            "estimated_cost_note": resolved.reason,
+            "provider": "offline",
+            "model": "",
+            "by_id": {},
+        }
+    if resolved.blocked_by_consent:
+        return {
+            "ai_enriched": 0,
+            "tokens_used": 0,
+            "blocked_paid": 0,
+            "skipped_reason": "cloud_consent_required",
+            "estimated_cost_note": resolved.reason,
+            "provider": "offline",
+            "model": "",
+            "by_id": {},
+        }
+    if not resolved.ready:
+        return {
+            "ai_enriched": 0,
+            "tokens_used": 0,
+            "blocked_paid": 0,
+            "skipped_reason": f"llm_not_ready:{resolved.reason}",
+            "estimated_cost_note": resolved.reason,
+            "provider": "offline",
+            "model": "",
+            "by_id": {},
+        }
+    if prov_name == "offline":
         return {
             "ai_enriched": 0,
             "tokens_used": 0,
             "blocked_paid": 0,
             "skipped_reason": "offline_only",
             "estimated_cost_note": resolved.estimated_cost_note,
+            "provider": "offline",
+            "model": mod_name,
             "by_id": {},
         }
 
@@ -2030,17 +2068,20 @@ async def _run_tier3_ai_batch(
 
     budget = _get_ai_daily_budget(store)
     if not user_explicit:
-        if budget["items"] >= max_items or budget["tokens"] >= max_tokens:
+        items_over = max_items > 0 and budget["items"] >= max_items
+        tokens_over = max_tokens > 0 and budget["tokens"] >= max_tokens
+        if items_over or tokens_over:
             return {
                 "ai_enriched": 0,
                 "tokens_used": 0,
                 "blocked_paid": 0,
                 "skipped_reason": "daily_budget_exhausted",
                 "estimated_cost_note": resolved.estimated_cost_note,
+                "provider": prov_name,
+                "model": mod_name,
                 "by_id": {},
             }
-        remain_items = max(0, max_items - budget["items"])
-        to_process = candidates[:remain_items]
+        to_process = candidates[:max(0, max_items - budget["items"])] if max_items > 0 else list(candidates)
     else:
         to_process = list(candidates)
 
@@ -2052,7 +2093,7 @@ async def _run_tier3_ai_batch(
     for start in range(0, len(to_process), batch_size):
         if not user_explicit:
             cur_b = _get_ai_daily_budget(store)
-            if cur_b["items"] >= max_items or cur_b["tokens"] >= max_tokens:
+            if (max_items > 0 and cur_b["items"] >= max_items) or (max_tokens > 0 and cur_b["tokens"] >= max_tokens):
                 skipped_reason = "daily_budget_exhausted"
                 break
         chunk = to_process[start: start + batch_size]
@@ -2118,6 +2159,8 @@ async def _run_tier3_ai_batch(
         "blocked_paid": 0,
         "skipped_reason": skipped_reason,
         "estimated_cost_note": resolved.estimated_cost_note,
+        "provider": prov_name,
+        "model": mod_name,
         "by_id": by_id,
     }
 
@@ -2190,7 +2233,16 @@ async def enrich_single_link(
     else:
         l1 = await _enrich_site_l1(store, cfg, link, http_client=http_client)
 
-    ai_info = {"ai_enriched": 0, "tokens_used": 0, "blocked_paid": 0, "skipped_reason": None, "estimated_cost_note": "", "by_id": {}}
+    ai_info = {
+        "ai_enriched": 0,
+        "tokens_used": 0,
+        "blocked_paid": 0,
+        "skipped_reason": None,
+        "estimated_cost_note": "",
+        "provider": "",
+        "model": "",
+        "by_id": {},
+    }
     if l1.get("ok") and l1.get("ai_candidate"):
         ai_info = await _run_tier3_ai_batch(
             store,
@@ -2200,10 +2252,11 @@ async def enrich_single_link(
             llm_fn=llm_fn,
         )
     elif user_explicit:
-        # 即使无 ai_candidate（如黄灯/红灯 GitHub），仍提供当前模式费率提示
         try:
-            r_hint = resolve_llm_for_mode(cfg, mode="user_explicit")
+            r_hint = resolve_provider(cfg)
             ai_info["estimated_cost_note"] = r_hint.estimated_cost_note
+            ai_info["provider"] = r_hint.provider.name
+            ai_info["model"] = r_hint.provider.model
         except Exception:  # noqa: BLE001
             pass
 
@@ -2222,6 +2275,8 @@ async def enrich_single_link(
         "item": latest,
         "warnings": warnings,
         "estimated_cost_note": str(ai_info.get("estimated_cost_note") or ""),
+        "provider": str(ai_info.get("provider") or ""),
+        "model": str(ai_info.get("model") or ""),
         "article_card": article_card,
         "site_profile": site_profile,
         "child_count": int(latest.get("child_count") or len(children_ids)) if isinstance(latest, dict) else len(children_ids),
@@ -2230,7 +2285,7 @@ async def enrich_single_link(
         "enrich_status": str((latest or {}).get("enrich_status") or ("done" if l1.get("ok") else "skipped")),
         "ai_enriched": bool(ai_info.get("ai_enriched")),
         "tokens_used": int(ai_info.get("tokens_used") or 0),
-        "blocked_paid": int(ai_info.get("blocked_paid") or 0),
+        "blocked_paid": 0,
     }
 
 
@@ -2302,45 +2357,51 @@ def _format_batch_detail(
     metadata_enriched: int,
     ai_enriched: int,
     ai_skipped_reason: str | None,
+    provider_name: str = "",
+    model_name: str = "",
 ) -> str:
     if processed == 0:
         return "当前没有待补全的公开链接"
     if mode == "metadata_only":
-        return f"已完成 {metadata_enriched} 条链接的标题与元数据补全（仅零成本元数据模式，未调用大模型）"
+        return f"已完成 {metadata_enriched} 条链接的标题与元数据补全（仅元数据模式，未调用大模型）"
+    model_tag = f"{provider_name}/{model_name}" if (provider_name and model_name) else (provider_name or model_name or "当前模型")
     if ai_enriched > 0:
         if metadata_enriched == 0:
-            return f"已复用已有标题元数据，为 {ai_enriched} 条链接生成免费中文简介"
-        return f"已完成 {metadata_enriched} 条标题与元数据补全，其中 {ai_enriched} 条已由免费模型生成中文简介"
-    if ai_skipped_reason == "paid_model_blocked":
+            return f"已复用已有标题元数据，使用当前模型（{model_tag}）为 {ai_enriched} 条链接生成中文简介"
+        return f"已完成 {metadata_enriched} 条标题与元数据补全，其中 {ai_enriched} 条已由当前模型（{model_tag}）生成中文简介"
+    if ai_skipped_reason == "legacy_auto_upgrade_needed":
         return (
-            f"已完成 {metadata_enriched} 条标题与元数据补全；已拦截付费云端模型（零付费守护），"
-            "如需 AI 生成中文简介请切换免费模型（Codex CLI / Ollama / 本地免费号池）"
+            f"已完成 {metadata_enriched} 条标题与元数据补全；旧版自动选择已升级为严格锁模，"
+            "请前往「智能体」页明确选定模型提供方后再生成中文简介"
         )
+    if ai_skipped_reason == "cloud_consent_required":
+        return f"已完成 {metadata_enriched} 条标题与元数据补全；尚未开启「允许使用云端模型」，已跳过 AI 简介生成"
     if ai_skipped_reason == "offline_only":
-        return f"已完成 {metadata_enriched} 条标题与元数据补全；当前未启用免费大模型，已保存真实标题与开源协议"
+        return f"已完成 {metadata_enriched} 条标题与元数据补全；当前为离线规则模式，已保存真实标题与开源协议"
     if ai_skipped_reason == "daily_budget_exhausted":
-        return f"已完成 {metadata_enriched} 条标题与元数据补全；今日免费 AI 简介配额已用完，明日自动恢复"
+        return f"已完成 {metadata_enriched} 条标题与元数据补全；已达到今日 AI 简介预算上限（可在系统设置调整），明日自动恢复"
+    if ai_skipped_reason and str(ai_skipped_reason).startswith("llm_not_ready:"):
+        why = str(ai_skipped_reason).split(":", 1)[1].strip()
+        return f"已完成 {metadata_enriched} 条标题与元数据补全；当前所选模型未就绪（{why}），已保留基础元数据"
     if ai_skipped_reason and str(ai_skipped_reason).startswith("llm_error:"):
-        return f"已完成 {metadata_enriched} 条标题与元数据补全；免费模型暂时不可用，已降级保存基础元数据"
+        return f"已完成 {metadata_enriched} 条标题与元数据补全；当前所选模型（{model_tag}）暂时不可用，已保留基础元数据"
     return f"已完成 {metadata_enriched} 条链接的标题与元数据补全"
 
 
-def _can_run_free_ai_batch(store: Any, cfg: Any, *, llm_fn: Any = None) -> bool:
-    """判定当前配置与日预算是否支持在 auto 模式下运行免费白名单 AI 中文简介补全。"""
+def _can_run_ai_batch(store: Any, cfg: Any) -> bool:
+    """判定当前顶部所选模型（无论免费或付费）与每日预算是否支持在 auto 模式下补写中文简介。"""
     max_items = max(0, int(_enrich_cfg(cfg, "max_ai_items_per_day", DEFAULT_MAX_AI_ITEMS_PER_DAY)))
     max_tokens = max(0, int(_enrich_cfg(cfg, "max_tokens_per_day", DEFAULT_MAX_TOKENS_PER_DAY)))
     budget = _get_ai_daily_budget(store)
-    if budget["items"] >= max_items or budget["tokens"] >= max_tokens:
+    if (max_items > 0 and budget["items"] >= max_items) or (max_tokens > 0 and budget["tokens"] >= max_tokens):
         return False
     try:
-        resolved = resolve_llm_for_mode(cfg, mode="auto_batch")
-    except PaidModelBlockedError:
-        return False
+        resolved = resolve_provider(cfg)
     except Exception:  # noqa: BLE001
         return False
-    if resolved.provider_name == "offline" and llm_fn is None:
+    if resolved.legacy_auto or resolved.blocked_by_consent or not resolved.ready:
         return False
-    return True
+    return resolved.provider.name != "offline"
 
 
 async def enrich_batch(
@@ -2352,7 +2413,7 @@ async def enrich_batch(
     http_client: Any = None,
     llm_fn: Any = None,
 ) -> dict[str, Any]:
-    """批量异步增强公开链接（支持 auto / metadata_only / llm；严守涉密禁网与免费白名单红线）。"""
+    """批量异步增强公开链接（支持 auto / metadata_only / llm；严守涉密禁网，按用户所选模型与每日预算执行）。"""
     lim = max(1, min(int(limit or 20), 200))
     eff_mode = str(mode or "auto").strip().lower()
     if eff_mode not in ("auto", "metadata_only", "llm"):
@@ -2360,7 +2421,7 @@ async def enrich_batch(
 
     tz = getattr(store, "tz", "Asia/Shanghai") or "Asia/Shanghai"
     now_str = iso(now(tz), tz) or store.now_iso()
-    can_run_free_ai = (eff_mode != "metadata_only") and _can_run_free_ai_batch(store, cfg, llm_fn=llm_fn)
+    can_run_ai = (eff_mode != "metadata_only") and _can_run_ai_batch(store, cfg)
 
     # 候选查询直接内嵌 NOT_CONFIDENTIAL_SQL，涉密链接一步不入队
     if eff_mode == "llm":
@@ -2368,7 +2429,7 @@ async def enrich_batch(
             "(l.enrich_status IN ('metadata_only', 'pending', 'rate_limited', 'retry') "
             "OR (l.enrich_status = 'done' AND COALESCE(l.enrich_tier, 0) < 3 AND TRIM(COALESCE(l.summary_cn, '')) = ''))"
         )
-    elif eff_mode == "auto" and can_run_free_ai:
+    elif eff_mode == "auto" and can_run_ai:
         status_cond = (
             "(l.enrich_status IN ('pending', 'rate_limited', 'retry') "
             "OR (l.enrich_status = 'metadata_only' AND (l.kind <> 'netdisk' OR TRIM(COALESCE(l.summary_cn, '')) = '')) "
@@ -2490,14 +2551,16 @@ async def enrich_batch(
             "warnings": list(l1.get("warnings") or []),
         })
 
-    # Tier 3 批合并免费 LLM 提炼（metadata_only 模式跳过 LLM；auto / llm 严格走 auto_batch 零付费硬闸）
+    # Tier 3 批合并模型提炼（metadata_only 模式跳过 LLM；auto / llm 严格按用户顶部所选模型与每日预算执行）
     if eff_mode == "metadata_only":
         ai_info: dict[str, Any] = {
             "ai_enriched": 0,
             "tokens_used": 0,
             "blocked_paid": 0,
             "skipped_reason": "metadata_only",
-            "estimated_cost_note": "仅零成本元数据模式（¥0，不调用大模型）",
+            "estimated_cost_note": "仅元数据模式（¥0，不调用大模型）",
+            "provider": "",
+            "model": "",
             "by_id": {},
         }
     else:
@@ -2509,7 +2572,7 @@ async def enrich_batch(
             llm_fn=llm_fn,
         )
 
-    # 未走免费 LLM 的 L1 候选条目落明确状态 metadata_only，绝不卡死在 pending，也便于后续 mode="llm" 补中文简介
+    # 未走模型提炼的 L1 候选条目落明确状态 metadata_only，绝不卡死在 pending，也便于后续 mode="llm" 补中文简介
     ai_done_ids = set(int(k) for k in (ai_info.get("by_id") or {}).keys())
     for lid in l1_candidate_ids:
         if lid not in ai_done_ids:
@@ -2523,6 +2586,8 @@ async def enrich_batch(
         metadata_enriched=metadata_enriched,
         ai_enriched=ai_enriched,
         ai_skipped_reason=ai_skipped_reason,
+        provider_name=str(ai_info.get("provider") or ""),
+        model_name=str(ai_info.get("model") or ""),
     )
 
     items = [it for lid in enriched_ids if (it := store.get_link(lid, public_only=True)) is not None]
@@ -2536,10 +2601,12 @@ async def enrich_batch(
         "ai_enriched": ai_enriched,
         "skipped": skipped,
         "failed": failed,
-        "blocked_paid": int(ai_info.get("blocked_paid") or 0),
+        "blocked_paid": 0,
         "tokens_used": int(ai_info.get("tokens_used") or 0),
         "children_discovered": children_discovered,
         "ai_skipped_reason": ai_skipped_reason,
+        "provider": str(ai_info.get("provider") or ""),
+        "model": str(ai_info.get("model") or ""),
         "detail": detail,
         "items": items,
         "results": results,

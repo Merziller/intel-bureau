@@ -218,7 +218,9 @@ def test_settings_supports_connectors_link_enrich_and_masks_pan_token(app, clien
     )
     assert res.status_code == 200
     view = res.json()
-    assert view["llm"]["auto_batch_policy"] == "free_only"
+    # 旧版废弃的 auto_batch_policy / free_model_allowlist 向后兼容优雅忽略，不再返回强控字段
+    assert "auto_batch_policy" not in view["llm"]
+    assert "free_model_allowlist" not in view["llm"]
     assert view["link_enrich"]["max_ai_items_per_day"] == 30
     assert view["connectors"]["pan_workbench"]["enabled"] is True
     assert view["connectors"]["pan_workbench"]["base_url"] == "http://127.0.0.1:43120"
@@ -238,9 +240,10 @@ def test_settings_supports_connectors_link_enrich_and_masks_pan_token(app, clien
     assert res2.status_code == 200
     assert pw.resolve_connector_config(app)["pan_access_token"] == raw_token
 
-    # 非法 auto_batch_policy 返回 400
-    bad = client.put("/api/settings", json={"llm": {"auto_batch_policy": "always_paid"}})
-    assert bad.status_code == 400
+    # 旧客户端即使传入任意旧 auto_batch_policy 也优雅忽略不报 400
+    legacy_ok = client.put("/api/settings", json={"llm": {"auto_batch_policy": "always_paid"}})
+    assert legacy_ok.status_code == 200
+    assert "auto_batch_policy" not in legacy_ok.json()["llm"]
 
 
 # ---------------------------------------------------------------- 2. 四线核心单测：6 核心盘 vs 7 扩展盘 + NDA + 防重 + 禁 /api/library/import
@@ -687,16 +690,14 @@ def test_m3_api_enrich_license_notice_and_github_bundle(app, client, monkeypatch
     assert bt["skipped"] == 1
     assert bt["tokens_used"] == 450
 
-    # 付费模型被 free_only 拦截时正确映射 HTTP 403 paid_model_blocked
-    from bureau.llm.factory import PaidModelBlockedError
-
-    async def fake_paid_block(*_a, **_kw):
-        raise PaidModelBlockedError("云端付费模型已被 free_only 硬闸拦截")
-
-    monkeypatch.setattr(link_enricher, "enrich_single_link", fake_paid_block)
-    r_403 = client.post(f"/api/links/{id_green}/enrich", json={"user_explicit": False})
-    assert r_403.status_code == 403
-    assert r_403.json()["error"]["code"] == "paid_model_blocked"
+    # 显式选择云端付费模型并开启云端同意后，单条增强 100% 放行不拦 403
+    app.config.update_settings({
+        "privacy": {"cloud_llm_consent": True},
+        "llm": {"provider": "openai_compat", "openai_compat": {"preset": "deepseek", "model": "deepseek-chat"}},
+    })
+    app.config.update_secrets({"llm": {"openai_compat": {"api_key": "sk-test-paid-ok-999"}}})
+    r_paid = client.post(f"/api/links/{id_green}/enrich", json={"user_explicit": False})
+    assert r_paid.status_code == 200 and r_paid.json()["ok"] is True
 
 
 def test_connector_api_routes_end_to_end_with_mocked_backend(app, client, monkeypatch):

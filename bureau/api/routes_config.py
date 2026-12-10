@@ -19,7 +19,14 @@ from bureau.core.security import MASK, is_unchanged_secret, mask_secret, token_o
 from bureau.integrations.netsafe import _valid_doh_endpoint
 from bureau.llm.base import LLMError, parse_json_text
 from bureau.llm.cli_detect import detect_all_clis
-from bureau.llm.factory import DEFAULT_FREE_MODEL_ALLOWLIST, PROVIDERS, build_provider, llm_status, provider_schemas
+from bureau.llm.factory import (
+    LEGACY_AUTO_HINT,
+    OVERRIDE_PROVIDERS,
+    PROVIDERS,
+    llm_status,
+    provider_schemas,
+    resolve_provider,
+)
 from bureau.llm.openai_compat import PRESETS, fetch_openai_models
 from bureau.llm.prompts import PROMPT_NAMES, load_prompt, save_prompt, validate_prompt
 
@@ -41,6 +48,14 @@ SECRET_LIKE = {
 }
 _VALID_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 _REMOTE_MODES = ("local_only", "lan", "tailnet", "public_tunnel")
+_OVERRIDE_LLM_DEFAULTS: dict[str, str] = {
+    "provider": "openai_compat",
+    "preset": "magpie",
+    "base_url": "",
+    "model": "",
+    "cli_command": "",
+}
+_OVERRIDE_LLM_STR_KEYS = ("provider", "preset", "base_url", "model", "cli_command")
 
 
 def _url_has_credentials(value: Any) -> bool:
@@ -72,18 +87,45 @@ def _find_secret_like(tree: Any, path: str = "") -> str | None:
 def settings_view(ctx: AppContext) -> dict[str, Any]:
     s = ctx.config.settings
     out: dict[str, Any] = {k: s.get(k, {}) for k in SECTIONS}
-    llm = out["llm"]
+    llm = out["llm"] = dict(out.get("llm") or {})
+    # 旧版废弃的强制免费白名单字段向后兼容优雅忽略，不再暴露强控策略
+    llm.pop("auto_batch_policy", None)
+    llm.pop("free_model_allowlist", None)
     for prov, keys in SECRET_KEYS.items():
         sec = ctx.config.secret(f"llm.{prov}", {}) or {}
-        block = llm.setdefault(prov, {})
+        block = dict(llm.get(prov) or {})
         for k in keys:
             block[k] = mask_secret(sec.get(k))
+        llm[prov] = block
     research = out["research"] = dict(out.get("research") or {})
     rsec = ctx.config.secret("research", {}) or {}
     for k in RESEARCH_SECRET_KEYS:
         research[k] = mask_secret(rsec.get(k))
     if rsec.get("proxy_url"):
         research["proxy_url"] = mask_secret(rsec.get("proxy_url"))
+    research["llm_override_enabled"] = bool(research.get("llm_override_enabled", False))
+    raw_rov = research.get("llm_override")
+    rov = dict(_OVERRIDE_LLM_DEFAULTS)
+    if isinstance(raw_rov, dict):
+        for k in _OVERRIDE_LLM_STR_KEYS:
+            if k in raw_rov and raw_rov[k] is not None:
+                rov[k] = str(raw_rov[k])
+    rov["api_key"] = mask_secret(rsec.get("override_api_key"))
+    research["llm_override"] = rov
+
+    media = out["media"] = dict(out.get("media") or {})
+    msec = ctx.config.secret("media", {}) or {}
+    vmode = str(media.get("vision_mode") or "follow_llm").strip().lower()
+    media["vision_mode"] = vmode if vmode in ("follow_llm", "custom") else "follow_llm"
+    raw_vl = media.get("vision_llm")
+    vl = dict(_OVERRIDE_LLM_DEFAULTS)
+    if isinstance(raw_vl, dict):
+        for k in _OVERRIDE_LLM_STR_KEYS:
+            if k in raw_vl and raw_vl[k] is not None:
+                vl[k] = str(raw_vl[k])
+    vl["api_key"] = mask_secret(msec.get("vision_api_key"))
+    media["vision_llm"] = vl
+
     out["delivery"] = ctx.delivery_config()
     rem = ctx.remote_config()
     rem_sec = ctx.config.secret("remote", {}) or {}
@@ -97,8 +139,6 @@ def settings_view(ctx: AppContext) -> dict[str, Any]:
     le_cfg.setdefault("max_ai_items_per_day", 25)
     le_cfg.setdefault("max_tokens_per_day", 60000)
     out["link_enrich"] = le_cfg
-    llm.setdefault("auto_batch_policy", "free_only")
-    llm.setdefault("free_model_allowlist", list(DEFAULT_FREE_MODEL_ALLOWLIST))
     connectors = dict(out.get("connectors") or {})
     pw_cfg = dict(connectors.get("pan_workbench") or {}) if isinstance(connectors.get("pan_workbench"), dict) else {}
     pw_cfg.setdefault("enabled", False)
@@ -109,6 +149,7 @@ def settings_view(ctx: AppContext) -> dict[str, Any]:
     connectors["pan_workbench"] = pw_cfg
     out["connectors"] = connectors
     out["llm_providers"] = provider_schemas()
+    out["openai_compat_presets"] = {k: {"label": v["label"], "base_url": v["base_url"]} for k, v in PRESETS.items()}
     out["llm_status"] = llm_status(ctx)
     return out
 
@@ -136,8 +177,15 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
         if not isinstance(v, dict):
             raise ApiError(400, "invalid_settings", f"{k} 必须是对象")
     llm = patch.get("llm") or {}
-    if "provider" in llm and llm["provider"] not in ("auto", *PROVIDERS):
-        raise ApiError(400, "invalid_provider", f"未知的模型提供方：{llm['provider']}")
+    # 旧版废弃的强制免费白名单字段向后兼容优雅忽略不报错
+    llm.pop("auto_batch_policy", None)
+    llm.pop("free_model_allowlist", None)
+    if "provider" in llm:
+        if llm["provider"] == "auto":
+            raise ApiError(400, "legacy_auto_removed", LEGACY_AUTO_HINT,
+                           f"请从以下显式提供方中选择：{' / '.join(PROVIDERS)}")
+        if llm["provider"] not in PROVIDERS:
+            raise ApiError(400, "invalid_provider", f"未知的模型提供方：{llm['provider']}")
     # llm 下的对象只能是提供方的配置块（llm.<提供方>），防止写到 llm.providers.* 这类不会生效的位置
     bad_blocks = [k for k, v in llm.items() if isinstance(v, dict) and k not in PROVIDERS]
     if bad_blocks:
@@ -153,6 +201,9 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
         block = llm.get(prov)
         if not isinstance(block, dict):
             continue
+        if block.pop("clear_api_key", False) is True:
+            block.pop("api_key", None)
+            deletes.append(f"llm.{prov}.api_key")
         for k in keys:
             if k in block:
                 v = block.pop(k)
@@ -165,6 +216,7 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
     clear_gh_token = research.pop("clear_github_token", False) is True
     clear_ds_key = research.pop("clear_deepseek_api_key", False) is True
     clear_res_pan_tok = research.pop("clear_pan_access_token", False) is True
+    clear_ov_key = research.pop("clear_override_api_key", False) is True
     if clear_gh_token:
         research.pop("github_token", None)
         deletes.append("research.github_token")
@@ -175,6 +227,23 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
         research.pop("pan_access_token", None)
         deletes.append("research.pan_access_token")
         deletes.append("connectors.pan_workbench.pan_access_token")
+    if clear_ov_key:
+        deletes.append("research.override_api_key")
+    if "llm_override" in research:
+        rov = research["llm_override"]
+        if not isinstance(rov, dict):
+            raise ApiError(400, "invalid_settings", "research.llm_override 必须是对象")
+        clear_rov_inner = rov.pop("clear_api_key", False) is True
+        if clear_ov_key or clear_rov_inner:
+            rov.pop("api_key", None)
+            if "research.override_api_key" not in deletes:
+                deletes.append("research.override_api_key")
+        elif "api_key" in rov:
+            ov_k = rov.pop("api_key")
+            if ov_k is None:
+                deletes.append("research.override_api_key")
+            elif not is_unchanged_secret(ov_k):
+                research_secrets["override_api_key"] = str(ov_k).strip()
     for k in RESEARCH_SECRET_KEYS:
         if k in research:
             v = research.pop(k)
@@ -182,6 +251,27 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
                 deletes.append(f"research.{k}")
             elif not is_unchanged_secret(v):
                 research_secrets[k] = str(v).strip()
+
+    media = patch.get("media") or {}
+    media_secrets: dict[str, Any] = {}
+    clear_vis_key = media.pop("clear_vision_api_key", False) is True
+    if clear_vis_key:
+        deletes.append("media.vision_api_key")
+    if "vision_llm" in media:
+        vllm = media["vision_llm"]
+        if not isinstance(vllm, dict):
+            raise ApiError(400, "invalid_settings", "media.vision_llm 必须是对象")
+        clear_vl_inner = vllm.pop("clear_api_key", False) is True
+        if clear_vis_key or clear_vl_inner:
+            vllm.pop("api_key", None)
+            if "media.vision_api_key" not in deletes:
+                deletes.append("media.vision_api_key")
+        elif "api_key" in vllm:
+            vl_k = vllm.pop("api_key")
+            if vl_k is None:
+                deletes.append("media.vision_api_key")
+            elif not is_unchanged_secret(vl_k):
+                media_secrets["vision_api_key"] = str(vl_k).strip()
     if "proxy_url" in research:
         raw_proxy = research["proxy_url"]
         if raw_proxy is None or (isinstance(raw_proxy, str) and not raw_proxy.strip()):
@@ -344,6 +434,8 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
         ctx.config.update_secrets({"llm": secrets_patch})
     if research_secrets:
         ctx.config.update_secrets({"research": research_secrets})
+    if media_secrets:
+        ctx.config.update_secrets({"media": media_secrets})
     if connector_secrets:
         ctx.config.update_secrets({"connectors": connector_secrets})
     if remote_secrets:
@@ -353,6 +445,24 @@ def apply_settings(ctx: AppContext, patch: dict[str, Any], *, remote_request: bo
         ctx.ensure_share_signing_key()
         ctx.ensure_confidential_key()
     ctx.sync_netsafe_config()
+
+
+def _validate_override_llm(label: str, block: Any) -> None:
+    if not isinstance(block, dict):
+        raise ApiError(400, "invalid_settings", f"{label} 必须是对象")
+    unknown_keys = [k for k in block if k not in _OVERRIDE_LLM_STR_KEYS]
+    if unknown_keys:
+        raise ApiError(400, "invalid_settings", f"{label} 包含未知字段：{'、'.join(unknown_keys)}")
+    for k in _OVERRIDE_LLM_STR_KEYS:
+        if k in block and block[k] is not None and not isinstance(block[k], str):
+            raise ApiError(400, "invalid_settings", f"{label}.{k} 必须是字符串")
+    prov = str(block.get("provider") or "").strip().lower()
+    if prov and prov not in OVERRIDE_PROVIDERS:
+        raise ApiError(
+            400,
+            "invalid_settings",
+            f"{label}.provider 只能是 {' / '.join(sorted(OVERRIDE_PROVIDERS))}",
+        )
 
 
 def _num(sec: str, key: str, v: Any, lo: float, hi: float, *, integer: bool = True) -> None:
@@ -379,18 +489,16 @@ def _validate_v2(patch: dict[str, Any]) -> None:
         if key in pipe:
             _num("pipeline", key, pipe[key], lo, hi, integer=integer)
     llm = patch.get("llm") or {}
-    if "auto_batch_policy" in llm and llm["auto_batch_policy"] not in ("free_only", "budget_capped"):
-        raise ApiError(400, "invalid_settings", "llm.auto_batch_policy 只能是 free_only / budget_capped")
-    if "free_model_allowlist" in llm:
-        al = llm["free_model_allowlist"]
-        if not isinstance(al, list) or not all(isinstance(x, str) and x.strip() for x in al):
-            raise ApiError(400, "invalid_settings", "llm.free_model_allowlist 必须是非空字符串列表")
     for key, lo, hi, integer in (("max_tokens_per_run", 0, 50_000_000, True), ("max_duration_sec", 0, 86400, True)):
         if key in llm:
             _num("llm", key, llm[key], lo, hi, integer=integer)
     research = patch.get("research") or {}
     if "provider" in research and research["provider"] not in ("follow_llm", "magpie", "deepseek", "none"):
         raise ApiError(400, "invalid_settings", "research.provider 只能是 follow_llm / magpie / deepseek / none")
+    if "llm_override_enabled" in research and not isinstance(research["llm_override_enabled"], bool):
+        raise ApiError(400, "invalid_settings", "research.llm_override_enabled 必须是 true / false")
+    if "llm_override" in research:
+        _validate_override_llm("research.llm_override", research["llm_override"])
     for key, lo, hi in (("max_searches", 0, 500), ("max_fetches", 0, 500), ("per_article_queries", 1, 3)):
         if key in research:
             _num("research", key, research[key], lo, hi)
@@ -403,6 +511,10 @@ def _validate_v2(patch: dict[str, Any]) -> None:
     media = patch.get("media") or {}
     if "ocr" in media and media["ocr"] not in ("windows", "llm", "off"):
         raise ApiError(400, "invalid_settings", "media.ocr 只能是 windows / llm / off")
+    if "vision_mode" in media and media["vision_mode"] not in ("follow_llm", "custom"):
+        raise ApiError(400, "invalid_settings", "media.vision_mode 只能是 follow_llm / custom")
+    if "vision_llm" in media:
+        _validate_override_llm("media.vision_llm", media["vision_llm"])
     for key, lo, hi, integer in (("max_images", 0, 500, True), ("max_files", 0, 200, True), ("max_file_mb", 0.1, 200, False)):
         if key in media:
             _num("media", key, media[key], lo, hi, integer=integer)
@@ -549,25 +661,79 @@ def detect_llm_cli(provider: str | None = None, ctx: AppContext = Depends(get_ct
     return {"ok": True, "clis": detected}
 
 
+def _origin_key(url: str) -> tuple[str, str, int | None] | None:
+    """提取 URL 的归一化源标识 (scheme, host, port)，用于严格判断密钥复用是否仍在同一网关。"""
+    s = str(url or "").strip()
+    if not s:
+        return None
+    try:
+        parts = urlsplit(s)
+    except ValueError:
+        return None
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    return (scheme, host, port)
+
+
 @router.post("/config/llm/models")
 async def fetch_llm_models(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    """向 OpenAI 兼容接口（或指定 base_url）实时拉取可用模型清单；api_key 留空时自动复用已保存密钥。"""
+    """向 OpenAI 兼容接口（或指定 base_url）实时拉取可用模型清单；按 secret_scope + 同源校验隔离复用已保存密钥。"""
     body = await json_body(request)
-    provider = str(body.get("provider") or "openai_compat").strip()
+    provider = str(body.get("provider") or "openai_compat").strip().lower()
     if provider not in ("openai_compat", "anthropic"):
         raise ApiError(400, "invalid_provider", f"当前提供方 {provider} 不支持拉取模型列表", "仅 OpenAI 兼容接口支持 /models 拉取")
 
-    saved_cfg = dict(ctx.config.get(f"llm.{provider}", {}) or {})
-    preset = str(body.get("preset") or saved_cfg.get("preset") or ("magpie" if provider == "openai_compat" else "")).strip()
+    scope = str(body.get("secret_scope") or "llm").strip().lower()
+    if scope not in ("llm", "media_vision", "research_override"):
+        raise ApiError(400, "invalid_settings", "secret_scope 只能是 llm / media_vision / research_override")
+
+    if scope == "media_vision":
+        saved_cfg = dict(ctx.config.get("media.vision_llm", {}) or {})
+        saved_secret = str(ctx.config.secret("media.vision_api_key") or "").strip()
+    elif scope == "research_override":
+        saved_cfg = dict(ctx.config.get("research.llm_override", {}) or {})
+        saved_secret = str(ctx.config.secret("research.override_api_key") or "").strip()
+    else:
+        saved_cfg = dict(ctx.config.get(f"llm.{provider}", {}) or {})
+        saved_secret = str(ctx.config.secret(f"llm.{provider}.api_key") or "").strip()
+
+    saved_provider = provider if scope == "llm" else str(saved_cfg.get("provider") or "openai_compat").strip().lower()
+    saved_preset = str(saved_cfg.get("preset") or ("magpie" if provider == "openai_compat" else "")).strip()
+    saved_effective_url = str(saved_cfg.get("base_url") or "").strip()
+    if not saved_effective_url:
+        if saved_provider == "openai_compat":
+            saved_effective_url = str((PRESETS.get(saved_preset) or {}).get("base_url") or "").strip()
+        elif saved_provider == "anthropic":
+            saved_effective_url = "https://api.anthropic.com"
+
+    preset = str(body.get("preset") or saved_preset).strip()
     raw_base_url = str(body.get("base_url") or "").strip()
     if not raw_base_url:
-        # 若表单留空，优先使用本次选中的 preset 默认地址，其次回退已保存的 base_url
         preset_url = str((PRESETS.get(preset) or {}).get("base_url") or "").strip() if provider == "openai_compat" else ""
-        raw_base_url = preset_url or str(saved_cfg.get("base_url") or "").strip()
+        if preset_url:
+            raw_base_url = preset_url
+        elif provider == "anthropic":
+            raw_base_url = str(saved_cfg.get("base_url") or "https://api.anthropic.com").strip()
+        elif preset == saved_preset:
+            raw_base_url = str(saved_cfg.get("base_url") or "").strip()
+
+    clear_flag = bool(body.get("clear_api_key"))
+    req_origin = _origin_key(raw_base_url)
+    saved_origin = _origin_key(saved_effective_url)
+    same_origin = (saved_provider == provider) and req_origin is not None and req_origin == saved_origin
 
     raw_key = body.get("api_key")
     if raw_key is None or is_unchanged_secret(raw_key):
-        resolved_key = str(ctx.config.secret(f"llm.{provider}.api_key") or "").strip()
+        # 严格同源防泄露：仅当未标记待清除且目标网关 (scheme, host, port) 与已存生效地址一致时才复用已存密钥
+        resolved_key = saved_secret if (not clear_flag and same_origin) else ""
     else:
         resolved_key = str(raw_key).strip()
 
@@ -589,22 +755,40 @@ async def fetch_llm_models(request: Request, ctx: AppContext = Depends(get_ctx))
 
 @router.post("/llm/test")
 async def llm_test(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    """用当前设置做一次最小调用（测试内容不含任何群聊数据）。"""
+    """用当前设置做一次最小调用（与主解析器 resolve_provider 100% 一致，严格锁模且遵守云端同意）。"""
     body = await json_body(request)
-    name = str(body.get("provider") or ctx.config.get("llm.provider") or "auto")
-    if name == "auto":
-        for cand in ("openai_compat", "anthropic", "claude_code", "codex_cli", "agy_cli"):
-            if build_provider(ctx, cand).ready()[0]:
-                name = cand
-                break
-        else:
-            name = "offline"
-    if name not in PROVIDERS:
-        raise ApiError(400, "invalid_provider", f"未知的模型提供方：{name}")
-    p = build_provider(ctx, name)
-    ok, why = p.ready()
-    if not ok:
-        return {"ok": False, "provider": name, "model": p.model, "latency_ms": 0, "detail": why}
+    raw_override = body.get("provider")
+    req_name = str(raw_override).strip().lower() if raw_override is not None and str(raw_override).strip() else None
+    if req_name is not None and req_name != "auto" and req_name not in PROVIDERS and req_name != "openai_compatible":
+        raise ApiError(400, "invalid_provider", f"未知的模型提供方：{raw_override}")
+
+    resolved = resolve_provider(ctx, override=req_name)
+    if resolved.legacy_auto:
+        return {
+            "ok": False,
+            "provider": "auto",
+            "model": "",
+            "latency_ms": 0,
+            "detail": LEGACY_AUTO_HINT,
+        }
+    if resolved.blocked_by_consent:
+        return {
+            "ok": False,
+            "provider": resolved.requested,
+            "model": resolved.configured_model,
+            "latency_ms": 0,
+            "detail": resolved.reason,
+        }
+    if not resolved.ready:
+        return {
+            "ok": False,
+            "provider": resolved.requested,
+            "model": resolved.configured_model,
+            "latency_ms": 0,
+            "detail": resolved.reason,
+        }
+
+    p = resolved.provider
     t0 = time.perf_counter()
     try:
         res = await asyncio.wait_for(p.complete_json(
@@ -613,14 +797,22 @@ async def llm_test(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict
         parsed = res.parsed if res.parsed is not None else parse_json_text(res.text)
         good = isinstance(parsed, dict) and parsed.get("ok") is True
         detail = "调用成功" if good else f"调用成功，但输出不符合预期：{str(res.text)[:80]}"
-        if p.is_cloud and not ctx.config.get("privacy.cloud_llm_consent", False):
-            detail += "；注意：尚未同意使用云端模型，正式运行仍使用离线规则提取"
-        return {"ok": good, "provider": name, "model": res.model or p.model,
-                "latency_ms": int((time.perf_counter() - t0) * 1000), "detail": detail}
+        return {
+            "ok": good,
+            "provider": p.name,
+            "model": res.model or p.model,
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "detail": detail,
+        }
     except (LLMError, ValueError, asyncio.TimeoutError) as exc:
         hint = getattr(exc, "hint", None)
-        return {"ok": False, "provider": name, "model": p.model, "latency_ms": int((time.perf_counter() - t0) * 1000),
-                "detail": f"{exc or '调用超时'}" + (f"（{hint}）" if hint else "")}
+        return {
+            "ok": False,
+            "provider": p.name,
+            "model": p.model,
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "detail": f"{exc or '调用超时'}" + (f"（{hint}）" if hint else ""),
+        }
 
 
 @router.get("/prompts")

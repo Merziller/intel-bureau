@@ -84,12 +84,16 @@ export { CHANNEL_KINDS }
 export function overviewNow(): OverviewDTO {
   const settings = S.settings
   const consent = (settings.privacy as { cloud_llm_consent?: boolean }).cloud_llm_consent !== false
-  const provider = consent ? String((settings.llm as { provider?: string }).provider ?? 'offline') : 'offline'
+  const llmSec = (settings.llm ?? {}) as Record<string, unknown>
+  const rawProv = String(llmSec.provider ?? 'offline')
+  const provider = consent && rawProv !== 'auto' ? rawProv : 'offline'
+  const subCfg = (llmSec[provider] ?? {}) as Record<string, unknown>
+  const activeModel = provider === 'offline' ? undefined : (String(subCfg.model ?? llmSec.model ?? '').trim() || undefined)
   const next = S.schedules.filter((s) => s.enabled && s.next_run_at).map((s) => s.next_run_at!).sort()[0]
   const ov = buildOverview({
     now: Date.now(), reports: S.reports, groups: S.groups, platforms: S.platforms, lastRun: S.runs[0], currentRun: S.current ?? undefined,
     nextRunAt: next, extraMessages: S.extraMessages, ingest: S.ingest,
-    llm: { provider, model: provider === 'offline' ? undefined : String((settings.llm as { model?: string }).model ?? ''), ready: true,
+    llm: { provider, model: activeModel, ready: true,
       cloud_consent: consent, tokens_today: S.tokensToday, cost_today_cny: Math.round(S.costToday * 100) / 100 },
   })
   return { ...ov, kb: kbCounts() }

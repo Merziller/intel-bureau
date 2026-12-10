@@ -83,21 +83,10 @@ def write_yaml_atomic(path: Path, data: dict[str, Any], header: str = "") -> Non
 
 _SETTINGS_HEADER = "# 情报局工作台设置（不含密钥）。由程序维护，手工修改后重启服务生效。\n"
 _SECRETS_HEADER = "# 情报局工作台密钥。不要提交到版本库，不要发给别人。\n"
-_LEGACY_DEFAULT_FREE_ALLOWLIST = frozenset({"offline", "ollama/*", "gptfree-pool/*", "free/*"})
-_DEFAULT_FREE_ALLOWLIST_LIST = ["offline", "ollama/*", "gptfree-pool/*", "free/*", "codex_cli", "codex_cli/*"]
 
 
 def _normalize_runtime_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    """平滑升级旧版默认 free_model_allowlist（仅在未人工定制且等于旧默认 4 项时补齐 codex_cli）。"""
-    llm = settings.get("llm")
-    if isinstance(llm, dict):
-        al = llm.get("free_model_allowlist")
-        if al is None:
-            llm["free_model_allowlist"] = list(_DEFAULT_FREE_ALLOWLIST_LIST)
-        elif isinstance(al, list):
-            cleaned = [str(x).strip() for x in al if str(x or "").strip()]
-            if set(cleaned) == _LEGACY_DEFAULT_FREE_ALLOWLIST:
-                llm["free_model_allowlist"] = list(_DEFAULT_FREE_ALLOWLIST_LIST)
+    """向后兼容清理/归一化运行时设置（旧版 auto_batch_policy / free_model_allowlist 残留字段优雅忽略不报错）。"""
     return settings
 
 

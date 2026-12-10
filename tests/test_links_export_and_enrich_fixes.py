@@ -19,10 +19,8 @@ from bureau.api import create_app
 from bureau.connectors import pan_workbench as pw
 from bureau.contracts import GroupInfo, Platform
 from bureau.llm.factory import (
-    DEFAULT_FREE_MODEL_ALLOWLIST,
-    PaidModelBlockedError,
-    is_free_allowlisted,
-    resolve_llm_for_mode,
+    LEGACY_AUTO_HINT,
+    resolve_provider,
 )
 from bureau.research.link_enricher import (
     clean_noisy_title,
@@ -504,53 +502,52 @@ def test_clear_github_token_and_quick_connect_pan_workbench(client, app, monkeyp
 
 
 # ================================================================
-# 4. codex_cli 免费放行 vs 付费 API 严密硬拒 + 零 LLM L1 清洗与多模式 enrich_batch
+# 4. 严格锁模（所选即所用）放行付费/免费/CLI + 统一云端同意 + 零 LLM L1 清洗与多模式 enrich_batch
 # ================================================================
 
-def test_codex_cli_allowed_in_free_only_while_paid_providers_hard_blocked(monkeypatch):
-    assert "codex_cli" in DEFAULT_FREE_MODEL_ALLOWLIST
-    assert "codex_cli/*" in DEFAULT_FREE_MODEL_ALLOWLIST
-
-    # 1) 显式选择 codex_cli 在默认白名单下放行
-    cfg_codex = {"llm": {"provider": "codex_cli", "auto_batch_policy": "free_only", "codex_cli": {"command": "codex"}}}
-    assert is_free_allowlisted(cfg_codex, "codex_cli", "") is True
-    r_cx = resolve_llm_for_mode(cfg_codex, mode="auto_batch")
-    assert r_cx.provider_name == "codex_cli" and r_cx.is_free is True
-
-    # auto 模式下若本机 codex_cli 可用，自动放行
+def test_codex_cli_and_paid_providers_follow_strict_lock_and_cloud_consent(monkeypatch):
     monkeypatch.setattr("bureau.llm.codex_cli.find_codex", lambda _cmd="codex": "C:/mock/codex.exe")
-    cfg_auto_codex = {"llm": {"provider": "auto", "auto_batch_policy": "free_only", "codex_cli": {"command": "codex"}}}
-    r_auto = resolve_llm_for_mode(cfg_auto_codex, mode="auto_batch", probe_local=True)
-    assert r_auto.provider_name == "codex_cli" and r_auto.is_free is True
 
-    # 2) 直连付费商（openai / anthropic / deepseek / gemini / 非回环 openai_compatible）全部 403 硬拒！
-    for paid_prov in ("openai", "anthropic", "deepseek", "gemini"):
-        assert is_free_allowlisted({"llm": {"auto_batch_policy": "free_only"}}, paid_prov, "free/fake-model") is False
-        with pytest.raises(PaidModelBlockedError) as ei:
-            resolve_llm_for_mode(
-                {"llm": {"auto_batch_policy": "free_only"}},
-                mode="auto_batch",
-                explicit_provider=paid_prov,
-                explicit_model="free/fake-model",
-            )
-        assert ei.value.status_code == 403
+    # 1) 显式选择 codex_cli：受 privacy.cloud_llm_consent 统一约束，未同意拦，同意放行
+    cfg_codex_no = {"privacy": {"cloud_llm_consent": False}, "llm": {"provider": "codex_cli", "codex_cli": {"command": "codex"}}}
+    r_no = resolve_provider(cfg_codex_no)
+    assert r_no.provider.name == "offline" and r_no.blocked_by_consent is True and r_no.ready is False
 
-    cfg_cloud_compat = {
+    cfg_codex_yes = {**cfg_codex_no, "privacy": {"cloud_llm_consent": True}}
+    r_yes = resolve_provider(cfg_codex_yes)
+    assert r_yes.provider.name == "codex_cli" and r_yes.ready is True
+
+    # 2) 旧版 provider=auto 绝不偷跳 codex_cli 或付费云端，退回 offline 并给升级提示
+    cfg_auto = {"privacy": {"cloud_llm_consent": True}, "llm": {"provider": "auto", "codex_cli": {"command": "codex"}}}
+    r_auto = resolve_provider(cfg_auto)
+    assert r_auto.provider.name == "offline" and r_auto.legacy_auto is True and r_auto.reason == LEGACY_AUTO_HINT
+
+    # 3) 付费云端模型（OpenAI / DeepSeek / Anthropic）在开启 cloud_llm_consent 后 100% 放行不拦 403
+    cfg_paid_openai = {
+        "privacy": {"cloud_llm_consent": True},
         "llm": {
-            "provider": "openai_compatible",
-            "auto_batch_policy": "free_only",
+            "provider": "openai_compat",
             "openai_compat": {
                 "preset": "custom",
-                "base_url": "https://api.example-cloud.com/v1",
-                "model": "gptfree-pool/fake",
-                "price_in_per_m": 0,
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-4o",
             },
-        }
+        },
+        "secrets": {"llm": {"openai_compat": {"api_key": "sk-test-paid-123456"}}},
     }
-    assert is_free_allowlisted(cfg_cloud_compat, "openai_compatible", "gptfree-pool/fake") is False
+    r_paid = resolve_provider(cfg_paid_openai)
+    assert r_paid.ready is True and r_paid.provider.name == "openai_compat" and r_paid.provider.model == "gpt-4o"
+
+    cfg_paid_anth = {
+        "privacy": {"cloud_llm_consent": True},
+        "llm": {"provider": "anthropic", "anthropic": {"model": "claude-sonnet-4-5"}},
+        "secrets": {"llm": {"anthropic": {"api_key": "sk-ant-test-123456"}}},
+    }
+    r_anth = resolve_provider(cfg_paid_anth)
+    assert r_anth.ready is True and r_anth.provider.name == "anthropic" and r_anth.provider.model == "claude-sonnet-4-5"
 
 
-def test_zero_llm_title_cleanup_enrich_batch_modes_and_lightweight_hook(app):
+def test_zero_llm_title_cleanup_enrich_batch_modes_and_lightweight_hook(app, monkeypatch):
     g_safe = _seed_group(app, "wechat:100001001@chatroom", "公开学习群", export_safe=True)
     # 1) 验证纯规则聊天噪声标题清理
     assert clean_noisy_title("链接：分享一个好用的工具 https://example.org/a 提取码：1234") == "分享一个好用的工具"
@@ -626,7 +623,7 @@ def test_zero_llm_title_cleanup_enrich_batch_modes_and_lightweight_hook(app):
     assert res_meta["metadata_enriched"] == 3
     assert res_meta["llm_enriched"] == 0
     assert res_meta["tokens_used"] == 0
-    assert "零成本元数据模式" in res_meta["detail"]
+    assert "仅元数据模式" in res_meta["detail"]
     # 网盘绝不发 HTTP 请求
     assert all("pan.quark.cn" not in u for u in http_calls)
 
@@ -651,11 +648,13 @@ def test_zero_llm_title_cleanup_enrich_batch_modes_and_lightweight_hook(app):
             "items": [{"link_id": x["link_id"], "summary_cn": f"免费AI大白话简介：{x['title']}"} for x in arr],
         }
 
-    cfg_free_codex = {"llm": {"provider": "codex_cli", "auto_batch_policy": "free_only"}}
-    res_llm = asyncio.run(enrich_batch(app.store, cfg_free_codex, limit=10, mode="llm", http_client=hc, llm_fn=fake_free_llm))
+    monkeypatch.setattr("bureau.llm.codex_cli.find_codex", lambda _cmd="codex": "C:/mock/codex.exe")
+    cfg_codex = {"privacy": {"cloud_llm_consent": True}, "llm": {"provider": "codex_cli"}}
+    res_llm = asyncio.run(enrich_batch(app.store, cfg_codex, limit=10, mode="llm", http_client=hc, llm_fn=fake_free_llm))
     assert res_llm["ok"] is True
     assert http_calls == []  # 复用 L1 元数据，0 重复外网抓取
     assert res_llm["llm_enriched"] >= 2
+    assert "免费模型" not in res_llm["detail"] and "codex_cli" in res_llm["detail"]
     assert set([gh_id, web_id]) <= set(llm_seen)
     assert app.store.get_link(gh_id)["enrich_status"] == "done"
     assert app.store.get_link(gh_id)["summary_cn"].startswith("免费AI大白话简介：")
@@ -709,11 +708,11 @@ def test_enrich_batch_http_route_mode_validation_and_response(client, app, monke
     assert body["metadata_enriched"] == 1
     assert body["llm_enriched"] == 0
     assert body["tokens_used"] == 0
-    assert "零成本元数据模式" in body["detail"]
+    assert "仅元数据模式" in body["detail"]
 
 
-def test_p1_1_auto_mode_reuses_metadata_only_for_free_ai_and_prioritizes_pending(app):
-    """P1-1：后台 L1 将链接刷为 metadata_only 或 done(tier<3,空简介) 后，前端 mode='auto' 在免费模型就绪时须自动复用 L1 生成中文简介。"""
+def test_p1_1_auto_mode_reuses_metadata_only_for_active_paid_or_cli_llm(app):
+    """P1-1：后台 L1 将链接刷为 metadata_only 或 done(tier<3,空简介) 后，mode='auto' 识别任意已就绪主模型（含付费云端模型）复用 L1 生成中文简介。"""
     g_safe = _seed_group(app, "wechat:100001001@chatroom", "P1自动复用测试群", export_safe=True)
     gh_id = _seed_link(
         app,
@@ -801,10 +800,19 @@ def test_p1_1_auto_mode_reuses_metadata_only_for_free_ai_and_prioritizes_pending
             "items": [{"link_id": x["link_id"], "summary_cn": f"免费简介：{x['title']}"} for x in arr],
         }
 
-    cfg_codex = {"llm": {"provider": "codex_cli", "auto_batch_policy": "free_only"}}
-    r_auto = asyncio.run(enrich_batch(app.store, cfg_codex, limit=10, mode="auto", http_client=hc, llm_fn=fake_codex))
+    cfg_paid_ds = {
+        "privacy": {"cloud_llm_consent": True},
+        "llm": {
+            "provider": "openai_compat",
+            "openai_compat": {"preset": "deepseek", "model": "deepseek-chat"},
+        },
+        "secrets": {"llm": {"openai_compat": {"api_key": "sk-test-paid-ds-001"}}},
+    }
+    r_auto = asyncio.run(enrich_batch(app.store, cfg_paid_ds, limit=10, mode="auto", http_client=hc, llm_fn=fake_codex))
     assert r_auto["ok"] is True
-    # pending_id 必须排在首位优先抓 L1；gh_id 与 done_empty_id 复用 L1 元数据（0 重复外联）全部产出免费中文简介！
+    assert r_auto["blocked_paid"] == 0
+    assert "免费" not in r_auto["detail"] and "deepseek-chat" in r_auto["detail"]
+    # pending_id 必须排在首位优先抓 L1；gh_id 与 done_empty_id 复用 L1 元数据（0 重复外联）全部产出中文简介！
     assert [r["link_id"] for r in r_auto["results"]][0] == pending_id
     assert http_calls == ["https://fresh.example.org/tool"]
     assert {pending_id, gh_id, done_empty_id} <= set(llm_order)
@@ -816,69 +824,59 @@ def test_p1_1_auto_mode_reuses_metadata_only_for_free_ai_and_prioritizes_pending
         assert row["summary_cn"].startswith("免费简介：")
 
 
-def test_p1_4_local_gateway_404_never_falls_back_to_paid_model_under_free_only():
-    """P1-4：auto_batch + free_only 下本机网关遇 404 严禁回退到非白名单付费模型，仅允许回退到同网关白名单免费模型。"""
+def test_p1_4_local_gateway_404_never_switches_model_and_empty_model_fails_fast():
+    """严格锁模 Fail-Fast：本机网关遇 404 严禁查 /models 换模重试（无论免费还是付费模型）；留空模型直接报错绝不盲选 gpt-5.4。"""
     import httpx
     from bureau.llm.base import LLMError
+    from bureau.llm.openai_compat import OpenAICompatProvider
 
+    # 场景 A：留空 model 时 ready() 为 False，调用直接 Fail-Fast 且 0 次 HTTP 请求
+    empty_reqs: list[str] = []
+    p_empty = OpenAICompatProvider(
+        {"preset": "magpie", "base_url": "http://127.0.0.1:3425/v1", "model": ""},
+        {},
+        transport=httpx.MockTransport(lambda r: (empty_reqs.append(str(r.url)), httpx.Response(200, json={}))[1]),
+    )
+    assert p_empty.model == ""
+    ok, why = p_empty.ready()
+    assert ok is False and "模型名" in why
+    with pytest.raises(LLMError, match="模型名"):
+        asyncio.run(p_empty.complete_json("sys", "user"))
+    assert empty_reqs == []
+
+    # 场景 B：显式指定了不存在模型，即使网关 /models 有其他免费或付费模型，遇 404 也绝不查 /models 换模重试
     cfg = {
         "llm": {
             "provider": "openai_compat",
-            "auto_batch_policy": "free_only",
-            "free_model_allowlist": list(DEFAULT_FREE_MODEL_ALLOWLIST),
             "openai_compat": {
                 "preset": "magpie",
                 "base_url": "http://127.0.0.1:3425/v1",
-                "model": "gptfree-pool/missing-free-model",
+                "model": "gptfree-pool/missing-model",
             },
         }
     }
-    resolved = resolve_llm_for_mode(cfg, mode="auto_batch", probe_local=False)
-    assert resolved.provider_name == "openai_compat"
-    assert resolved.provider.cfg.get("strict_free_allowlist")
+    resolved = resolve_provider(cfg)
+    assert resolved.ready is True and resolved.provider.name == "openai_compat"
 
-    # 场景 A：网关 /models 只有付费模型 -> 404 后绝不二次请求付费模型，直接抛 LLMError 拦截
-    sent_models_a: list[str] = []
+    seen_paths: list[str] = []
+    sent_models: list[str] = []
 
-    def handler_paid_only(req: httpx.Request) -> httpx.Response:
+    def handler_404(req: httpx.Request) -> httpx.Response:
+        seen_paths.append(req.url.path)
         if req.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "gpt-5.4"}, {"id": "claude-opus-4"}]})
+            return httpx.Response(200, json={"data": [{"id": "gptfree-pool/gpt-6-mini"}, {"id": "gpt-5.4"}]})
         if req.url.path.endswith("/chat/completions"):
             body = json.loads(req.content.decode("utf-8"))
-            sent_models_a.append(body["model"])
+            sent_models.append(body["model"])
             return httpx.Response(404, json={"error": {"message": f"gateway knows no model {body['model']}"}})
         return httpx.Response(404)
 
-    resolved.provider.transport = httpx.MockTransport(handler_paid_only)
+    resolved.provider.transport = httpx.MockTransport(handler_404)
     with pytest.raises(LLMError) as ei:
         asyncio.run(resolved.provider.complete_json("sys", "user"))
-    assert "拦截付费模型回退" in str(ei.value)
-    assert sent_models_a == ["gptfree-pool/missing-free-model"]  # 绝无第二次请求 gpt-5.4 / claude-opus-4
-
-    # 场景 B：网关 /models 同时有付费模型与另一个白名单免费模型 -> 仅回退到白名单免费模型
-    sent_models_b: list[str] = []
-
-    def handler_with_free_fallback(req: httpx.Request) -> httpx.Response:
-        if req.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "gpt-5.4"}, {"id": "gptfree-pool/gpt-6-mini"}]})
-        if req.url.path.endswith("/chat/completions"):
-            body = json.loads(req.content.decode("utf-8"))
-            sent_models_b.append(body["model"])
-            if body["model"] == "gptfree-pool/missing-free-model":
-                return httpx.Response(404, json={"error": {"message": "knows no model"}})
-            return httpx.Response(
-                200,
-                json={
-                    "model": body["model"],
-                    "choices": [{"message": {"content": '{"items": []}'}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-                },
-            )
-        return httpx.Response(404)
-
-    resolved.provider.transport = httpx.MockTransport(handler_with_free_fallback)
-    res_ok = asyncio.run(resolved.provider.complete_json("sys", "user"))
-    assert sent_models_b == ["gptfree-pool/missing-free-model", "gptfree-pool/gpt-6-mini"]
-    assert res_ok.model == "gptfree-pool/gpt-6-mini"
+    assert "gptfree-pool/missing-model" in str(ei.value)
+    assert "127.0.0.1:3425" in str(ei.value)
+    assert sent_models == ["gptfree-pool/missing-model"]
+    assert all(not p.endswith("/models") for p in seen_paths)
 
 

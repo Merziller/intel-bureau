@@ -1,6 +1,7 @@
 /** mock 路由（二）：报告、情报、通道、设置、模型、提示词、日志、体检、演示数据 */
 import type { ChannelDTO, ConnectorsSettings, ContextMsg, DeliverySettings, LinkEnrichSettings, LogDTO, RemoteSettings, ReportDTO, SettingsDTO } from '@/api/types'
 import { deepMerge } from '@/api/settingsPaths'
+import { DEFAULT_OPENAI_COMPAT_PRESETS, isProviderConfigCloud } from '@/components/agents/llmMeta'
 import { escapeHtml } from '@/utils/markdown'
 import { SPEAKERS } from './data/groups'
 import { DOCTOR } from './fixtures/misc'
@@ -51,13 +52,57 @@ const DEFAULT_CONNECTORS: ConnectorsSettings = {
 function ensureMobileSettings(s: SettingsDTO): void {
   s.delivery = deepMerge(structuredClone(DEFAULT_DELIVERY) as unknown as Record<string, unknown>, (s.delivery ?? {}) as Record<string, unknown>) as Partial<DeliverySettings>
   s.remote = deepMerge(structuredClone(DEFAULT_REMOTE) as unknown as Record<string, unknown>, (s.remote ?? {}) as Record<string, unknown>) as Partial<RemoteSettings>
-  s.research = deepMerge({ allow_tun_fake_ip: false, proxy_url: '' }, (s.research ?? {}) as Record<string, unknown>)
-  s.llm = deepMerge({
-    auto_batch_policy: 'free_only',
-    free_model_allowlist: ['offline', 'ollama/*', 'gptfree-pool/*', 'free/*', 'codex_cli', 'codex_cli/*'],
-  }, (s.llm ?? {}) as Record<string, unknown>)
+  s.research = deepMerge({
+    allow_tun_fake_ip: false,
+    proxy_url: '',
+    llm_override_enabled: false,
+    llm_override: { provider: 'openai_compat', preset: 'magpie', base_url: '', model: '', api_key: '', cli_command: '' },
+  }, (s.research ?? {}) as Record<string, unknown>)
+  s.media = deepMerge({
+    vision_mode: 'follow_llm',
+    vision_llm: { provider: 'openai_compat', preset: 'magpie', base_url: '', model: '', api_key: '', cli_command: '' },
+  }, (s.media ?? {}) as Record<string, unknown>)
+  s.llm = deepMerge({}, (s.llm ?? {}) as Record<string, unknown>)
   s.link_enrich = deepMerge(structuredClone(DEFAULT_LINK_ENRICH) as unknown as Record<string, unknown>, (s.link_enrich ?? {}) as Record<string, unknown>) as Partial<LinkEnrichSettings>
   s.connectors = deepMerge(structuredClone(DEFAULT_CONNECTORS) as unknown as Record<string, unknown>, (s.connectors ?? {}) as Record<string, unknown>) as Partial<ConnectorsSettings>
+  if (!s.openai_compat_presets) {
+    s.openai_compat_presets = structuredClone(DEFAULT_OPENAI_COMPAT_PRESETS)
+  }
+}
+
+function refreshMockLlmStatus(s: SettingsDTO): void {
+  const llm = (s.llm ?? {}) as Record<string, unknown>
+  const req = String(llm.provider ?? 'offline').trim() || 'offline'
+  const consent = (s.privacy as { cloud_llm_consent?: boolean } | undefined)?.cloud_llm_consent === true
+  if (req === 'auto') {
+    s.llm_status = {
+      provider: 'offline',
+      model: null,
+      ready: false,
+      cloud_consent: consent,
+      requested: 'auto',
+      reason: '旧版自动选择已升级为严格锁模，请前往智能体页明确选定一个模型提供方',
+      offline_mode: true,
+      blocked_by_consent: false,
+      legacy_auto: true,
+    }
+    return
+  }
+  const sub = (llm[req] ?? {}) as Record<string, unknown>
+  const mod = String(sub.model ?? '').trim() || null
+  const cloud = isProviderConfigCloud(req, sub)
+  const blocked = cloud && !consent
+  s.llm_status = {
+    provider: blocked ? 'offline' : req,
+    model: blocked ? null : mod,
+    ready: req === 'offline' || (!blocked && ((req !== 'openai_compat' && req !== 'anthropic') || Boolean(mod))),
+    cloud_consent: consent,
+    requested: req,
+    reason: blocked ? '未同意使用云端模型，已停留在离线规则' : '已就绪',
+    offline_mode: blocked || req === 'offline',
+    blocked_by_consent: blocked,
+    legacy_auto: false,
+  }
 }
 
 function maskDeep(cur: Record<string, unknown>, next: Record<string, unknown>): Record<string, unknown> {
@@ -164,6 +209,7 @@ export const ROUTES_B: Route[] = [
   }],
   ['GET', /^\/settings$/, () => {
     ensureMobileSettings(S.settings)
+    refreshMockLlmStatus(S.settings)
     return ok(clone(S.settings))
   }],
   ['PUT', /^\/settings$/, ({ body }) => {
@@ -201,10 +247,35 @@ export const ROUTES_B: Route[] = [
     const llmPatch = rawBody.llm && typeof rawBody.llm === 'object' && !Array.isArray(rawBody.llm)
       ? rawBody.llm as Record<string, unknown>
       : null
-    if (llmPatch && 'auto_batch_policy' in llmPatch) {
-      const pol = String(llmPatch.auto_batch_policy ?? '')
-      if (!['free_only', 'budget_capped'].includes(pol)) {
-        return err(400, 'invalid_settings', 'llm.auto_batch_policy 只能是 free_only / budget_capped')
+    if (llmPatch) {
+      if ('provider' in llmPatch && llmPatch.provider === 'auto') {
+        return err(400, 'legacy_auto_removed', '旧版自动选择已升级为严格锁模，请点选任一具体模型提供方', '不再允许保存 llm.provider=auto')
+      }
+      delete llmPatch.auto_batch_policy
+      delete llmPatch.free_model_allowlist
+      for (const pname of ['openai_compat', 'anthropic']) {
+        const blk = llmPatch[pname]
+        if (blk && typeof blk === 'object' && !Array.isArray(blk)) {
+          const rec = blk as Record<string, unknown>
+          if (rec.clear_api_key === true) {
+            delete rec.clear_api_key
+            rec.api_key = null
+          } else {
+            delete rec.clear_api_key
+          }
+        }
+      }
+    }
+    const mediaPatch = rawBody.media && typeof rawBody.media === 'object' && !Array.isArray(rawBody.media)
+      ? rawBody.media as Record<string, unknown>
+      : null
+    if (mediaPatch) {
+      if (mediaPatch.clear_vision_api_key === true) {
+        delete mediaPatch.clear_vision_api_key
+        const vllm = (mediaPatch.vision_llm ??= {}) as Record<string, unknown>
+        vllm.api_key = null
+      } else {
+        delete mediaPatch.clear_vision_api_key
       }
     }
     const researchPatch = rawBody.research && typeof rawBody.research === 'object' && !Array.isArray(rawBody.research)
@@ -216,6 +287,19 @@ export const ROUTES_B: Route[] = [
         researchPatch.github_token = null
       } else if ('clear_github_token' in researchPatch) {
         delete researchPatch.clear_github_token
+      }
+      if (researchPatch.clear_deepseek_api_key === true) {
+        delete researchPatch.clear_deepseek_api_key
+        researchPatch.deepseek_api_key = null
+      } else {
+        delete researchPatch.clear_deepseek_api_key
+      }
+      if (researchPatch.clear_override_api_key === true) {
+        delete researchPatch.clear_override_api_key
+        const ollm = (researchPatch.llm_override ??= {}) as Record<string, unknown>
+        ollm.api_key = null
+      } else {
+        delete researchPatch.clear_override_api_key
       }
     }
     if (researchPatch && 'proxy_url' in researchPatch) {
@@ -251,6 +335,7 @@ export const ROUTES_B: Route[] = [
       if (clearPw) S.settings.remote.access_password = ''
     }
     ensureMobileSettings(S.settings)
+    refreshMockLlmStatus(S.settings)
     return ok(clone(S.settings))
   }],
   ['GET', /^\/config\/remote\/detect-network$/, async () => {
@@ -284,8 +369,20 @@ export const ROUTES_B: Route[] = [
   ['POST', /^\/config\/llm\/models$/, async ({ body }) => {
     const b = (body ?? {}) as { base_url?: string; preset?: string }
     await new Promise((res) => setTimeout(res, 350))
-    const base = b.base_url || 'http://127.0.0.1:3425/v1'
-    const models = [
+    const preset = String(b.preset ?? '').trim().toLowerCase()
+    const base = b.base_url || DEFAULT_OPENAI_COMPAT_PRESETS[preset]?.base_url || 'http://127.0.0.1:3425/v1'
+    const modelsByPreset: Record<string, { id: string; label: string; owned_by: string }[]> = {
+      deepseek: [
+        { id: 'deepseek-chat', label: 'DeepSeek Chat', owned_by: 'deepseek' },
+        { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', owned_by: 'deepseek' },
+      ],
+      ollama: [
+        { id: 'qwen2.5:7b', label: 'Qwen 2.5 7B (本地)', owned_by: 'ollama' },
+        { id: 'llama3.2-vision:11b', label: 'Llama 3.2 Vision 11B', owned_by: 'ollama' },
+      ],
+    }
+    const models = modelsByPreset[preset] ?? [
+      { id: 'gptfree-pool/gpt-6-luna', label: 'GPT-6 Luna', owned_by: 'gptfree-pool' },
       { id: 'deepseek-chat', label: 'DeepSeek Chat', owned_by: 'deepseek' },
       { id: 'gpt-5.4', label: 'GPT-5.4', owned_by: 'openai' },
       { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', owned_by: 'anthropic' },
@@ -293,12 +390,23 @@ export const ROUTES_B: Route[] = [
     return ok({ ok: true, base_url: base, endpoint: `${base.replace(/\/$/, '')}/models`, count: models.length, models, ids: models.map((m) => m.id) })
   }],
   ['POST', /^\/llm\/test$/, async ({ body }) => {
-    const consent = (S.settings.privacy as { cloud_llm_consent?: boolean }).cloud_llm_consent
+    const consent = (S.settings.privacy as { cloud_llm_consent?: boolean }).cloud_llm_consent === true
     const reqProv = String(((body ?? {}) as { provider?: string }).provider ?? '').trim()
-    const provider = reqProv || String((S.settings.llm as { provider?: string }).provider ?? 'offline')
-    await new Promise((res) => setTimeout(res, 1100))
-    if (!consent && provider !== 'offline') return ok({ ok: false, provider, model: '', latency_ms: 0, detail: '未开启云端同意，已退回离线规则；开启后才会调用云端模型' })
-    return ok({ ok: true, provider, model: String((S.settings.llm as { model?: string }).model ?? ''), latency_ms: 780 + Math.round(Math.random() * 200), detail: '最小调用成功，返回 JSON 校验通过' })
+    const llmSec = (S.settings.llm ?? {}) as Record<string, unknown>
+    const provider = reqProv || String(llmSec.provider ?? 'offline')
+    await new Promise((res) => setTimeout(res, 650))
+    if (provider === 'auto') {
+      return ok({ ok: false, provider: 'auto', model: '', latency_ms: 0, detail: '旧版自动选择已升级为严格锁模，请先点选任一具体模型提供方并保存' })
+    }
+    const cfg = (llmSec[provider] ?? {}) as Record<string, unknown>
+    const model = String(cfg.model ?? '').trim()
+    if ((provider === 'openai_compat' || provider === 'anthropic') && !model) {
+      return ok({ ok: false, provider, model: '', latency_ms: 0, detail: '请先填写具体模型名并保存后再测试调用' })
+    }
+    if (isProviderConfigCloud(provider, cfg) && !consent) {
+      return ok({ ok: false, provider, model, latency_ms: 0, detail: '未开启云端同意，所有 API 与本机 CLI 均严禁外发数据；开启后才会调用' })
+    }
+    return ok({ ok: true, provider, model: model || 'CLI 默认模型', latency_ms: 780 + Math.round(Math.random() * 200), detail: '最小调用成功，严格按所选模型返回 JSON 校验通过' })
   }],
   ['GET', /^\/prompts$/, () => ok(clone(S.prompts))],
   ['PUT', /^\/prompts\/(\w+)$/, ({ m, body }) => {

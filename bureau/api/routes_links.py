@@ -234,20 +234,6 @@ def _ensure_link_enricher() -> Any:
     return link_enricher
 
 
-def _is_paid_model_blocked(exc: BaseException) -> bool:
-    if exc.__class__.__name__ == "PaidModelBlockedError":
-        return True
-    try:
-        from bureau.llm import factory as llm_factory  # type: ignore[import-not-found]
-
-        cls = getattr(llm_factory, "PaidModelBlockedError", None)
-        if isinstance(cls, type) and isinstance(exc, cls):
-            return True
-    except ImportError:
-        pass
-    return False
-
-
 def _parse_positive_link_ids(raw_ids: Any, *, required: bool = True) -> list[int]:
     if raw_ids is None:
         if required:
@@ -1189,7 +1175,7 @@ async def export_links(request: Request, ctx: AppContext = Depends(get_ctx)) -> 
 
 @router.post("/links/enrich-batch")
 async def enrich_links_batch(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    """M3：后台异步增强一批公开链接（严守免费白名单与日预算硬闸，涉密链接自动跳过）。"""
+    """M3：后台异步增强一批公开链接（严格按用户所选模型与可选日预算护栏执行，涉密链接自动跳过）。"""
     _ensure_store_links(ctx)
     enricher = _ensure_link_enricher()
     body = await json_body(request)
@@ -1206,17 +1192,7 @@ async def enrich_links_batch(request: Request, ctx: AppContext = Depends(get_ctx
     if not callable(fn):
         raise ApiError(501, "not_implemented", "缺少 link_enricher.enrich_batch 实现")
 
-    try:
-        res = await _call_maybe_async(fn, ctx.store, ctx, limit=raw_limit, mode=mode_val)
-    except Exception as exc:  # noqa: BLE001
-        if _is_paid_model_blocked(exc):
-            raise ApiError(
-                403,
-                "paid_model_blocked",
-                str(exc) or "自动批跑策略为 free_only，已拦截付费模型调用",
-                "可在系统设置中保持免费白名单模型，或手动对单条链接发起显式深度解析",
-            ) from None
-        raise
+    res = await _call_maybe_async(fn, ctx.store, ctx, limit=raw_limit, mode=mode_val)
 
     data = dict(res) if isinstance(res, dict) else {}
     raw_items = data.get("items") if isinstance(data.get("items"), list) else []
@@ -1225,7 +1201,6 @@ async def enrich_links_batch(request: Request, ctx: AppContext = Depends(get_ctx
     llm_cnt = int(data.get("llm_enriched") if data.get("llm_enriched") is not None else (data.get("ai_enriched") or 0))
     skipped_cnt = int(data.get("skipped") or 0)
     failed_cnt = int(data.get("failed") or 0)
-    blocked_paid_cnt = int(data.get("blocked_paid") or 0)
     processed_cnt = int(data.get("processed") if data.get("processed") is not None else (enriched_cnt + skipped_cnt + failed_cnt))
     tokens_used = int(data.get("tokens_used") or 0)
     detail_msg = str(data.get("detail") or "").strip()
@@ -1240,8 +1215,10 @@ async def enrich_links_batch(request: Request, ctx: AppContext = Depends(get_ctx
         "ai_enriched": llm_cnt,
         "skipped": skipped_cnt,
         "failed": failed_cnt,
-        "blocked_paid": blocked_paid_cnt,
+        "blocked_paid": 0,
         "tokens_used": tokens_used,
+        "provider": str(data.get("provider") or ""),
+        "model": str(data.get("model") or ""),
         "ai_skipped_reason": data.get("ai_skipped_reason"),
         "detail": detail_msg,
         "items": [_normalize_link_item(x) if isinstance(x, dict) and "norm_url" in x else x for x in raw_items],
@@ -1505,17 +1482,7 @@ async def enrich_single_link_route(
     body = await json_body(request)
     user_explicit = bool(body.get("user_explicit", False))
 
-    try:
-        res = await _call_maybe_async(fn, ctx.store, ctx, link_id, user_explicit=user_explicit)
-    except Exception as exc:  # noqa: BLE001
-        if _is_paid_model_blocked(exc):
-            raise ApiError(
-                403,
-                "paid_model_blocked",
-                str(exc) or "当前策略仅允许免费白名单模型，已拦截付费模型调用",
-                "请手动勾选显式单条解析并确认费率，或切换至免费白名单模型",
-            ) from None
-        raise
+    res = await _call_maybe_async(fn, ctx.store, ctx, link_id, user_explicit=user_explicit)
 
     res_dict = dict(res) if isinstance(res, dict) else {}
     refreshed = await asyncio.to_thread(_call_compatible, ctx.store.get_link, link_id, public_only=True)

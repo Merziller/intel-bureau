@@ -743,7 +743,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     num: '05',
     code: 'AI AGENTS · LLM & CLI',
     title: '智能体模型与本机独立 CLI 配置指南',
-    subtitle: '自动选择优先级、OpenAI 兼容一键拉取模型、本机独立 codex / agy / claude CLI 探测与云端同意',
+    subtitle: '严格锁模（所选即所用）、OpenAI 兼容一键拉取模型、本机独立 codex / agy / claude CLI 探测与云端同意',
     icon: 'agents',
     accent: 'var(--cyan)',
     links: [
@@ -751,16 +751,16 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     ],
     topics: [
       {
-        id: 'ag-auto',
-        title: '自动选择（auto）优先级与离线纯规则模式',
-        shortLabel: '自动选择',
+        id: 'ag-strict',
+        title: '严格锁模（所选即所用）与离线纯规则模式',
+        shortLabel: '严格锁模',
         icon: 'agents',
-        summary: '不确定选哪个引擎时保持「自动选择（auto）」即可，系统按以下顺序挑选第一个就绪且满足隐私授权的引擎：',
+        summary: '工作台全面采用「所选即所用」严格锁模策略：绝不私自更换模型或跨服务商乱跳，选免费跑免费、选付费跑付费。',
         steps: [
-          '优先探测已配置且可达的 OpenAI 兼容接口（本机 Magpie :3425 / 本地 Ollama :11434 会先做回环 TCP 探活，无需开启云端同意即可本地直连；云端网关需已填 API Key 且开启云端同意）。',
-          '其次检查 Anthropic Messages API（需填密钥与云端同意）。',
-          '再依次检测本机独立 CLI（Claude Code → Codex CLI → Antigravity CLI，需开启云端同意）。',
-          '若均不可用或未开启「云端同意」，自动安全降级为「离线纯规则（offline）」：不调用任何大模型、零费用，按关键词、线索词、链接和权重打分并忠实摘录群聊原话。',
+          '首次开箱默认使用「离线规则提取（offline）」：零费用、不发数据上云，按关键词、线索词和权重打分并忠实摘录原文。',
+          '切换到 OpenAI 兼容接口或 Anthropic API 时：必须填写具体模型名（可点右侧「拉取列表」一键挑选）；切换服务商预设会自动同步默认地址并清空旧模型名防止串台。',
+          '切换到本机独立 CLI（Codex / Claude Code / Antigravity）时：自动探测本机路径，所有云端接口与本机 CLI 均严格遵守「云端同意」开关，绝不留暗门。',
+          '若老版本配置文件仍保留旧版「auto」选项，进入「智能体」页后会弹出黄色升级提示，只需点选任一具体提供方并保存即可。',
         ],
       },
       {
@@ -849,9 +849,10 @@ export const GUIDE_SECTIONS: GuideSection[] = [
         shortLabel: '研究与 GitHub',
         icon: 'globe',
         badge: '已解绑 DeepSeek',
-        summary: '专题联网研究与 GitHub 链接补全默认完全跟随上方主智能体模型（Magpie / 禾杨算力 / OpenAI / Claude / Codex / AGY 均可），无需单独绑定 DeepSeek。',
+        summary: '专题联网研究默认走免费内置通用抓取（绝不暗自按次扣费），大模型默认跟随上方主模型 / CLI，也支持在面板底部自由覆盖指定其他模型或 CLI。',
         bullets: [
-          '默认模式「跟随上方主模型（follow_llm）」：主模型为本机 Magpie 时优先走号池检索，其余任意模型自动采用内置安全网页抓取（SSRF 防护）+ 当前主模型提炼要点；仅当你主动手动切到「DeepSeek 官方 Search API」时才需要展开独立研究密钥。',
+          '网页搜索引擎默认为「免费内置通用抓取」：完全免费，绝不会因主模型恰好选了 DeepSeek 而暗调付费搜索；只有主动选为「DeepSeek Search API（官方按次计费 $0.75/千次）」并填独立密钥时才会启用。',
+          '研究大模型默认跟随上方主模型 / CLI，也可打开「高级覆盖：单独指定研究模型 / CLI」自由选用 OpenAI 兼容 / Anthropic / Codex / Claude Code / AGY。',
           'GitHub 链接补全原理：直接请求公开接口 api.github.com 获取仓库星数、主语言与简介；匿名每小时限 60 次，超限时自动回落抓取页面 og 标签。',
           '如何获取 GitHub Token（限额从 60 次/小时提升到 5000 次/小时）：打开 github.com/settings/personal-access-tokens/new（Fine-grained，推荐）选 Public Repositories (read-only) 且不勾任何写权限，复制 github_pat_YOUR_TOKEN；或打开 github.com/settings/tokens（Classic）生成时所有 Scope 全部不勾选，复制 ghp_YOUR_TOKEN，填入「智能体 → 专题与联网研究 → GitHub Token」保存即可。',
         ],
@@ -866,7 +867,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
         icon: 'archive',
         summary: '群内干货截图与附件自动进入情报正文，同时所有核心数据集中存放在独立目录便于一键备份迁移。',
         bullets: [
-          '图片文字识别（OCR）：默认采用 Windows 本机离线 OCR（零费用、不发图上云）；如需更强的图表/手写理解，可在「智能体 → 图片与文档」切换为「视觉模型 OCR」（需开启云端同意）。表情包会自动忽略。',
+          '图片文字识别（OCR）：默认采用 Windows 本机离线 OCR（零费用、不发图上云）；切换为「视觉模型」时默认跟随上方主模型 / CLI，也可自定义单独指定其他看图模型或 CLI（若主模型离线或不支持看图则自动回退 Windows OCR）。表情包会自动忽略。',
           '群文档提取：支持 PDF、Word (.docx)、Excel (.xlsx)、PPT (.pptx)、TXT、Markdown、CSV、HTML，自动提炼正文要点，超过体积上限（默认 20 MB）的文件仅记文件名不下载。',
           '系统体检（Doctor）：定期在「系统」页点「重新体检」，一站式核查 Python、依赖、数据库 FTS5、5 大平台健康状态、三大本机 CLI 路径、推送通道与端口状态。',
           '数据目录与安全备份：核心运行数据全在 data/（含 bureau.db 数据库、reports/ 报告、cache/ 缓存），非密钥配置在 config/settings.yaml，密钥在 config/secrets.yaml。升级程序前只需备份这三个位置，且绝不要把 secrets.yaml 或 data/ 发给别人或提交到公开仓库。',

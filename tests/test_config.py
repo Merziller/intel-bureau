@@ -14,7 +14,7 @@ def test_settings_generated_from_example(paths):
     assert paths.settings.exists()
     assert cfg.get("app.port") == 8765
     assert cfg.get("privacy.cloud_llm_consent") is False
-    assert cfg.get("llm.provider") == "auto"
+    assert cfg.get("llm.provider") == "offline"
 
 
 def test_secrets_created_with_random_token(paths):

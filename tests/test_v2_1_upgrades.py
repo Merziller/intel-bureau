@@ -168,24 +168,26 @@ def test_item04_research_search_follow_llm_magpie_and_generic(tmp_path):
     async def fake_resolver(_host: str, _port: int = 443) -> list[str]:
         return ["93.184.216.34"]
 
-    # 1. follow_llm + Magpie (:3425) -> 优先走号池搜索
+    # 1. 显式选择 provider="magpie" -> 走本机 Magpie 搜索且绝不误发 research.deepseek_api_key
     def magpie_handler(req: httpx.Request) -> httpx.Response:
         assert str(req.url) == "http://127.0.0.1:3425/v1/tools/search"
+        assert req.headers.get("authorization") is None
         return httpx.Response(200, json={"results": [
             {"title": "Magpie 检索结果", "url": "https://example.org/magpie", "summary": "号池命中摘要"}
         ]})
 
     ctx_magpie = ResearchContext(
-        settings={"privacy": {"cloud_llm_consent": True}, "research": {"enabled": True, "provider": "follow_llm"},
-                  "llm": {"provider": "openai_compat", "openai_compat": {"preset": "magpie"}}},
-        secrets={}, data_dir=tmp_path / "m", max_searches=10, max_fetches=10,
+        settings={"privacy": {"cloud_llm_consent": True}, "research": {"enabled": True, "provider": "magpie"},
+                  "llm": {"provider": "openai_compat", "openai_compat": {"preset": "magpie", "model": "test-m"}}},
+        secrets={"research": {"deepseek_api_key": "sk-test-ds-must-not-leak"}},
+        data_dir=tmp_path / "m", max_searches=10, max_fetches=10,
         transport=httpx.MockTransport(magpie_handler), resolver=fake_resolver,
     )
     assert resolve_search_mode(ctx_magpie) == "magpie"
     hits = asyncio.run(web_search(ctx_magpie, "夸克网盘拉新实战", count=3))
     assert len(hits) == 1 and hits[0].title == "Magpie 检索结果"
 
-    # 2. follow_llm + 非 DeepSeek 通用模型 -> 走内置 netsafe 通用网页抓取，绝不死绑 DeepSeek
+    # 2. follow_llm（默认）无论主模型是 DeepSeek / Magpie / Anthropic，均走免费内置通用抓取，绝不暗扣 DeepSeek 费
     ddg_html = (
         '<html><body><a class="result__a" href="https://example.org/guide">通用抓取教程</a>'
         '<div class="result__snippet">不依赖 DeepSeek API 的通用摘要</div></body></html>'
@@ -197,13 +199,14 @@ def test_item04_research_search_follow_llm_magpie_and_generic(tmp_path):
 
     ctx_generic = ResearchContext(
         settings={"privacy": {"cloud_llm_consent": True}, "research": {"enabled": True, "provider": "follow_llm"},
-                  "llm": {"provider": "anthropic"}},
-        secrets={}, data_dir=tmp_path / "g", max_searches=10, max_fetches=10,
+                  "llm": {"provider": "openai_compat", "openai_compat": {"preset": "deepseek", "model": "deepseek-chat"}}},
+        secrets={"llm": {"openai_compat": {"api_key": "sk-ds-main-key"}}},
+        data_dir=tmp_path / "g", max_searches=10, max_fetches=10,
         transport=httpx.MockTransport(generic_handler), resolver=fake_resolver,
     )
     assert resolve_search_mode(ctx_generic) == "generic_web"
     hits2 = asyncio.run(web_search(ctx_generic, "轻纺面料电商测款", count=3))
-    assert len(hits2) == 1 and hits2[0].url == "https://example.org/guide"
+    assert len(hits2) == 1 and hits2[0].url == "https://example.org/guide" and ctx_generic.cost_usd == 0.0
 
 
 # ---------------------------------------------------------------- 项 5：GitHub 补全解绑 DeepSeek

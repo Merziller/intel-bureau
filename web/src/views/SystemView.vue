@@ -1,8 +1,8 @@
 <script setup lang="ts">
-/** 系统（UI_DESIGN §5 /system）：云盘工坊连接器、GitHub Token 引导、体检、日志、高级网络与免费模型限额、隐私、演示数据、特效强度 */
+/** 系统（UI_DESIGN §5 /system）：云盘工坊连接器、GitHub Token 引导、体检、日志、高级网络与每日预算上限、隐私、演示数据、特效强度 */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import type { AutoBatchPolicy, PanWorkbenchStatusDTO, SettingsDTO, SettingsPatch } from '@/api/types'
+import type { PanWorkbenchStatusDTO, SettingsDTO, SettingsPatch } from '@/api/types'
 import { request } from '@/api/client'
 import { api } from '@/api/endpoints'
 import { SP, patchAt } from '@/api/settingsPaths'
@@ -38,14 +38,12 @@ const savingConnector = ref(false)
 const probingConnector = ref(false)
 const connectorProbe = ref<PanWorkbenchStatusDTO | null>(null)
 
-// ── 高级网络与免费模型限额设置（默认折叠） ──
+// ── 高级网络与每日预算上限设置（默认折叠） ──
 const advancedExpanded = ref(false)
 const allowTunFakeIp = ref(false)
 const proxyUrlInput = ref('')
 const proxyUrlMask = ref('')
 const clearProxyUrl = ref(false)
-const autoBatchPolicy = ref<AutoBatchPolicy>('free_only')
-const freeAllowlist = ref<string[]>(['offline', 'ollama/*', 'gptfree-pool/*', 'free/*', 'codex_cli', 'codex_cli/*'])
 const maxAiItemsPerDay = ref(25)
 const maxTokensPerDay = ref(60000)
 const savingAdvanced = ref(false)
@@ -68,12 +66,6 @@ watch(settings, (s) => {
     proxyUrlInput.value = rawProxy
   }
   clearProxyUrl.value = false
-
-  const llm = (s.llm ?? {}) as Record<string, unknown>
-  autoBatchPolicy.value = llm.auto_batch_policy === 'budget_capped' ? 'budget_capped' : 'free_only'
-  if (Array.isArray(llm.free_model_allowlist) && llm.free_model_allowlist.length) {
-    freeAllowlist.value = llm.free_model_allowlist.map(String).filter(Boolean)
-  }
 
   const le = (s.link_enrich ?? {}) as Record<string, unknown>
   const aiItems = Number(le.max_ai_items_per_day)
@@ -273,9 +265,6 @@ async function saveAdvancedSettings(): Promise<void> {
 
   const patch: SettingsPatch = {
     research: researchPatch,
-    llm: {
-      auto_batch_policy: autoBatchPolicy.value,
-    },
     link_enrich: {
       max_ai_items_per_day: itemsLimit,
       max_tokens_per_day: tokensLimit,
@@ -289,7 +278,7 @@ async function saveAdvancedSettings(): Promise<void> {
   try {
     const saved = await api.updateSettings(patch)
     onSaved(saved)
-    notify.ok('高级网络与免费模型限额设置已保存')
+    notify.ok('高级网络与每日预算上限设置已保存')
   } catch { /* toast handled by client */ } finally {
     savingAdvanced.value = false
   }
@@ -406,21 +395,19 @@ async function clear(): Promise<void> {
             </RouterLink>
           </div>
 
-          <!-- 默认折叠：高级网络与免费模型限额设置 -->
-          <div class="adv-box">
+          <!-- 默认折叠：高级网络与每日预算上限设置 -->
+          <div class="adv-box" data-testid="system-advanced-box">
             <button
               type="button"
               class="adv-toggle"
+              data-testid="btn-toggle-advanced"
               :aria-expanded="advancedExpanded"
               @click="advancedExpanded = !advancedExpanded"
             >
               <Icon :name="advancedExpanded ? 'chevronDown' : 'chevronRight'" :size="14" />
-              <b>高级网络与免费模型限额设置</b>
-              <span class="badge" :class="autoBatchPolicy === 'free_only' ? 'green' : 'amber'">
-                {{ autoBatchPolicy === 'free_only' ? '免费白名单守护（不扣费）' : '按日预算上限放行' }}
-              </span>
+              <b>高级网络与每日预算上限设置</b>
               <span class="spacer" />
-              <span class="adv-hint">{{ advancedExpanded ? '收起' : '展开代理、免费模型白名单与每日限额' }}</span>
+              <span class="adv-hint">{{ advancedExpanded ? '收起' : '展开代理设置与每日预算上限' }}</span>
             </button>
 
             <div v-if="advancedExpanded && settings" class="adv-body">
@@ -491,59 +478,27 @@ async function clear(): Promise<void> {
                 <section class="adv-card">
                   <div class="adv-card-head">
                     <Icon name="shield" :size="14" />
-                    <h4>免费模型守护与每日限额</h4>
-                  </div>
-
-                  <div class="policy-radios" role="radiogroup" aria-label="批量 AI 费用策略">
-                    <button
-                      type="button"
-                      role="radio"
-                      class="policy-btn"
-                      :class="{ on: autoBatchPolicy === 'free_only' }"
-                      :aria-checked="autoBatchPolicy === 'free_only'"
-                      @click="autoBatchPolicy = 'free_only'"
-                    >
-                      <div class="pb-top">
-                        <b>仅限免费白名单模型（free_only）</b>
-                        <span class="badge green">推荐 · 严禁自动扣费</span>
-                      </div>
-                      <span>仅放行离线规则、Ollama、免费池或免费 CLI，严禁后台自动调用付费 API。</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      role="radio"
-                      class="policy-btn"
-                      :class="{ on: autoBatchPolicy === 'budget_capped' }"
-                      :aria-checked="autoBatchPolicy === 'budget_capped'"
-                      @click="autoBatchPolicy = 'budget_capped'"
-                    >
-                      <div class="pb-top">
-                        <b>按日预算上限放行（budget_capped）</b>
-                        <span class="badge amber">受日上限约束</span>
-                      </div>
-                      <span>允许在下方每日条数与 Token 上限内调用已配置模型补全中文简介。</span>
-                    </button>
+                    <h4>每日链接补全预算上限</h4>
                   </div>
 
                   <div class="grid-2">
                     <label class="field">
-                      <span class="lbl">每日 AI 增强上限（条）</span>
+                      <span class="lbl">每日链接补全条数上限</span>
                       <input v-model.number="maxAiItemsPerDay" class="input num" type="number" min="0" max="5000" />
-                      <span class="help"><code>max_ai_items_per_day</code>（默认 25）</span>
+                      <span class="help"><code>max_ai_items_per_day</code>（默认 25，0 表示不限）</span>
                     </label>
                     <label class="field">
                       <span class="lbl">每日 Token 上限</span>
                       <input v-model.number="maxTokensPerDay" class="input num" type="number" min="0" max="50000000" step="1000" />
-                      <span class="help"><code>max_tokens_per_day</code>（默认 60000）</span>
+                      <span class="help"><code>max_tokens_per_day</code>（默认 60000，0 表示不限）</span>
                     </label>
                   </div>
 
-                  <div class="allowlist-box">
-                    <span class="help">免费白名单模型（<code>free_model_allowlist</code>）：</span>
-                    <div class="al-chips">
-                      <span v-for="m in freeAllowlist" :key="m" class="chip num">{{ m }}</span>
-                    </div>
+                  <div class="policy-note" data-testid="strict-policy-note">
+                    <Icon name="info" :size="13" />
+                    <span>
+                      全站严格按 <RouterLink to="/agents">智能体页</RouterLink> 所选模型执行，不锁死付费也不私自换模。
+                    </span>
                   </div>
                 </section>
               </div>
@@ -699,30 +654,20 @@ async function clear(): Promise<void> {
 .lbl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .secret-row { display: flex; gap: 6px; }
 
-.policy-radios { display: flex; flex-direction: column; gap: 8px; }
-.policy-btn {
+.policy-note {
   display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 10px 12px;
-  text-align: left;
-  border: 1px solid var(--line);
+  align-items: flex-start;
+  gap: 7px;
+  padding: 9px 11px;
+  border: 1px solid rgba(34, 228, 255, 0.24);
   border-radius: 3px;
-  background: rgba(3, 8, 20, 0.55);
-  transition: border-color var(--t-fast), background var(--t-fast);
+  background: rgba(34, 228, 255, 0.05);
+  font-size: 12.5px;
+  color: var(--text-1);
+  line-height: 1.55;
 }
-.policy-btn:hover { border-color: rgba(80, 220, 255, 0.35); }
-.policy-btn.on {
-  border-color: var(--cyan);
-  background: rgba(34, 228, 255, 0.08);
-  box-shadow: inset 0 0 0 1px rgba(34, 228, 255, 0.16);
-}
-.pb-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.pb-top b { font-size: 13px; color: var(--text-0); }
-.policy-btn > span { font-size: 12px; color: var(--text-1); line-height: 1.55; }
-
-.allowlist-box { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
-.al-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.policy-note :deep(svg) { color: var(--cyan); flex: none; margin-top: 2px; }
+.policy-note a { color: var(--cyan); font-weight: 600; }
 .spacer { flex: 1; }
 
 @media (max-width: 980px) {
