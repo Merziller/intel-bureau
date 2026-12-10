@@ -12,6 +12,8 @@ import HudPanel from '@/components/hud/HudPanel.vue'
 import HudSwitch from '@/components/ui/HudSwitch.vue'
 import ChannelEditor from '@/components/channels/ChannelEditor.vue'
 import MobileDeliveryPanel from '@/components/channels/MobileDeliveryPanel.vue'
+import InlineGuideCard from '@/components/guide/InlineGuideCard.vue'
+import { getChannelGuideTopic } from '@/data/guideContent'
 import Icon from '@/components/Icon.vue'
 import { confirm } from '@/components/ui/confirm'
 
@@ -22,6 +24,8 @@ const confidentialCount = ref(0)
 const editorOpen = ref(false)
 const editing = ref<ChannelDTO | null>(null)
 const testing = ref<string | null>(null)
+const showMatrixGuide = ref(false)
+const channelMatrixTopic = getChannelGuideTopic('matrix')
 
 async function load(): Promise<void> {
   const [k, c, s, nda] = await Promise.allSettled([
@@ -79,8 +83,12 @@ function edit(c: ChannelDTO | null): void { editing.value = c; editorOpen.value 
     <div class="page-intro">
       <span>每个通道独立投递，单个通道失败不影响其它通道。本地归档始终可用，作为兜底。</span>
       <span class="spacer" />
+      <button v-if="channelMatrixTopic" type="button" class="btn ghost" @click="showMatrixGuide = !showMatrixGuide">
+        <Icon name="book" />{{ showMatrixGuide ? '收起通道教程' : '10 通道选型教程' }}
+      </button>
       <button class="btn primary" @click="edit(null)"><Icon name="plus" />新增通道</button>
     </div>
+    <InlineGuideCard v-if="showMatrixGuide && channelMatrixTopic" :topic="channelMatrixTopic" accent="var(--amber)" :default-open="true" />
     <MobileDeliveryPanel
       v-if="settings"
       :settings="settings"

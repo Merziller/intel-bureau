@@ -970,3 +970,52 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     ],
   },
 ]
+
+const SOURCE_TOPIC_ID_BY_PLATFORM: Record<string, string> = {
+  wechat: 'src-wechat',
+  feishu: 'src-feishu',
+  qq: 'src-qq',
+  wecom: 'src-wecom',
+  dingtalk: 'src-dingtalk',
+}
+
+/** 根据情报源平台返回对应的单页内嵌教程（与 /guide 共用同一份数据源，杜绝重复维护） */
+export function getSourceGuideTopic(platform: string): GuideTopic | null {
+  const targetId = SOURCE_TOPIC_ID_BY_PLATFORM[platform]
+  if (!targetId) return null
+  const sec = GUIDE_SECTIONS.find((s) => s.id === 'sources')
+  return sec?.topics.find((t) => t.id === targetId) ?? null
+}
+
+/** 按推送通道 kind 精确提取对应的字段填法与密钥查法，用于通道弹窗左右对照填写 */
+export function getChannelGuideTopic(kind: string): GuideTopic | null {
+  const sec = GUIDE_SECTIONS.find((s) => s.id === 'channels')
+  if (!sec) return null
+  if (kind === 'matrix') {
+    return sec.topics.find((t) => t.id === 'ch-matrix') ?? null
+  }
+  const needle = `(${kind})`
+  for (const topic of sec.topics) {
+    const tables = [...(topic.table ? [topic.table] : []), ...(topic.tables ?? [])]
+    const matched = tables.find((tb) => tb.title?.includes(needle))
+    if (matched) {
+      const callouts = [...(topic.callout ? [topic.callout] : []), ...(topic.callouts ?? [])]
+      const cleanLabel = (matched.title ?? topic.title)
+        .replace(/^\d+\)\s*/, '')
+        .split(/\s*[—–-]\s*/)[0]
+        .replace(/\s*\([a-z0-9_]+\)\s*$/i, '')
+        .trim()
+      return {
+        id: `inline-ch-${kind}`,
+        title: matched.title ?? topic.title,
+        shortLabel: cleanLabel || topic.shortLabel,
+        icon: topic.icon,
+        badge: '字段与密钥查法',
+        summary: topic.summary,
+        tables: [matched],
+        callouts: callouts.length ? callouts : undefined,
+      }
+    }
+  }
+  return sec.topics.find((t) => t.id === 'ch-matrix') ?? null
+}
