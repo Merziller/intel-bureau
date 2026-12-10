@@ -59,6 +59,15 @@ a:hover{text-decoration:underline}
 .art-body ul,.art-body ol{margin:4px 0 8px;padding-left:20px}
 .art-body blockquote{margin:8px 0;padding:6px 10px;border-left:3px solid var(--accent);background:var(--code-bg)}
 .art-img{display:block;max-width:100%;height:auto;border-radius:8px;border:1px solid var(--border);margin:8px 0}
+.art-fig{margin:10px 0;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--bg2)}
+.art-fig figcaption{margin-top:6px;font-size:12px;color:var(--muted)}
+.vid-card{margin:10px 0;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg2)}
+.vid-meta{font-size:12px;color:var(--muted);margin-bottom:6px}
+.art-nav{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0;margin:6px 0;border-top:1px dashed var(--border);border-bottom:1px dashed var(--border);font-size:12.5px}
+.toc-list,.pool-list{margin:6px 0;padding-left:18px;font-size:13.5px}
+.toc-list li,.pool-list li{margin:4px 0}
+.badge.warn{border-color:#d97706;color:#b45309}
+.badge.ok{border-color:var(--ok);color:var(--ok)}
 .img-fallback{padding:8px 10px;margin:6px 0;border:1px dashed var(--border);border-radius:6px;font-size:13px;color:var(--muted)}
 .empty-hint{display:none;text-align:center;padding:24px;color:var(--muted);font-size:14px}
 footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);text-align:center}
@@ -215,9 +224,23 @@ def _encode_image_webp(path: Path, *, max_dim: int = 720, quality: int = 72) -> 
 
 def _safe_asset_path(base_dir: Path, rel: str) -> Path | None:
     try:
-        p = Path(rel)
-        target = (p if p.is_absolute() else base_dir / p).resolve()
-        if target.parent == base_dir or base_dir in target.parents:
+        from urllib.parse import unquote
+
+        raw = str(rel or "").strip()
+        if not raw:
+            return None
+        # 剥离 ?token=... 与 #fragment；兼容后端 /api/reports/{id}/assets/{name} 同源路径
+        clean = raw.split("#", 1)[0].split("?", 1)[0].strip()
+        if "/assets/" in clean:
+            fname = unquote(clean.rsplit("/assets/", 1)[1]).strip()
+            if not fname or "/" in fname or "\\" in fname or fname in (".", "..") or ".." in fname:
+                return None
+            p = Path(fname)
+        else:
+            p = Path(clean)
+        base_resolved = base_dir.resolve()
+        target = (p if p.is_absolute() else base_resolved / p).resolve()
+        if target.parent == base_resolved or base_resolved in target.parents:
             if target.suffix.lower() in _IMG_EXT and target.is_file():
                 return target
     except OSError:
@@ -247,18 +270,28 @@ def _build_html_doc(
 
     body_parts: list[str] = []
 
-    # 1. 一句话 & 风向
-    if sec["summary_line"] or sec["trends"]:
-        trend_lis = "".join(f"<li>{e(t)}</li>" for t in sec["trends"])
+    # 1. 一句话 & 风向 & 编号专题直达目录（总览四件套）
+    shown_arts = sec["articles"][:article_limit]
+    if sec["summary_line"] or sec["trends"] or shown_arts:
+        trend_lis = "".join(f"<li>{e(t)}</li>" for t in sec["trends"][:4])
         sum_p = f'<p class="card-title">一句话：{e(sec["summary_line"])}</p>' if sec["summary_line"] else ""
         tr_ol = f"<ol>{trend_lis}</ol>" if trend_lis else ""
+        toc_html = ""
+        if shown_arts:
+            toc_lis = "".join(
+                f'<li><a href="#art-{a["seq"]:02d}">{a["seq"]:02d}. {e(a["title"])}</a>'
+                + (' <span class="badge">备忘录</span>' if a.get("is_memo") else "")
+                + '</li>'
+                for a in shown_arts
+            )
+            toc_html = f'<div id="toc-articles"><p class="meta"><strong>编号专题直达目录（{len(shown_arts)} 篇）</strong></p><ul class="toc-list">{toc_lis}</ul></div>'
         body_parts.append(
-            '<details class="sec" open><summary>🧭 今日风向与总览</summary>'
+            '<details class="sec" open><summary>今日风向与专题直达目录</summary>'
             f'<div class="card-item" data-cat="trends" data-search="{e(sec["summary_line"] + " " + " ".join(sec["trends"]))}">'
-            f'{sum_p}{tr_ol}</div></details>'
+            f'{sum_p}{tr_ol}{toc_html}</div></details>'
         )
 
-    # 2. 网盘资源（带独立复制框 + 双重复制按钮）
+    # 2. 网盘资源（带独立复制框 + 双重复制按钮 + 变现清洗状态标）
     if sec["netdisk"]:
         nd_cards: list[str] = []
         for idx, item in enumerate(sec["netdisk"], 1):
@@ -266,25 +299,41 @@ def _build_html_doc(
                 x for x in (item["provider"], item["title"], item.get("group_name"), item.get("note"), item.get("code")) if x
             )
             code_badge = f'<span class="badge">提取码 {e(item["code"])}</span>' if item.get("code") else ""
+            m_lbl = str(item.get("monetize_label") or "待洗内阅线索")
+            m_cls = "ok" if item.get("monetize_status") in ("ready", "monetize_ready") else "warn"
+            m_badge = f'<span class="badge {m_cls}">{e(m_lbl)}</span>'
             src = f'<p class="meta">来源：{e(item["group_name"])}</p>' if item.get("group_name") else ""
             nd_cards.append(
                 f'<div class="card-item" data-cat="netdisk" data-search="{e(search_txt)}">'
-                f'<div class="card-title">{idx}. [{e(item["provider"])}] {e(item["title"])}{code_badge}</div>'
+                f'<div class="card-title">{idx}. [{e(item["provider"])}] {e(item["title"])}{code_badge}{m_badge}</div>'
                 f'{src}'
                 f'<pre class="copy-box">{e(item["copy_text"])}</pre>'
                 f'<button type="button" class="btn-copy" data-copy="{e(item["copy_text"])}">一键复制链接与提取码</button>'
                 '</div>'
             )
         body_parts.append(
-            f'<details class="sec" open><summary>💾 热门网盘直存（{len(sec["netdisk"])}）</summary>{"".join(nd_cards)}</details>'
+            f'<details class="sec" open><summary>热门网盘直存（{len(sec["netdisk"])}）</summary>{"".join(nd_cards)}</details>'
         )
 
-    # 3. 精选 GitHub 与外链
+    # 3. 精选 GitHub 与外链（四大资源池无宽表 ul/li 管道符）
     if sec["links"]:
         lk_cards: list[str] = []
         for idx, item in enumerate(sec["links"], 1):
             badge = f"★ {item['stars']}" if item.get("stars") else item["kind_label"]
-            note_p = f'<p class="meta">{e(item["note"])}</p>' if item.get("note") else ""
+            meta_obj = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+            parts_meta: list[str] = []
+            if item.get("kind") == "github" and item.get("stars"):
+                parts_meta.append(f"★ {item['stars']}")
+            if item.get("kind") == "x":
+                if meta_obj.get("likes") is not None:
+                    parts_meta.append(f"赞 {meta_obj['likes']}")
+                if meta_obj.get("retweets") is not None:
+                    parts_meta.append(f"转 {meta_obj['retweets']}")
+            if item.get("kind") == "wechat_article" and meta_obj.get("words"):
+                parts_meta.append(f"{meta_obj['words']} 字")
+            if item.get("note"):
+                parts_meta.append(str(item["note"]))
+            note_p = f'<p class="meta">{e(" ｜ ".join(parts_meta))}</p>' if parts_meta else ""
             search_txt = " ".join(x for x in (item["kind_label"], item["title"], item.get("note"), item.get("group_name")) if x)
             lk_cards.append(
                 f'<div class="card-item" data-cat="links" data-search="{e(search_txt)}">'
@@ -292,43 +341,81 @@ def _build_html_doc(
                 f'<span class="badge">{e(badge)}</span></div>{note_p}</div>'
             )
         body_parts.append(
-            f'<details class="sec" open><summary>🔗 精选 GitHub 与外链（{len(sec["links"])}）</summary>{"".join(lk_cards)}</details>'
+            f'<details class="sec" open><summary>精选 GitHub 与外链（{len(sec["links"])}）</summary>{"".join(lk_cards)}</details>'
         )
 
-    # 4. 专题文章（原生 <details open> 无需 JS 也完整展开）
-    shown_arts = sec["articles"][:article_limit]
+    # 4. 专题文章（原生 <details open> 无需 JS 也完整展开，带顶底连读导航 + 视频关键帧卡）
     if shown_arts:
         art_cards: list[str] = []
-        for a in shown_arts:
+        for idx_a, a in enumerate(shown_arts):
+            prev_a = shown_arts[idx_a - 1] if idx_a > 0 else None
+            next_a = shown_arts[idx_a + 1] if idx_a + 1 < len(shown_arts) else None
+            nav_parts: list[str] = []
+            if prev_a:
+                nav_parts.append(f'<a href="#art-{prev_a["seq"]:02d}">← 上一篇 {prev_a["seq"]:02d}</a>')
+            else:
+                nav_parts.append('<span class="meta">已到首篇</span>')
+            nav_parts.append('<a href="#toc-articles">目录</a>')
+            if next_a:
+                nav_parts.append(f'<a href="#art-{next_a["seq"]:02d}">下一篇 {next_a["seq"]:02d} →</a>')
+            else:
+                nav_parts.append('<span class="meta">已到末篇</span>')
+            nav_html = f'<nav class="art-nav" aria-label="专题连读">{" ｜ ".join(nav_parts)}</nav>'
+
             src_line = " · ".join(a.get("sources") or [])
             search_txt = " ".join(x for x in (a["title"], a["hook"], a.get("category"), src_line) if x)
             img_html_parts: list[str] = []
             for img_rel in a.get("image_paths") or []:
                 if include_images and img_rel in encoded_imgs:
                     img_html_parts.append(
-                        f'<img class="art-img" src="{encoded_imgs[img_rel]}" alt="{e(Path(img_rel).name)}">'
+                        f'<figure class="art-fig"><img class="art-img" src="{encoded_imgs[img_rel]}" alt="{e(Path(img_rel).name)}">'
+                        f'<figcaption>{e(Path(img_rel).name)}</figcaption></figure>'
                     )
                 else:
                     img_html_parts.append(
-                        f'<div class="img-fallback">🖼 附图：{e(Path(img_rel).name)}（离线精简文字卡）</div>'
+                        f'<div class="img-fallback">附图：{e(Path(img_rel).name)}（离线精简文字卡）</div>'
                     )
+            vid_html_parts: list[str] = []
+            for v in a.get("videos") or []:
+                v_name = str(v.get("name") or "群视频")
+                v_poster = str(v.get("poster_url") or "")
+                v_meta_bits: list[str] = []
+                if float(v.get("duration_sec") or 0) > 0:
+                    v_meta_bits.append(f"{float(v['duration_sec']):.1f}s")
+                if int(v.get("width") or 0) > 0 and int(v.get("height") or 0) > 0:
+                    v_meta_bits.append(f"{int(v['width'])}×{int(v['height'])}")
+                if v.get("why"):
+                    v_meta_bits.append(str(v["why"]))
+                poster_img = ""
+                if include_images and v_poster and v_poster in encoded_imgs:
+                    poster_img = f'<img class="art-img" src="{encoded_imgs[v_poster]}" alt="{e(v_name)} 关键帧">'
+                vid_html_parts.append(
+                    f'<div class="vid-card"><div class="vid-meta">视频：{e(v_name)}'
+                    + (f'（{e(" · ".join(v_meta_bits))}）' if v_meta_bits else "")
+                    + '</div>'
+                    + poster_img
+                    + '<p class="meta">离线单页未内嵌大体积视频流，请在本机工作台点击展开原视频播放。</p></div>'
+                )
             body_html = _md_to_safe_html(a.get("body_md") or a["one_liner"], max_chars=article_body_chars)
             art_cards.append(
-                f'<div class="card-item" data-cat="articles" data-search="{e(search_txt)}">'
+                f'<div id="art-{a["seq"]:02d}" class="card-item" data-cat="articles" data-search="{e(search_txt)}">'
+                f'{nav_html}'
                 f'<div class="card-title">{a["seq"]:02d}. {e(a["title"])}'
                 + (f'<span class="badge">{e(a["category"])}</span>' if a.get("category") else "")
+                + ('<span class="badge">备忘录</span>' if a.get("is_memo") else "")
                 + '</div>'
                 + (f'<p class="meta">{e(src_line)}</p>' if src_line else "")
-                + f'<div class="art-body">{body_html}{"".join(img_html_parts)}</div></div>'
+                + f'<div class="art-body">{body_html}{"".join(img_html_parts)}{"".join(vid_html_parts)}</div>'
+                + f'{nav_html}</div>'
             )
         body_parts.append(
-            f'<details class="sec" open><summary>📌 专题实操拆解（{len(shown_arts)}）</summary>{"".join(art_cards)}</details>'
+            f'<details class="sec" open><summary>专题实操拆解（{len(shown_arts)}）</summary>{"".join(art_cards)}</details>'
         )
     elif sec.get("summary_md") or sec.get("full_md"):
         raw_md = (sec.get("full_md") or sec.get("summary_md") or "").strip()
         safe_body = _md_to_safe_html(raw_md, max_chars=article_body_chars)
         body_parts.append(
-            '<details class="sec" open><summary>📄 报告正文</summary>'
+            '<details class="sec" open><summary>报告正文</summary>'
             f'<div class="card-item" data-cat="articles" data-search="{e(sec["title"])}">'
             f'<div class="art-body">{safe_body}</div></div></details>'
         )
@@ -378,7 +465,7 @@ def render_mobile_html(report: Any, *, max_size_kb: int = 1536) -> str:
             '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>涉密内参已隔离</title><style>{_CSS}</style></head>'
-            '<body><div class="wrap"><div class="hdr"><h1>🔒 涉密签约群内参已隔离</h1>'
+            '<body><div class="wrap"><div class="hdr"><h1>涉密签约群内参已隔离</h1>'
             '<p class="meta">涉密内参严禁导出为离线手机文件，请在本机工作台使用独立涉密密钥查阅。</p>'
             '</div></div></body></html>'
         )
@@ -401,6 +488,10 @@ def render_mobile_html(report: Any, *, max_size_kb: int = 1536) -> str:
             for rel in a.get("image_paths") or []:
                 if rel and rel not in candidate_rels:
                     candidate_rels.append(rel)
+            for v in a.get("videos") or []:
+                p_rel = str(v.get("poster_url") or "")
+                if p_rel and p_rel not in candidate_rels:
+                    candidate_rels.append(p_rel)
         for rel in candidate_rels[:12]:
             p = _safe_asset_path(assets_dir, rel)
             if p is None:

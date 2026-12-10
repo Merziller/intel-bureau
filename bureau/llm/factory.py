@@ -453,7 +453,7 @@ def provider_schemas() -> list[dict[str, Any]]:
         {"key": "codex_cli", "label": CodexCliProvider.label, "config_schema": [
             f(key="command", label="codex 命令", default="codex", help="保留默认名称可自动探测系统 PATH（含注册表最新 PATH）与独立安装目录，或点下方「自动探测」填入"),
             f(key="model", label="模型", placeholder="留空用 CLI 默认模型"),
-            f(key="timeout_sec", label="超时（秒）", type="number", default=180),
+            f(key="timeout_sec", label="超时（秒）", type="number", default=600),
             f(key="concurrency", label="并发上限", type="number", default=2)]},
         {"key": "claude_code", "label": ClaudeCodeProvider.label, "config_schema": [
             f(key="command", label="claude 命令", default="claude", help="保留默认名称可自动探测系统 PATH（含注册表最新 PATH）与 npm 等目录，或点下方「自动探测」填入"),

@@ -15,7 +15,9 @@ const emit = defineEmits<{ open: [seq: number] }>()
       <div class="top">
         <span class="sq num">{{ pad2(a.seq) }}</span>
         <span class="cat">{{ categoryName(a.category) }}</span>
+        <span v-if="a.is_memo" class="memo">备忘录</span>
         <span v-if="a.images.length" class="img" :title="`${a.images.length} 张配图`">图 {{ a.images.length }}</span>
+        <span v-if="a.videos?.length" class="vid" :title="`${a.videos.length} 段视频`">视 {{ a.videos.length }}</span>
       </div>
       <h4 class="tt">{{ a.title }}</h4>
       <p class="hk">{{ a.hook }}</p>
@@ -41,6 +43,8 @@ const emit = defineEmits<{ open: [seq: number] }>()
 .sq { font-size: 20px; font-weight: 600; color: var(--cc); line-height: 1; }
 .cat { font-size: 12px; color: var(--cc); }
 .img { margin-left: auto; font-size: 11.5px; color: var(--text-2); border: 1px solid var(--line); padding: 0 6px; border-radius: 2px; }
+.vid { font-size: 11.5px; color: var(--cyan); border: 1px solid rgba(34, 228, 255, 0.35); padding: 0 6px; border-radius: 2px; }
+.memo { font-size: 11px; color: var(--cyan); border: 1px solid rgba(34, 228, 255, 0.4); padding: 0 6px; border-radius: 9px; }
 .tt { margin: 0; font-size: 16px; line-height: 1.5; color: var(--text-0); font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .hk { margin: 0; font-size: 13.5px; line-height: 1.65; color: var(--text-1); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .dual { display: flex; flex-wrap: wrap; gap: 6px; }

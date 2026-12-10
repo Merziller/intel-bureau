@@ -18,12 +18,12 @@ from bureau.pipeline.models import CleanMsg, RunContext, StageResult, StopPipeli
 
 DROP_LABELS = {"kind": "系统 / 撤回 / 红包 / 表情", "low_info": "低信息量", "short": "过短", "emoji": "纯表情",
                "dup_cross": "跨群重复", "dup_same": "同群重复", "self": "自己发的"}
-MEDIA_LABEL = {"image": "图片", "file": "文件"}
+MEDIA_LABEL = {"image": "图片", "file": "文件", "video": "视频"}
 _LEAD = re.compile(r"^\[(?:图片|文件|视频)\]\s*")
 
 
 def media_of(r: dict[str, Any]) -> dict[str, Any] | None:
-    """图片 / 文件消息 → 媒体候选；没有可取回信息时返回 None。"""
+    """图片 / 视频 / 文件消息 → 媒体候选；没有可取回信息时返回 None。"""
     kind = r.get("kind")
     if kind not in MEDIA_LABEL:
         return None
@@ -35,10 +35,19 @@ def media_of(r: dict[str, Any]) -> dict[str, Any] | None:
     if not (a.get("url") or extra or a.get("title")):
         return None
     name = str(a.get("title") or "").strip()
-    if kind == "file" and not name:
+    if kind in ("file", "video") and not name:
         name = _LEAD.sub("", (r.get("text") or "").strip()).strip()
-    key = extra.get("imageMd5") or extra.get("fileMd5") or extra.get("sha256") or a.get("url") or ""
-    return {"kind": kind, "name": name[:80], "attachment": a, "dedupe": f"media:{key}" if key else ""}
+    key = (
+        extra.get("imageMd5")
+        or extra.get("videoMd5")
+        or extra.get("fileMd5")
+        or extra.get("sha256")
+        or extra.get("file_key")
+        or extra.get("md5")
+        or a.get("url")
+        or ""
+    )
+    return {"kind": kind, "name": name[:80], "attachment": a, "dedupe": f"media:{kind}:{key}" if key else ""}
 
 
 def _caption(text: str, name: str) -> str:
@@ -172,7 +181,7 @@ def clean_rows(rows: list[dict[str, Any]], cfg: dict[str, Any], privacy: dict[st
         by_native[(m.group_key, m.native_id)] = m
         if m.media is not None:
             label = MEDIA_LABEL[m.media["kind"]]
-            ph = f"[{label}:{m.media['name']}#{m.ref}]" if m.media["kind"] == "file" and m.media["name"] else \
+            ph = f"[{label}:{m.media['name']}#{m.ref}]" if m.media["kind"] in ("file", "video") and m.media["name"] else \
                 f"[{label}#{m.ref}]"
             m.text = ph + (" " + m.text if m.text else "")
     for m in out:
@@ -202,7 +211,7 @@ async def run(rc: RunContext) -> StageResult:
     rc.log.info("SWEEPER", f"清洗 {info['raw']:,} → {info['clean']:,} 条（信噪比 {info['snr'] * 100:.1f}%）；剔除：{detail or '无'}",
                 "clean")
     if info["media"]:
-        rc.log.info("SWEEPER", f"保留图片 / 文件候选 {info['media']} 条（正文用占位符，供提取时引用）", "clean")
+        rc.log.info("SWEEPER", f"保留图片 / 视频 / 文件候选 {info['media']} 条（正文用占位符，供提取时引用）", "clean")
     if info["masked"]:
         rc.log.info("SWEEPER", f"已脱敏 {info['masked']} 处（手机号、邮箱、证件号等）", "clean")
     if not rc.clean:

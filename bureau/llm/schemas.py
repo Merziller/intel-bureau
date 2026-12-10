@@ -280,9 +280,37 @@ class MediaNote(_M):
     note: str = ""
 
 
+class NarrativeSection(_M):
+    heading: str = Field(min_length=1)
+    paragraphs: list[str] = Field(default_factory=list)
+    bullets: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    quote_msgs: list[str] = Field(default_factory=list)
+    media_codes: list[str] = Field(default_factory=list)
+    media_captions: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("heading", mode="before")
+    @classmethod
+    def _heading(cls, v: Any) -> str:
+        return str(v or "").strip()[:48]
+
+    @field_validator("paragraphs", "bullets", "steps", "quote_msgs", "media_codes", mode="before")
+    @classmethod
+    def _slists(cls, v: Any) -> list[str]:
+        return _str_list(v, 12)
+
+    @field_validator("media_captions", mode="before")
+    @classmethod
+    def _mcaps(cls, v: Any) -> dict[str, str]:
+        if not isinstance(v, dict):
+            return {}
+        return {str(k).strip(): str(val).strip()[:120] for k, val in v.items() if str(k).strip() and str(val).strip()}
+
+
 class ArticleOut(_M):
     title: str = ""
     hook: str = ""
+    sections: list[NarrativeSection] = Field(default_factory=list)
     background: list[str] = Field(default_factory=list)
     quote_msgs: list[str] = Field(default_factory=list)
     practice: list[str] = Field(default_factory=list)
@@ -297,10 +325,101 @@ class ArticleOut(_M):
     def _lists(cls, v: Any) -> list[str]:
         return _str_list(v, 12)
 
+    @field_validator("sections", mode="before")
+    @classmethod
+    def _sections(cls, v: Any) -> list[dict[str, Any]]:
+        return [x for x in _dict_list(v, 6) if str(x.get("heading") or "").strip()]
+
     @field_validator("research", "media_notes", mode="before")
     @classmethod
     def _dl(cls, v: Any) -> list[dict[str, Any]]:
         return _dict_list(v, 10)
+
+
+class PlannerTrendOut(_M):
+    text: str = Field(min_length=2)
+    basis: str = ""
+    feature_indices: list[int] = Field(default_factory=list)
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def _text(cls, v: Any) -> str:
+        return str(v or "").strip()[:120]
+
+    @field_validator("basis", mode="before")
+    @classmethod
+    def _basis(cls, v: Any) -> str:
+        return str(v or "").strip()[:180]
+
+    @field_validator("feature_indices", mode="before")
+    @classmethod
+    def _fidx(cls, v: Any) -> list[int]:
+        out: list[int] = []
+        for x in (v if isinstance(v, list) else []):
+            try:
+                out.append(int(x))
+            except (TypeError, ValueError):
+                continue
+        return out[:6]
+
+
+class PlannerFeatureOut(_M):
+    title: str = Field(min_length=2)
+    category: str = ""
+    cids: list[str] = Field(default_factory=list)
+    outline: list[str] = Field(default_factory=list)
+    one_liner: str = ""
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _title(cls, v: Any) -> str:
+        return str(v or "").strip()[:40]
+
+    @field_validator("one_liner", mode="before")
+    @classmethod
+    def _one_liner(cls, v: Any) -> str:
+        return str(v or "").strip()[:80]
+
+    @field_validator("cids", mode="before")
+    @classmethod
+    def _cids(cls, v: Any) -> list[str]:
+        return _str_list(v, 40)
+
+    @field_validator("outline", mode="before")
+    @classmethod
+    def _outline(cls, v: Any) -> list[str]:
+        return _str_list(v, 4)
+
+
+class EditorialPlanOut(_M):
+    macro_trends: list[PlannerTrendOut] = Field(default_factory=list)
+    features: list[PlannerFeatureOut] = Field(default_factory=list)
+    memo_cids: list[str] = Field(default_factory=list)
+    drop_cids: list[str] = Field(default_factory=list)
+
+    @field_validator("macro_trends", mode="before")
+    @classmethod
+    def _trends(cls, v: Any) -> list[dict[str, Any]]:
+        return [x for x in _dict_list(v, 5) if str(x.get("text") or "").strip()]
+
+    @field_validator("features", mode="before")
+    @classmethod
+    def _feats(cls, v: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for x in _dict_list(v, 20):
+            if not str(x.get("title") or "").strip():
+                continue
+            if not x.get("cids") and x.get("cluster_ids"):
+                x = dict(x)
+                x["cids"] = x["cluster_ids"]
+            if x.get("cids"):
+                out.append(x)
+        return out
+
+    @field_validator("memo_cids", "drop_cids", mode="before")
+    @classmethod
+    def _cids_lists(cls, v: Any) -> list[str]:
+        return _str_list(v, 80)
 
 
 class GroupDigestOut(_M):
@@ -372,14 +491,35 @@ EXTRACT_V2_SCHEMA: dict[str, Any] = {
 ARTICLE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "title": _STR, "hook": _STR, "background": _STR_ARR, "quote_msgs": _STR_ARR, "practice": _STR_ARR,
+        "title": _STR, "hook": _STR,
+        "sections": {"type": "array", "items": {"type": "object", "properties": {
+            "heading": _STR, "paragraphs": _STR_ARR, "bullets": _STR_ARR, "steps": _STR_ARR,
+            "quote_msgs": _STR_ARR, "media_codes": _STR_ARR,
+            "media_captions": {"type": "object", "additionalProperties": _STR},
+        }, "required": ["heading"]}},
+        "background": _STR_ARR, "quote_msgs": _STR_ARR, "practice": _STR_ARR,
         "research": {"type": "array", "items": {"type": "object", "properties": {
             "text": _STR, "refs": {"type": "array", "items": {"type": "integer"}}, "conflict": _STR}, "required": ["text"]}},
         "scope": _STR, "cost": _STR, "risk_note": _STR,
         "media_notes": {"type": "array", "items": {"type": "object", "properties": {"name": _STR, "note": _STR},
                                                    "required": ["name"]}},
     },
-    "required": ["hook", "background", "practice"],
+    "required": ["hook"],
+}
+
+PLANNER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "macro_trends": {"type": "array", "items": {"type": "object", "properties": {
+            "text": _STR, "basis": _STR, "feature_indices": {"type": "array", "items": {"type": "integer"}},
+        }, "required": ["text"]}},
+        "features": {"type": "array", "items": {"type": "object", "properties": {
+            "title": _STR, "category": _STR, "cids": _STR_ARR, "outline": _STR_ARR, "one_liner": _STR,
+        }, "required": ["title", "cids"]}},
+        "memo_cids": _STR_ARR,
+        "drop_cids": _STR_ARR,
+    },
+    "required": ["features"],
 }
 
 DIGEST_SCHEMA: dict[str, Any] = {

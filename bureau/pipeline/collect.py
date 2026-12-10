@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import Counter
 from datetime import timedelta
 from typing import Any
@@ -13,6 +14,35 @@ from bureau.contracts import GroupInfo, PLATFORM_LABELS, Platform
 from bureau.core.platforms import create_collector as create_platform_collector
 from bureau.core.timeutil import ensure_aware, from_epoch, iso, parse_iso
 from bureau.pipeline.models import RunContext, StageResult, StopPipeline
+
+# 临时网络/服务端抖动特征：出现时严禁误判为永久退群
+_TRANSIENT_ERR_RE = re.compile(
+    r"(?:timeout|timed\s*out|rate\s*limit|too\s*many\s*requests|connection\s*(?:reset|refused|aborted|closed)|"
+    r"temporar(?:y|ily)|unavailable|bad\s*gateway|gateway\s*timeout|service\s*unavailable|"
+    r"\b(?:429|500|502|503|504)\b|超时|连不上|网络错误|连接失败|限流|频控|稍后重试|令牌过期|token\s*expired|unauthorized|\b401\b)",
+    re.I,
+)
+# 永久退群 / 群已解散 / 无群成员权限错误特征（严禁裸匹配 403/404，防止误伤 "404 bytes read" 等非状态码文本）
+_PERMANENT_ERR_RE = re.compile(
+    r"(?:chat_not_found|not_in_chat|not\s+in\s+chat|bot\s+is\s+not\s+in|user\s+is\s+not\s+in|"
+    r"chat[_\s-]*dissolved|group[_\s-]*dissolved|no\s+permission|permission\s+denied|forbidden|"
+    r"access\s+denied|member\s+not\s+found|invalid\s+chat[_\s-]*id|"
+    r"code[\s=:]*(?:230002|230013|230027|230006)\b|"
+    r"(?:http(?:s)?(?:\s+status)?[\s/:=]+|status(?:[_\s-]*code)?[\s=:]+)(?:403|404)\b|"
+    r"\b(?:403\s+forbidden|404\s+not\s+found)\b|"
+    r"不在群|已退群|已解散|群不存在|找不到该群|无权访问|无权限|非群成员|机器人不在群)",
+    re.I,
+)
+
+
+def is_permanent_group_error(exc_or_msg: Any) -> bool:
+    """区分临时网络抖动与永久退群/无权限错误（chat_not_found / not_in_chat / 403 / 404）。"""
+    text = str(exc_or_msg or "").strip()
+    if not text:
+        return False
+    if _TRANSIENT_ERR_RE.search(text):
+        return False
+    return bool(_PERMANENT_ERR_RE.search(text))
 
 
 def _info(g: dict[str, Any]) -> GroupInfo:
@@ -48,7 +78,8 @@ async def _fetch_group(rc: RunContext, collector: Any, g: dict[str, Any], sem: a
                 last_native_id=last_msg.native_id if last_msg else None,
                 collector_cursor=res.next_cursor,
             )
-    store.touch_group_collected(g["key"], store.now_iso())
+    if not rc.dry_run:
+        store.touch_group_collected(g["key"], store.now_iso())
     is_conf = bool(int(g.get("confidential") or 0))
     if not res.complete or res.warnings:
         rc.log.warn("SCOUT", f"群「{g['name']}」只拿到部分消息：{'；'.join(res.warnings) or '达到上限'}", "collect",
@@ -58,27 +89,80 @@ async def _fetch_group(rc: RunContext, collector: Any, g: dict[str, Any], sem: a
 
 async def _collect_platform(rc: RunContext, platform: str, groups: list[dict[str, Any]], collector: Any) -> dict[str, Any]:
     sem = asyncio.Semaphore(max(1, min(2, int(rc.cfg("sources.collect.concurrency_per_platform", 2)))))
+    perm_threshold = max(1, int(rc.cfg("sources.collect.stale_archive_failures", 2) or 2))
     out: dict[str, Any] = {
         "platform": platform, "inserted": 0, "failed": 0, "total": len(groups),
-        "pub_failed": 0, "conf_failed": 0,
+        "pub_failed": 0, "conf_failed": 0, "stale_archived": [],
     }
+
+    perm_candidates: list[tuple[dict[str, Any], Exception]] = []
+
+    def _record_failed(g: dict[str, Any]) -> None:
+        is_conf = bool(int(g.get("confidential") or 0))
+        out["failed"] += 1
+        if is_conf:
+            out["conf_failed"] += 1
+        else:
+            out["pub_failed"] += 1
+        rc.failed_groups.append(g["key"])
 
     async def one(g: dict[str, Any]) -> None:
         is_conf = bool(int(g.get("confidential") or 0))
         try:
             out["inserted"] += await _fetch_group(rc, collector, g, sem)
+            if not rc.demo and not rc.dry_run:
+                rc.app.store.reset_group_permanent_failure(g["key"])
             rc.log.info("SCOUT", f"已采集群「{g['name']}」", "collect", confidential=is_conf)
         except Exception as exc:                                     # noqa: BLE001  单群失败不中断
-            out["failed"] += 1
-            if is_conf:
-                out["conf_failed"] += 1
-            else:
-                out["pub_failed"] += 1
-            rc.failed_groups.append(g["key"])
+            if not rc.demo and not rc.dry_run and is_permanent_group_error(exc):
+                perm_candidates.append((g, exc))
+                return
             rc.log.warn("SCOUT", f"群「{g['name']}」采集失败：{exc}", "collect", confidential=is_conf)
+            _record_failed(g)
 
     try:
         await asyncio.gather(*(one(g) for g in groups))
+        if perm_candidates:
+            # 同平台单轮大面积报错（>=3 群，或 >=3 群场景占比 >=50%，或 2 群全挂）视为适配器/鉴权故障，禁止批量误踢群
+            is_adapter_outage = (
+                len(perm_candidates) >= 3
+                or (len(groups) >= 3 and len(perm_candidates) / len(groups) >= 0.5)
+                or (len(groups) >= 2 and len(perm_candidates) == len(groups))
+            )
+            if is_adapter_outage:
+                all_conf = all(int(g.get("confidential") or 0) for g, _ in perm_candidates)
+                warn_msg = (
+                    f"平台 {_platform_label(platform)} 本轮有 {len(perm_candidates)}/{len(groups)} 个群同时报权限/找不到错误，"
+                    "疑似适配器或令牌故障，已跳过自动退群归档保护"
+                )
+                rc.log.warn("SCOUT", warn_msg, "collect", confidential=all_conf)
+                if not all_conf:
+                    rc.collect_notices.append(warn_msg)
+                for g, exc in perm_candidates:
+                    is_conf = bool(int(g.get("confidential") or 0))
+                    rc.log.warn("SCOUT", f"群「{g['name']}」采集失败（适配器故障保护，不累计退群）：{exc}", "collect", confidential=is_conf)
+                    _record_failed(g)
+            else:
+                for g, exc in perm_candidates:
+                    is_conf = bool(int(g.get("confidential") or 0))
+                    res = rc.app.store.record_group_permanent_failure(g["key"], str(exc), threshold=perm_threshold)
+                    if res.get("archived"):
+                        out["stale_archived"].append(g["key"])
+                        note = (
+                            f"群「{g['name']}」连续 {res['count']} 次永久失效（已退群/无权限：{exc}），"
+                            "已自动标为 stale_archived 并移出每日活跃采集"
+                        )
+                        rc.log.warn("SCOUT", note, "collect", confidential=is_conf)
+                        if not is_conf:
+                            rc.collect_notices.append(note)
+                        continue
+                    rc.log.warn(
+                        "SCOUT",
+                        f"群「{g['name']}」疑似永久失效（第 {res['count']}/{perm_threshold} 次，下次仍失败将自动归档）：{exc}",
+                        "collect",
+                        confidential=is_conf,
+                    )
+                    _record_failed(g)
         notice = getattr(collector, "fallback_notice", None)
         if notice:
             out["notice"] = str(notice)
@@ -169,8 +253,12 @@ async def run(rc: RunContext) -> StageResult:
             conf_per_platform[m["platform"]] += 1
         else:
             pub_per_platform[m["platform"]] += 1
+    stale_archived_all = [k for r in plat_res.values() for k in (r.get("stale_archived") or [])]
+    if stale_archived_all:
+        rc.v2["stale_archived_groups"] = stale_archived_all
     metrics: dict[str, Any] = {"groups": len(groups), "messages": len(rc.raw), "inserted": inserted,
-                               "failed_groups": len(rc.failed_groups)}
+                               "failed_groups": len(rc.failed_groups),
+                               "stale_archived": len(stale_archived_all)}
     for p, n in per_platform.items():
         metrics[f"msgs_{p}"] = n
     if unavailable:
@@ -232,3 +320,78 @@ async def run(rc: RunContext) -> StageResult:
     if not rc.raw:
         raise StopPipeline("窗口内没有消息")
     return StageResult(metrics=metrics, message=f"{len(groups)} 个群 · {len(rc.raw):,} 条")
+
+
+async def prune_stale_whitelisted_groups(
+    app: Any,
+    *,
+    platform: str | None = None,
+    probe: bool = False,
+    name_suffix: str | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """可复用工具函数：扫描并清理白名单内已永久失效的旧群（标 stale_archived 移出活跃采集，保留全部历史消息）。
+
+    - probe=True：调用对应平台采集器 list_groups() 比对当前真实可访问群集合，不在其中的白名单群判定为已退群/失效；
+      若平台不支持 list_groups 或仅需清理已累计永久失败/指定后缀失效群，也兼容处理；
+    - name_suffix：可选过滤后缀（仅处理名称以该后缀结尾且不可访问/已失效的群）；
+    - dry_run=True：仅审计返回清单，不修改数据库。
+    """
+    plats = [platform] if platform else None
+    groups = app.store.whitelisted_groups(platforms=plats, is_demo=False, include_stale=True)
+    candidates: list[dict[str, Any]] = []
+    probe_errors: dict[str, str] = {}
+    live_native_by_plat: dict[str, set[str]] = {}
+
+    if probe:
+        by_p: dict[str, list[dict[str, Any]]] = {}
+        for g in groups:
+            by_p.setdefault(g["platform"], []).append(g)
+        for p in by_p:
+            try:
+                collector = create_platform_collector(app, p)
+                try:
+                    live_gs = await asyncio.wait_for(collector.list_groups(), 60.0)
+                    if not live_gs:
+                        probe_errors[p] = "list_groups 返回空列表（疑似平台鉴权失效或异常，已跳过该平台退群清理）"
+                    else:
+                        live_native_by_plat[p] = {gi.native_id for gi in live_gs}
+                finally:
+                    await collector.aclose()
+            except Exception as exc:  # noqa: BLE001
+                probe_errors[p] = str(exc)
+
+    for g in groups:
+        gname = str(g.get("name") or "")
+        if name_suffix and not gname.endswith(name_suffix):
+            continue
+        reason = ""
+        if g.get("stale_archived"):
+            reason = str((g.get("extra") or {}).get("stale_reason") or "already_stale_archived")
+        elif int(g.get("permanent_fail_count") or 0) >= 2:
+            reason = str((g.get("extra") or {}).get("last_perm_error") or "permanent_failures>=2")
+        elif probe and g["platform"] in live_native_by_plat and g["native_id"] not in live_native_by_plat[g["platform"]]:
+            reason = "not_in_live_chat_list"
+        if reason:
+            candidates.append({
+                "key": g["key"],
+                "platform": g["platform"],
+                "native_id": g["native_id"],
+                "name": gname,
+                "reason": reason,
+            })
+
+    archived = 0
+    if not dry_run and candidates:
+        archived = app.store.archive_stale_groups(
+            [c["key"] for c in candidates],
+            reason="prune_stale_whitelisted_groups",
+        )
+    return {
+        "dry_run": bool(dry_run),
+        "checked": len(groups),
+        "matched": len(candidates),
+        "archived": archived,
+        "candidates": candidates,
+        "probe_errors": probe_errors,
+    }

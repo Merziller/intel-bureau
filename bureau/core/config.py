@@ -86,7 +86,19 @@ _SECRETS_HEADER = "# 情报局工作台密钥。不要提交到版本库，不�
 
 
 def _normalize_runtime_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    """向后兼容清理/归一化运行时设置（旧版 auto_batch_policy / free_model_allowlist 残留字段优雅忽略不报错）。"""
+    """向后兼容清理/归一化运行时设置（预算分桶比例归一化、CLI 超时兜底等）。"""
+    pipe = settings.get("pipeline")
+    if isinstance(pipe, dict):
+        ratios = pipe.get("stage_budget_ratios")
+        if not isinstance(ratios, dict):
+            pipe["stage_budget_ratios"] = {"extract": 0.55, "planner": 0.10, "compose": 0.35}
+        else:
+            for k, dv in (("extract", 0.55), ("planner", 0.10), ("compose", 0.35)):
+                try:
+                    val = float(ratios.get(k, dv))
+                    ratios[k] = val if 0.0 < val <= 1.0 else dv
+                except (TypeError, ValueError):
+                    ratios[k] = dv
     return settings
 
 

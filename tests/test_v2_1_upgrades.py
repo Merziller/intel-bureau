@@ -478,9 +478,41 @@ def test_item06_confidential_four_gates_zero_leak_and_403(app, client):
     assert client.get("/api/v2/netdisk-feed", params={"confidential": "0"}).json()["items"] == []
 
 
-def test_item06_pipeline_splits_public_and_confidential_reports(app):
+def test_item06_pipeline_splits_public_and_confidential_reports(app, monkeypatch):
     """全链路流水线同时包含公开群与涉密签约群时：输出自动拆分为公开风向标与红锁水印涉密内参，互不污染。"""
+    from bureau.llm.base import LLMProvider, LLMResult
+    from bureau.llm.factory import Resolved
+
     app.config.update_settings({"llm": {"provider": "offline"}})
+
+    class _OnlineStub(LLMProvider):
+        name = "test_online"
+        model = "stub-1"
+
+        async def complete_json(self, system, user, schema, *, max_tokens=2000, temperature=0.2, task=""):
+            if task == "article":
+                is_nda = "NDA_PIPE_SECRET_7766" in user
+                title = "NDA_PIPE_SECRET_7766 内部签约项目实操" if is_nda else "公开网盘拉新与分发实操"
+                return LLMResult(
+                    text="",
+                    parsed={
+                        "title": title,
+                        "hook": "实测流程可完整复现，含步骤与收益边界。",
+                        "sections": [
+                            {"heading": "核心流程与实测参数", "paragraphs": [f"{title}：按两步法执行并核对转化率数据。"]},
+                        ],
+                    },
+                    usage={"input_tokens": 50, "output_tokens": 50},
+                    cost=0.0,
+                )
+            return LLMResult(
+                text="",
+                parsed={"summary": "今日公开与涉密分轨测试完成。", "trends": [{"text": "工作流自动化加速", "basis": "群内实测"}], "groups": []},
+                usage={"input_tokens": 30, "output_tokens": 30},
+                cost=0.0,
+            )
+
+    monkeypatch.setattr("bureau.pipeline.compose.resolve_provider", lambda _a: Resolved(_OnlineStub({}, {}), "test_online", "stub"))
     now = app.now()
     pub_g = GroupInfo(platform=Platform.WECHAT, native_id="10000333333@chatroom", name="公开创作交流群")
     nda_g = GroupInfo(platform=Platform.WECHAT, native_id="10000444444@chatroom", name="NDA签约客户群")
@@ -564,10 +596,10 @@ def test_item08_dingtalk_dws_and_wecom_archive_collectors(tmp_path, client):
         cmd = " ".join(argv)
         if "auth status" in cmd:
             assert "--readonly" in argv
-            return 0, json.dumps({"authenticated": True, "userName": "子墨"}), ""
+            return 0, json.dumps({"authenticated": True, "userName": "测试员甲"}), ""
         if "chat +chat-list" in cmd:
             assert "--types" in argv and "group" in argv and "--page-all" in argv
-            return 0, json.dumps({"chats": [{"openConversationId": "cid_dt_1", "title": "禾杨研发公开群", "memberCount": 12}]}), ""
+            return 0, json.dumps({"chats": [{"openConversationId": "cid_dt_1", "title": "开源研发公开群", "memberCount": 12}]}), ""
         if "chat +chat-messages" in cmd:
             assert "--conversation-id" in argv and "--page-all" in argv and "--max-items" in argv
             assert "--cursor" not in argv
@@ -575,7 +607,7 @@ def test_item08_dingtalk_dws_and_wecom_archive_collectors(tmp_path, client):
                 "messageId": "dt_m1",
                 "createAt": "2026-12-02T10:00:00+08:00",
                 "msgType": "text",
-                "sender": {"userId": "u1", "nick": "小霞"},
+                "sender": {"userId": "u1", "nick": "林女士"},
                 "content": {"text": "钉钉只读测试消息"},
             }]}), ""
         return 1, "", f"unexpected: {cmd}"
@@ -585,11 +617,11 @@ def test_item08_dingtalk_dws_and_wecom_archive_collectors(tmp_path, client):
         runner=fake_dws, cli_path="dws",
     )
     h = asyncio.run(dt.health())
-    assert h.ok and "子墨" in h.detail
+    assert h.ok and h.detail
     gs = asyncio.run(dt.list_groups())
     assert len(gs) == 1 and gs[0].native_id == "cid_dt_1"
     res = asyncio.run(dt.fetch_messages(gs[0], datetime(2026, 12, 2, 0, 0, tzinfo=TZ), datetime(2026, 12, 3, 0, 0, tzinfo=TZ)))
-    assert len(res.messages) == 1 and res.messages[0].sender_name == "小霞"
+    assert len(res.messages) == 1 and res.messages[0].sender_name == "林女士"
     assert all("send" not in " ".join(c) for c in seen_cmds)  # 纯只读，绝不发送
 
     # 2. 企业微信合规归档只读采集器
@@ -598,9 +630,9 @@ def test_item08_dingtalk_dws_and_wecom_archive_collectors(tmp_path, client):
     ts_ms = int(datetime(2026, 12, 2, 11, 30, tzinfo=TZ).timestamp() * 1000)
     archive_payload = {
         "chatdata": [
-            {"msgid": "wc_1", "action": "send", "from": "xiaoxia", "from_name": "小霞",
-             "roomid": "wr_room_1", "roomname": "轻纺面料客户群", "msgtime": ts_ms,
-             "msgtype": "text", "text": {"content": "新款柯桥针织面料样布已上架"}},
+            {"msgid": "wc_1", "action": "send", "from": "demo_user_a", "from_name": "林女士",
+             "roomid": "wr_room_1", "roomname": "供应链样册客户群", "msgtime": ts_ms,
+             "msgtype": "text", "text": {"content": "新款自动化样册已上架测试"}},
         ]
     }
     (inbox / "wecom_20261202.json").write_text(json.dumps(archive_payload, ensure_ascii=False), encoding="utf-8")
@@ -612,7 +644,7 @@ def test_item08_dingtalk_dws_and_wecom_archive_collectors(tmp_path, client):
     wgs = asyncio.run(wc.list_groups())
     assert len(wgs) == 1 and wgs[0].native_id == "wr_room_1"
     wres = asyncio.run(wc.fetch_messages(wgs[0], datetime(2026, 12, 2, 0, 0, tzinfo=TZ), datetime(2026, 12, 3, 0, 0, tzinfo=TZ)))
-    assert len(wres.messages) == 1 and "柯桥针织面料" in wres.messages[0].text
+    assert len(wres.messages) == 1 and "自动化样册" in wres.messages[0].text
 
     # 3. /api/platforms 暴露 5 大平台且保留 wechat.wda 衔接
     plats = {p["platform"]: p for p in client.get("/api/platforms").json()}

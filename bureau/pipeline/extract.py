@@ -20,7 +20,7 @@ from bureau.llm.factory import resolve_provider
 from bureau.llm.offline import OfflineProvider
 from bureau.llm.prompts import render_prompt
 from bureau.llm.schemas import EXTRACT_V2_SCHEMA, ExtractOutV2
-from bureau.pipeline.models import Candidate, Chunk, RunContext, StageResult
+from bureau.pipeline.models import Candidate, Chunk, FailClosedAbort, RunContext, StageResult
 
 _REF = re.compile(r"m?(\d+)")
 
@@ -84,8 +84,13 @@ def offline_context(chunk: Chunk) -> dict[str, Any]:
 
 async def extract_chunk(rc: RunContext, chunk: Chunk, provider: LLMProvider, offline: LLMProvider, cache: LLMCache,
                         sem: asyncio.Semaphore, tax: Taxonomy) -> tuple[ExtractOutV2, str, bool]:
-    """返回 (输出, 实际使用的提供方, 是否命中缓存)。"""
+    """返回 (输出, 实际使用的提供方, 是否命中缓存)。
+    同一真实 provider 连续真错/超时 >=3 次（或前 5 块失败率 >=60%）立刻熔断剩余块并抛 FailClosedAbort。"""
     if provider.name != "offline":
+        fail_closed_on = bool(rc.cfg("llm.fail_closed_on_circuit_break", True)) and not rc.demo
+        cb = rc.get_circuit_breaker(provider.name)
+        if rc.llm_circuit_open or cb.tripped:
+            raise FailClosedAbort(rc.fail_closed_alert or cb.reason)
         system, user = render_prompt(rc.app.paths.prompts, "extract_v2", {
             "chat_log": chunk.text.split("\n", 1)[-1], "group_name": chunk.group_name,
             "platform": PLATFORM_LABELS.get(Platform(chunk.platform), chunk.platform),
@@ -102,22 +107,29 @@ async def extract_chunk(rc: RunContext, chunk: Chunk, provider: LLMProvider, off
                 pass
         prompt = user
         async with sem:
+            if rc.llm_circuit_open or cb.tripped:
+                raise FailClosedAbort(rc.fail_closed_alert or cb.reason)
             for attempt in range(2):
-                exhausted, first = rc.budget_exhausted()
+                exhausted, first = rc.budget_exhausted(bucket="extract")
                 if exhausted:
                     rc.budget_capped += 1
                     if first:
-                        why = rc.budget_reason() or f"费用已达上限 ¥{rc.cfg('llm.max_cost_cny', 0)}"
-                        rc.log.warn("DECODER", f"触发单轮预算护栏（{why}），"
-                                               "剩余的块改用离线规则提取（可在「智能体」页调整上限）", "extract")
+                        why = rc.budget_reason(bucket="extract") or f"费用已达上限 ¥{rc.cfg('llm.max_cost_cny', 0)}"
+                        rc.log.warn("DECODER", f"触发 extract 阶段预算护栏（{why}），"
+                                               "已停止继续提交剩余 LLM 块（预算按 extract 55% / planner 10% / compose 35% 隔离）",
+                                    "extract")
+                    if fail_closed_on:
+                        return ExtractOutV2(items=[], noise_ratio=0.0), provider.name, False
                     break
                 try:
                     res = await provider.complete_json(system, prompt, EXTRACT_V2_SCHEMA,
                                                        max_tokens=int(rc.cfg("llm.max_tokens", 4096)),
                                                        temperature=float(rc.cfg("llm.temperature", 0.2)), task="extract")
-                    rc.add_usage(res.usage.get("input_tokens", 0), res.usage.get("output_tokens", 0), res.cost)
+                    rc.add_usage(res.usage.get("input_tokens", 0), res.usage.get("output_tokens", 0), res.cost,
+                                 bucket="extract")
                     data = res.parsed if res.parsed is not None else parse_json_text(res.text)
                     out = ExtractOutV2.model_validate(data)
+                    cb.record_success()
                     active_cache.put(key, {"parsed": out.model_dump(), "provider": provider.name, "model": res.model,
                                            "confidential": conf_flag})
                     return out, provider.name, False
@@ -126,11 +138,25 @@ async def extract_chunk(rc: RunContext, chunk: Chunk, provider: LLMProvider, off
                         prompt = (user + f"\n\n你上一次的输出没有通过校验：{str(exc)[:300]}\n"
                                   "请严格按照要求的 JSON 结构重新输出，只输出 JSON。")
                         continue
-                    rc.log.warn("DECODER", f"群「{chunk.group_name}」块 {chunk.id} 两次输出都不合格，改用离线规则提取",
+                    tripped = cb.record_failure(f"输出校验失败：{exc}")
+                    if tripped and fail_closed_on:
+                        alert = rc.trip_fail_closed(provider.name, cb.reason, "extract")
+                        rc.log.error("DECODER", alert, "extract")
+                        raise FailClosedAbort(alert) from exc
+                    rc.log.warn("DECODER", f"群「{chunk.group_name}」块 {chunk.id} 两次输出都不合格，跳过该块",
                                 "extract", confidential=conf_flag)
-                except LLMError as exc:
-                    rc.log.warn("DECODER", f"模型调用失败：{exc}；块 {chunk.id} 改用离线规则提取",
+                    if fail_closed_on:
+                        return ExtractOutV2(items=[], noise_ratio=0.0), "offline", False
+                except (LLMError, TimeoutError, OSError) as exc:
+                    tripped = cb.record_failure(str(exc))
+                    if tripped and fail_closed_on:
+                        alert = rc.trip_fail_closed(provider.name, cb.reason, "extract")
+                        rc.log.error("DECODER", alert, "extract")
+                        raise FailClosedAbort(alert) from exc
+                    rc.log.warn("DECODER", f"模型调用失败：{exc}（连续 {cb.consecutive_failures}/{cb.max_consecutive} 次）",
                                 "extract", confidential=conf_flag)
+                    if fail_closed_on:
+                        return ExtractOutV2(items=[], noise_ratio=0.0), "offline", False
                     break
     res = await offline.complete_json("", "", task="extract_v2", context=offline_context(chunk))
     return ExtractOutV2.model_validate(res.parsed), "offline", False
@@ -138,6 +164,7 @@ async def extract_chunk(rc: RunContext, chunk: Chunk, provider: LLMProvider, off
 
 async def run(rc: RunContext) -> StageResult:
     app = rc.app
+    rc.enter_budget_bucket("extract")
     resolved = resolve_provider(app)
     provider = resolved.provider
     rc.llm_provider, rc.llm_reason = provider.name, resolved.reason
@@ -152,10 +179,18 @@ async def run(rc: RunContext) -> StageResult:
     sem = asyncio.Semaphore(max(1, min(int(rc.cfg("llm.concurrency", 3)), provider.concurrency)))
     total = len(rc.chunks)
     counters: dict[str, Any] = {"done": 0, "candidates": 0, "cache_hits": 0, "fallbacks": 0, "llm_chunks": 0}
+    fail_closed_exc: list[FailClosedAbort] = []
 
     async def one(idx: int, chunk: Chunk) -> list[Candidate]:
+        if rc.llm_circuit_open or fail_closed_exc:
+            return []
         p = provider if chunk.route == "llm" else offline
-        out, used, cached = await extract_chunk(rc, chunk, p, offline, cache, sem, tax)
+        try:
+            out, used, cached = await extract_chunk(rc, chunk, p, offline, cache, sem, tax)
+        except FailClosedAbort as exc:
+            if not fail_closed_exc:
+                fail_closed_exc.append(exc)
+            return []
         cands = to_candidates(out, chunk, tax, used)
         counters["done"] += 1
         counters["candidates"] += len(cands)
@@ -171,6 +206,19 @@ async def run(rc: RunContext) -> StageResult:
         return cands
 
     results = await asyncio.gather(*(one(i, c) for i, c in enumerate(rc.chunks)))
+    # P0-2 封死小窗口（<3 块）100% 失败旁路：阶段内 LLM 0 成功、100% 失败立即 Fail-Closed，绝不放行空报推进水位线
+    fail_closed_on = bool(rc.cfg("llm.fail_closed_on_circuit_break", True))
+    if not rc.llm_circuit_open and not fail_closed_exc and provider.name != "offline" and fail_closed_on:
+        cb = rc.get_circuit_breaker(provider.name)
+        if cb.total_attempts > 0 and cb.total_failures == cb.total_attempts:
+            reason = f"阶段 extract 全部 {cb.total_attempts} 个 LLM 块均失败/超时（100% 失败；最近错误：{cb.last_error}）"
+            alert = rc.trip_fail_closed(provider.name, reason, "extract")
+            rc.log.error("DECODER", alert, "extract")
+            fail_closed_exc.append(FailClosedAbort(alert))
+    if rc.llm_circuit_open or fail_closed_exc:
+        rc.candidates = []
+        rc.totals["candidates"] = 0
+        raise (fail_closed_exc[0] if fail_closed_exc else FailClosedAbort(rc.fail_closed_alert or "模型熔断 Fail-Closed"))
     rc.candidates = [c for r in results for c in r]
     rc.totals["candidates"] = len(rc.candidates)
     metrics = {"chunks_done": counters["done"], "chunks": total, "candidates": len(rc.candidates),

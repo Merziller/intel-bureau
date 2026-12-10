@@ -20,7 +20,8 @@ from typing import Any
 from bureau.llm.base import LLMError, LLMProvider, LLMResult, parse_json_text
 from bureau.llm.cli_detect import find_cli, merged_subprocess_env
 
-_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+_SEMAPHORES: dict[tuple[int, int], asyncio.Semaphore] = {}
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 
 def find_codex(command: str = "codex") -> str | None:
@@ -55,11 +56,11 @@ class CodexCliProvider(LLMProvider):
         return True, f"已找到 {exe}"
 
     def _sem(self) -> asyncio.Semaphore:
-        loop_id = id(asyncio.get_running_loop())
-        sem = _SEMAPHORES.get(loop_id)
+        key = (id(asyncio.get_running_loop()), self.concurrency)
+        sem = _SEMAPHORES.get(key)
         if sem is None:
             sem = asyncio.Semaphore(self.concurrency)
-            _SEMAPHORES[loop_id] = sem
+            _SEMAPHORES[key] = sem
         return sem
 
     def build_args(self, exe: str, *, schema_path: str | None = None,
@@ -87,7 +88,7 @@ class CodexCliProvider(LLMProvider):
                 "没有找到 codex 命令",
                 hint="请确认已安装 Codex CLI（npm i -g @openai/codex 或独立目录并加入 PATH），或在设置里点击「自动探测」/ 填入绝对路径",
             )
-        timeout = float(self.cfg.get("timeout_sec") or 180)
+        timeout = float(self.cfg.get("timeout_sec") or 600)
         prompt = self.compose_prompt(system, user)
         async with self._sem():
             t0 = time.perf_counter()
@@ -105,7 +106,7 @@ class CodexCliProvider(LLMProvider):
         img = Path(image_path).resolve()
         if not img.is_file():
             raise LLMError(f"图片文件不存在：{img}")
-        timeout = float(self.cfg.get("timeout_sec") or 120)
+        timeout = float(self.cfg.get("timeout_sec") or 600)
         async with self._sem():
             t0 = time.perf_counter()
             proc = await asyncio.to_thread(self._run, exe, prompt, None, timeout, str(img))
@@ -113,6 +114,29 @@ class CodexCliProvider(LLMProvider):
         res = self.parse_output(proc.stdout, proc.stderr, proc.returncode, latency)
         res.text = (res.text or "").strip()
         return res
+
+    @staticmethod
+    def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+        """超时后强制清理整个进程树（Windows 调 taskkill /F /T 杀孙进程，防止孤儿 CLI 残留）。"""
+        pid = getattr(proc, "pid", None)
+        if os.name == "nt" and pid:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _run(self, exe: str, prompt: str, schema: dict[str, Any] | None,
              timeout: float, image_path: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -125,13 +149,43 @@ class CodexCliProvider(LLMProvider):
                 sp.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
                 schema_path = str(sp)
             args = self.build_args(exe, schema_path=schema_path, image_path=image_path)
+            if subprocess.run is not _REAL_SUBPROCESS_RUN:
+                try:
+                    return subprocess.run(
+                        args,
+                        input=prompt,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        capture_output=True,
+                        timeout=timeout,
+                        cwd=cwd,
+                        env=env,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise LLMError(f"codex 调用超时（{timeout:.0f} 秒）", retryable=True) from exc
+                except OSError as exc:
+                    raise LLMError(f"无法启动 codex：{exc}", hint="检查 llm.codex_cli.command 设置") from exc
+            proc: subprocess.Popen[str] | None = None
             try:
-                return subprocess.run(
-                    args, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                    errors="replace", cwd=cwd, env=env, timeout=timeout,
+                proc = subprocess.Popen(
+                    args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    cwd=cwd,
+                    env=env,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+                stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+                return subprocess.CompletedProcess(args, proc.returncode, stdout or "", stderr or "")
             except subprocess.TimeoutExpired as exc:
+                if proc is not None:
+                    self._kill_process_tree(proc)
                 raise LLMError(f"codex 调用超时（{timeout:.0f} 秒）", retryable=True) from exc
             except OSError as exc:
                 raise LLMError(f"无法启动 codex：{exc}", hint="检查 llm.codex_cli.command 设置") from exc

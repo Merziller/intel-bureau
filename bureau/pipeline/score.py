@@ -16,6 +16,9 @@ from bureau.pipeline.risk import blocks_feature, dropped_by_policy, has_risk, is
 
 FEATURES_MIN, FEATURES_MAX = 0, 200
 FEATURES_AUTO_FLOOR = 8
+PUBLIC_PLANNER_MAX = 15
+CONFIDENTIAL_MAX_FEATURES_DEFAULT = 8
+RICH_DENSITY_THRESHOLD = 2.5
 
 DIMS = ("novelty", "actionability", "credibility", "heat", "relevance")
 
@@ -192,41 +195,119 @@ def max_features_of(rc: RunContext) -> int:
     return max(FEATURES_MIN, min(FEATURES_MAX, n))
 
 
+def confidential_max_features_of(rc: RunContext) -> int:
+    """读取涉密签约群独立专题上限（默认 8，与公开轨物理独立）。"""
+    raw = rc.cfg("pipeline.confidential_max_features", CONFIDENTIAL_MAX_FEATURES_DEFAULT)
+    try:
+        n = int(raw if raw not in (None, "") else CONFIDENTIAL_MAX_FEATURES_DEFAULT)
+    except (TypeError, ValueError):
+        n = CONFIDENTIAL_MAX_FEATURES_DEFAULT
+    return max(1, min(50, n))
+
+
+def density_score(it: Item) -> float:
+    """量化信息密度分（0~10）：禁止“单句带 1 条链接”自立专题。"""
+    score = 0.0
+    steps_n = len(it.sop_steps) + len(it.steps)
+    if steps_n >= 2:
+        score += 3.0
+    elif steps_n == 1:
+        score += 1.2
+    if it.prompts:
+        score += 2.5
+    if it.data_points:
+        score += 2.0
+    if it.tool_notes:
+        score += 1.2
+    h = it.heat_raw or {}
+    groups_n = int(h.get("groups") or len(it.sources) or 0)
+    parts_n = int(h.get("participants") or len(it.participants) or 0)
+    msgs_n = int(h.get("messages") or 0)
+    if groups_n >= 2:
+        score += 2.0
+    if parts_n >= 2:
+        score += 1.2
+    if msgs_n >= 3:
+        score += 1.0
+    if len(it.evidence) >= 2:
+        score += 1.8
+    if len(it.links) >= 2:
+        score += 1.2
+    elif len(it.links) == 1:
+        score += 0.8
+    if len((it.summary or "").strip()) >= 60:
+        score += 1.0
+    return round(min(10.0, score), 2)
+
+
 def is_rich(it: Item) -> bool:
-    return bool(it.steps or it.sop_steps or it.prompts or it.links or len(it.evidence) >= 2)
+    """升级为量化密度分判定（>= 2.5）；单句带 1 条链接仅 0.8 分，严禁自立专题。"""
+    if getattr(it, "is_memo", False):
+        return True
+    d = density_score(it)
+    it.density = d
+    return d >= RICH_DENSITY_THRESHOLD
 
 
-def select_v2(items: list[Item], top_n: int, max_features: int, policy: str) -> None:
-    """v2 选择：排序、定序号、选头条与专题、给专题编号。序号与计数都由代码决定。
-    max_features == 0：不硬限篇数，按话题质量密度自动独立成篇（上限 200）；
-    max_features > 0：最多取 max_features 篇。
-    label 策略下风险条目照常参与；违法高危永远不进头条和专题；重复话题不当专题。"""
-    items.sort(key=lambda it: (-it.score, it.title))
+def select_v2(items: list[Item], top_n: int, max_features: int, policy: str, *,
+              planner_cap: int | None = None) -> None:
+    """v2/v3 选择：排序、定序号、选头条与专题、给专题编号。序号与计数都由代码决定。
+    - planner_cap 指定时（公开轨动态 <=15，涉密轨独立 <=8），主专题严格封顶 planner_cap，
+      且固定 1 篇备忘录（is_memo=True）不抢占头条位并排在专题末尾；
+    - max_features == 0 且无 planner_cap 时，保持向后兼容按密度全量成篇（上限 FEATURES_MAX=200）；
+    - label 策略下风险条目照常参与；违法高危永远不进头条和专题；重复话题不当专题。"""
+    items.sort(key=lambda it: (1 if getattr(it, "is_memo", False) else 0, -it.score, it.title))
     for i, it in enumerate(items, start=1):
         it.rank = i
         it.is_headline = it.is_feature = False
         it.seq = 0
     eligible = [it for it in items if not blocks_feature(it, policy)]
-    pool = [it for it in eligible if it.trend != "repeat"]
+    normal_eligible = [it for it in eligible if not getattr(it, "is_memo", False)]
+    memo_items = [it for it in eligible if getattr(it, "is_memo", False)][:1]
+    pool = [it for it in normal_eligible if it.trend != "repeat"]
     heads = pool[:top_n]
     if len(heads) < top_n:
-        heads += [it for it in eligible if it not in heads][:top_n - len(heads)]
+        heads += [it for it in normal_eligible if it not in heads][:top_n - len(heads)]
     for it in heads:
         it.is_headline = True
-    if max_features <= 0:
-        # 0 = 不硬限篇数，按话题质量密度自动独立成篇（上限 FEATURES_MAX=200）
+    eff_cap = max_features if max_features > 0 else (planner_cap if planner_cap is not None else 0)
+    if eff_cap <= 0:
         feats = [it for it in pool if is_rich(it)][:FEATURES_MAX]
         if len(feats) < min(FEATURES_AUTO_FLOOR, len(pool)):
             feats += [it for it in pool if it not in feats][:min(FEATURES_AUTO_FLOOR, len(pool)) - len(feats)]
     else:
-        cap = min(FEATURES_MAX, max_features)
+        cap = min(FEATURES_MAX, eff_cap)
         feats = [it for it in pool if is_rich(it)][:cap]
-        floor = min(FEATURES_AUTO_FLOOR, cap)
-        if len(feats) < floor:            # 素材不够丰富时，用其余话题补足下限
-            feats += [it for it in pool if it not in feats][:floor - len(feats)]
-    for n, it in enumerate(sorted(feats, key=lambda x: x.rank), start=1):
+        floor = min(FEATURES_AUTO_FLOOR, cap, len(pool))
+        if len(feats) < floor:
+            # 补位时仍尽量跳过极低密度（仅单句单链）条目，除非整体素材严重不足
+            cands_fill = [it for it in pool if it not in feats and (density_score(it) >= 1.5 or len(pool) <= 3)]
+            feats += cands_fill[:floor - len(feats)]
+    ordered_feats = sorted(feats, key=lambda x: x.rank) + memo_items
+    for n, it in enumerate(ordered_feats, start=1):
         it.is_feature = True
         it.seq = n
+
+
+def select_by_track(
+    items: list[Item],
+    top_n: int,
+    pub_max_features: int,
+    conf_max_features: int,
+    policy: str,
+) -> list[Item]:
+    """公开轨与涉密轨彻底分轨排序、独立编号 seq（公开 <=15 / 涉密 <=8），根除上限翻倍与 seq 碰撞。"""
+    public_items = [it for it in items if not int(getattr(it, "confidential", 0))]
+    conf_items = [it for it in items if int(getattr(it, "confidential", 0))]
+    if public_items:
+        has_planner = any(getattr(it, "outline", None) or getattr(it, "is_memo", False) for it in public_items)
+        select_v2(
+            public_items, top_n, pub_max_features, policy,
+            planner_cap=PUBLIC_PLANNER_MAX if (pub_max_features <= 0 and has_planner) else None,
+        )
+    if conf_items:
+        select_v2(conf_items, top_n, conf_max_features, policy, planner_cap=conf_max_features)
+    return public_items + conf_items
 
 
 async def run(rc: RunContext) -> StageResult:
@@ -250,26 +331,26 @@ async def run(rc: RunContext) -> StageResult:
             continue
         if is_illegal(it):
             sanitize_illegal(it)
-        mem, sim = match_memory(it, memory)
-        it.trend = classify_trend(it, mem, sim)
-        if mem is not None and it.trend != "new":
-            it.memory_id, it.memory_title = mem["id"], mem["title"]
-            it.memory_first_seen = mem.get("first_seen")
+        if int(getattr(it, "confidential", 0)):
+            # 涉密条目严禁与公开 topic_memory 跨轨匹配，防止撞公开泛词被误标 repeat 踢出涉密专题
+            mem, sim = None, 0.0
+            it.trend = "new"
+        else:
+            mem, sim = match_memory(it, memory)
+            it.trend = classify_trend(it, mem, sim)
+            if mem is not None and it.trend != "new":
+                it.memory_id, it.memory_title = mem["id"], mem["title"]
+                it.memory_first_seen = mem.get("first_seen")
         it.scores = dimension_scores(it, rc, 5.0 * (1 - min(1.0, sim)), policy)
         it.score = total_score(it.scores, weights, it.risk_flags, it.trend, penalty,
                                float(rc.cfg("pipeline.repeat_penalty", 1.2)))
         it.arbitrage_score = calc_arbitrage_score(it, rc)
         it.compliance_risk_score = calc_compliance_risk_score(it)
+        it.density = density_score(it)
         kept.append(it)
-    rc.items = kept
-    public_items = [it for it in kept if not int(getattr(it, "confidential", 0))]
-    conf_items = [it for it in kept if int(getattr(it, "confidential", 0))]
     mf = max_features_of(rc)
-    if public_items:
-        select_v2(public_items, rc.top_n, mf, policy)
-    if conf_items:
-        select_v2(conf_items, rc.top_n, mf, policy)
-    rc.items = public_items + conf_items
+    cmf = confidential_max_features_of(rc)
+    rc.items = select_by_track(kept, rc.top_n, mf, cmf, policy)
     trends = {t: sum(1 for it in kept if it.trend == t) for t in ("new", "developing", "repeat")}
     risky = sum(1 for it in kept if has_risk(it.risk_flags))
     illegal = sum(1 for it in kept if is_illegal(it))

@@ -48,11 +48,22 @@ def article_cards(model: dict[str, Any]) -> str:
     out = []
     for it, a in zip(model["feats"], model["articles"]):
         blocks = list(it.article.get("blocks") or [])
-        body = blocks[2:] if len(blocks) > 2 and blocks[0]["t"] == "h" and blocks[1]["t"] == "note" else blocks
+        # 保留顶/底部连读导航（t == "nav"），跳过与 summary 重复的 h1 与 meta 行
+        body = []
+        skipped_h = skipped_m = False
+        for b in blocks:
+            if not skipped_h and b.get("t") == "h" and b.get("level") == 1:
+                skipped_h = True
+                continue
+            if skipped_h and not skipped_m and b.get("t") == "note" and b.get("cls") == "meta":
+                skipped_m = True
+                continue
+            body.append(b)
         src = "；".join(a["source_lines"][:3])
+        memo_badge = '<span class="badge memo">实战备忘录</span>' if a.get("is_memo") else ""
         out.append(
             f'<details class="art" id="{article_anchor(a["seq"])}"><summary><span class="seq">{a["seq"]:02d}</span>'
-            f'<span class="t">{e(a["title"])}</span><span class="h">{e(a["hook"])}</span>{_badges(a)}'
+            f'<span class="t">{e(a["title"])}</span><span class="h">{e(a["hook"])}</span>{_badges(a)}{memo_badge}'
             f'<span class="meta">来源：{e(src)}</span> <span class="more">展开全文</span></summary>'
             f'<div class="body">{mb.to_html(body, 1)}</div></details>')
     return "".join(out) or '<p class="muted">今日没有适合写成专题的话题。</p>'

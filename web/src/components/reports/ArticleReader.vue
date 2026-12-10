@@ -26,7 +26,8 @@ const prev = computed(() => (idx.value > 0 ? props.articles[idx.value - 1] : und
 const next = computed(() => (idx.value >= 0 && idx.value < props.articles.length - 1 ? props.articles[idx.value + 1] : undefined))
 const sources = computed(() => normSources(props.article.sources))
 const content = computed(() => enhanceMarkdown(props.article.body_md, {
-  dropTitle: true, dropMeta: true, fold: true, refs: props.article.research_refs,
+  dropTitle: true, dropMeta: true, dropInlineNav: true, fold: true, refs: props.article.research_refs,
+  reportId: props.rep.id,
   appendDisclaimer: props.article.risk_flags.length && !hasDisclaimer(props.article.body_md) ? RISK_DISCLAIMER : undefined,
 }))
 
@@ -37,7 +38,20 @@ const images = computed<MediaDTO[]>(() => props.article.images.map((name) => {
   const m = props.rep.media?.find((x) => x.kind === 'image' && sameAsset(x, name))
   return m ?? { kind: 'image', name, article_seq: props.article.seq }
 }))
+const videos = computed<MediaDTO[]>(() => {
+  if (props.article.videos?.length) return props.article.videos
+  return (props.rep.media ?? []).filter((x) => x.kind === 'video' && x.article_seq === props.article.seq)
+})
+const expandedVideo = ref<Record<string, boolean>>({})
 const thumbs = computed(() => images.value.map((m) => resolveAssetUrl(props.rep.id, m.url, m.name)))
+const videoSrc = (m: MediaDTO) => resolveAssetUrl(props.rep.id, m.url, m.name)
+const videoPoster = (m: MediaDTO) => (m.poster_url ? resolveAssetUrl(props.rep.id, m.poster_url) : null)
+const videoMeta = (m: MediaDTO) => {
+  const parts: string[] = []
+  if (typeof m.duration_sec === 'number' && m.duration_sec > 0) parts.push(`${m.duration_sec.toFixed(1)}s`)
+  if (m.width && m.height) parts.push(`${m.width}×${m.height}`)
+  return parts.join(' · ')
+}
 const lightbox = ref<number | null>(null)
 
 const { active, start } = useTocSpy(() => view.value?.el)
@@ -58,7 +72,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
 <template>
   <div class="ar" :style="{ '--cc': categoryColor(article.category) }">
     <div class="bar">
-      <button class="btn sm ghost" @click="emit('back')"><Icon name="chevronLeft" />全部专题</button>
+      <button class="btn sm ghost" @click="emit('back')"><Icon name="chevronLeft" />目录</button>
       <span class="pos num">{{ pad2(article.seq) }} / {{ pad2(articles.length) }}</span>
       <span class="spacer" />
       <button class="btn sm" :disabled="!prev" title="上一篇（←）" @click="prev && emit('nav', prev.seq)"><Icon name="chevronLeft" />上一篇</button>
@@ -71,6 +85,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
           <div class="r1">
             <span class="sq num">{{ pad2(article.seq) }}</span>
             <span class="cat">{{ categoryName(article.category) }}</span>
+            <span v-if="article.is_memo" class="memo-tag">今日备忘录</span>
             <RiskBadge :flags="article.risk_flags" />
             <span class="spacer" />
             <RouterLink v-if="article.kb_id" class="kb" :to="{ path: '/kb', query: { id: article.kb_id } }"><Icon name="database" :size="13" />知识库条目</RouterLink>
@@ -95,11 +110,31 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
           <span class="pics-hint">本篇配图 {{ images.length }} 张，点开看大图和 OCR 要点</span>
         </div>
 
+        <div v-if="videos.length" class="vids">
+          <div v-for="(v, vi) in videos" :key="v.name + vi" class="vcard">
+            <div class="vtop">
+              <strong class="vname">{{ v.name }}</strong>
+              <span v-if="videoMeta(v)" class="vmeta num">{{ videoMeta(v) }}</span>
+              <span class="spacer" />
+              <button v-if="videoSrc(v)" class="btn sm ghost" type="button" @click="expandedVideo[v.name + vi] = !expandedVideo[v.name + vi]">
+                {{ expandedVideo[v.name + vi] ? '收起播放器' : '展开播放' }}
+              </button>
+            </div>
+            <p v-if="v.why" class="vwhy">{{ v.why }}</p>
+            <video v-if="expandedVideo[v.name + vi] && videoSrc(v)" class="vplayer" controls preload="metadata" :poster="videoPoster(v) ?? undefined" :src="videoSrc(v)!" />
+            <button v-else-if="videoPoster(v)" type="button" class="vposter-btn" @click="expandedVideo[v.name + vi] = true">
+              <img :src="videoPoster(v)!" :alt="`${v.name} 关键帧`" loading="lazy" />
+              <span class="vplay-badge">点击展开视频</span>
+            </button>
+          </div>
+        </div>
+
         <MdView ref="view" :html="content.html" />
 
         <nav class="pn" aria-label="翻篇">
           <button v-if="prev" class="pcard" @click="emit('nav', prev.seq)"><span class="d"><Icon name="chevronLeft" :size="13" />上一篇 · {{ pad2(prev.seq) }}</span><b>{{ prev.title }}</b></button>
           <span v-else />
+          <button class="pcard mid" @click="emit('back')"><span class="d">返回专题目录</span><b>全部 {{ articles.length }} 篇</b></button>
           <button v-if="next" class="pcard r" @click="emit('nav', next.seq)"><span class="d">下一篇 · {{ pad2(next.seq) }}<Icon name="chevronRight" :size="13" /></span><b>{{ next.title }}</b></button>
         </nav>
       </article>
@@ -144,7 +179,19 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
 .pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .noimg { display: flex; align-items: center; justify-content: center; height: 100%; padding: 4px; font-size: 11px; color: var(--text-2); word-break: break-all; }
 .pics-hint { font-size: 12.5px; color: var(--text-2); }
-.pn { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 36px; padding-top: 18px; border-top: 1px solid var(--line); }
+.memo-tag { font-size: 11.5px; color: var(--cyan); border: 1px solid rgba(34, 228, 255, 0.4); padding: 1px 8px; border-radius: 10px; }
+.vids { display: flex; flex-direction: column; gap: 12px; margin-bottom: 18px; }
+.vcard { padding: 12px 14px; border: 1px solid var(--line); background: rgba(10, 22, 46, 0.52); border-radius: 4px; }
+.vtop { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vname { font-size: 14px; color: var(--text-0); }
+.vmeta { font-size: 12px; color: var(--cyan); }
+.vwhy { margin: 6px 0 8px; font-size: 13px; color: var(--text-2); }
+.vposter-btn { position: relative; display: block; width: 100%; max-width: 520px; border: 1px solid var(--line); background: #02060e; padding: 0; overflow: hidden; border-radius: 4px; cursor: pointer; }
+.vposter-btn img { display: block; width: 100%; max-height: 280px; object-fit: cover; }
+.vplay-badge { position: absolute; right: 10px; bottom: 10px; padding: 4px 10px; font-size: 12px; color: #fff; background: rgba(6, 14, 32, 0.85); border: 1px solid var(--cyan); border-radius: 12px; }
+.vplayer { display: block; width: 100%; max-height: 420px; margin-top: 8px; border-radius: 4px; background: #000; }
+.pn { display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; margin-top: 36px; padding-top: 18px; border-top: 1px solid var(--line); }
+.pcard.mid { text-align: center; align-items: center; min-width: 120px; }
 .pcard { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; text-align: left; border: 1px solid var(--line); background: rgba(10, 22, 46, 0.5); min-width: 0; }
 .pcard.r { text-align: right; align-items: flex-end; }
 .pcard:hover { border-color: var(--line-strong); }

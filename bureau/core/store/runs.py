@@ -100,8 +100,10 @@ class RunMixin:
         platforms: Iterable[str] | None = None,
         group_keys: Iterable[str] | None = None,
         active_platforms: Iterable[str] | None = None,
+        include_fixed: bool = False,
     ) -> str | None:
-        """上次成功（含部分成功）的真实增量运行窗口终点；dry_run、演示、固定窗口与局部范围补采不污染全平台 since_last。"""
+        """上次成功（含部分成功）的真实增量运行窗口终点；dry_run、演示、局部范围补采不污染全平台 since_last。
+        当 include_fixed=True（供定时任务跨触发合并全量水位线时使用），覆盖全部活跃平台的手动全量运行也纳入水位线。"""
         sql = "SELECT schedule_id, trigger, window_end, params FROM runs WHERE status IN ('success','partial') AND dry_run=0 AND is_demo=0"
         params: list[Any] = []
         if schedule_id:
@@ -120,7 +122,7 @@ class RunMixin:
             win_mode = p.get("window_mode")
             win_hours = p.get("window_hours")
             is_fixed = (win_mode == "fixed_hours") or (bool(win_hours) and not row.get("schedule_id"))
-            if is_fixed:
+            if is_fixed and not include_fixed:
                 continue
             if schedule_id:
                 return row["window_end"]
@@ -133,9 +135,14 @@ class RunMixin:
                 if target_plats:
                     if not (target_plats <= run_plats):
                         continue
+                elif include_fixed:
+                    required = active_plats or live_set
+                    if not (required <= run_plats):
+                        continue
                 elif not row.get("schedule_id"):
-                    # 无 schedule_id 的手动运行若显式筛选了平台（未覆盖全部已知平台），属于局部平台运行，不污染全平台基准
-                    if not (all_live_set <= run_plats):
+                    # 无 schedule_id 的手动运行需覆盖全部当前活跃平台（active_plats），避免未启用平台导致覆盖口径冲突
+                    required = active_plats or live_set
+                    if not (required <= run_plats):
                         continue
                 else:
                     required = active_plats or live_set

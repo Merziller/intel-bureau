@@ -10,8 +10,17 @@ import { fmtAt, pad2 } from './sections'
 const props = defineProps<{ rep: ReportDTO; articles: ArticleDTO[] }>()
 const emit = defineEmits<{ openArticle: [seq: number] }>()
 const images = computed(() => (props.rep.media ?? []).filter((m) => m.kind === 'image'))
+const videos = computed(() => (props.rep.media ?? []).filter((m) => m.kind === 'video'))
 const files = computed(() => (props.rep.media ?? []).filter((m) => m.kind === 'file'))
 const thumb = (m: MediaDTO) => resolveAssetUrl(props.rep.id, m.url, m.name)
+const videoPoster = (m: MediaDTO) => (m.poster_url ? resolveAssetUrl(props.rep.id, m.poster_url) : null)
+const videoMeta = (m: MediaDTO) => {
+  const parts: string[] = []
+  if (typeof m.duration_sec === 'number' && m.duration_sec > 0) parts.push(`${m.duration_sec.toFixed(1)}s`)
+  if (m.width && m.height) parts.push(`${m.width}×${m.height}`)
+  return parts.join(' · ')
+}
+const activeVideo = ref<Record<string, boolean>>({})
 const lightbox = ref<number | null>(null)
 const ext = (name: string) => (/\.([a-z0-9]{1,5})$/i.exec(name)?.[1] ?? 'file').toUpperCase()
 const EXT_COLOR: Record<string, string> = { PDF: '#ff6b78', DOCX: '#4f9dff', DOC: '#4f9dff', XLSX: '#2bd96b', XLS: '#2bd96b', CSV: '#2bd96b', PPTX: '#ff8a4c', MD: '#a98bff', TXT: '#a9c4dd', HTML: '#22e4ff' }
@@ -36,6 +45,29 @@ const fileHref = (m: MediaDTO) => (m.url?.startsWith('/api/') ? resolveAssetUrl(
           <span class="src">{{ m.group_name }}<template v-if="m.sender"> · {{ m.sender }}</template><template v-if="m.sent_at"> · {{ fmtAt(m.sent_at) }}</template></span>
           <span v-if="m.article_seq" class="art">专题 {{ pad2(m.article_seq) }}</span>
         </button>
+      </div>
+    </section>
+
+    <section v-if="videos.length">
+      <h4>视频<span class="num">{{ videos.length }}</span></h4>
+      <div class="vg">
+        <article v-for="(m, vi) in videos" :key="m.name + vi" class="vc">
+          <div class="vh">
+            <strong class="nm">{{ m.name }}</strong>
+            <span v-if="videoMeta(m)" class="vm num">{{ videoMeta(m) }}</span>
+          </div>
+          <div class="vmedia">
+            <video v-if="activeVideo[m.name + vi] && thumb(m)" class="vp" controls preload="metadata" :poster="videoPoster(m) ?? undefined" :src="thumb(m)!" />
+            <button v-else type="button" class="vposter" :disabled="!thumb(m)" @click="activeVideo[m.name + vi] = true">
+              <img v-if="videoPoster(m)" :src="videoPoster(m)!" :alt="`${m.name} 关键帧`" loading="lazy" />
+              <span v-else class="none">{{ thumb(m) ? '点击展开视频播放' : m.name }}</span>
+              <span v-if="thumb(m)" class="vtag">展开播放</span>
+            </button>
+          </div>
+          <p v-if="m.why" class="why">{{ m.why }}</p>
+          <span class="src">{{ m.group_name }}<template v-if="m.sender"> · {{ m.sender }}</template><template v-if="m.sent_at"> · {{ fmtAt(m.sent_at) }}</template></span>
+          <button v-if="m.article_seq" class="btn sm ghost art" @click="emit('openArticle', m.article_seq)">专题 {{ pad2(m.article_seq) }}：{{ artTitle(m.article_seq) }}</button>
+        </article>
       </div>
     </section>
 
@@ -78,6 +110,18 @@ h4 .num { font-size: 13px; color: var(--text-2); font-weight: 400; }
 .it .src, .fc .src { font-size: 12px; color: var(--text-2); }
 .it .art { align-self: flex-start; font-size: 11.5px; color: var(--cyan); border: 1px solid rgba(34, 228, 255, 0.3); padding: 0 6px; border-radius: 2px; }
 .fg { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.vg { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.vc { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line); background: rgba(10, 22, 46, 0.5); min-width: 0; }
+.vh { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.vh .nm { font-size: 14px; color: var(--text-0); word-break: break-all; }
+.vh .vm { font-size: 12px; color: var(--cyan); white-space: nowrap; }
+.vposter { position: relative; display: block; width: 100%; aspect-ratio: 16 / 9; padding: 0; border: 1px solid rgba(80, 200, 255, 0.14); background: #02050c; overflow: hidden; cursor: pointer; }
+.vposter img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.vposter .none { display: flex; align-items: center; justify-content: center; height: 100%; font-size: 12.5px; color: var(--text-2); }
+.vtag { position: absolute; right: 8px; bottom: 8px; padding: 3px 9px; font-size: 11.5px; color: #fff; background: rgba(6, 14, 32, 0.85); border: 1px solid var(--cyan); border-radius: 10px; }
+.vp { width: 100%; max-height: 280px; background: #000; border-radius: 3px; display: block; }
+.vc .why { margin: 0; font-size: 13px; color: var(--text-1); }
+.vc .src { font-size: 12px; color: var(--text-2); }
 .fc { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--line); background: rgba(10, 22, 46, 0.5); min-width: 0; }
 .fh { display: flex; gap: 12px; align-items: flex-start; }
 .ext { flex: none; width: 46px; height: 54px; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 8px; font-size: 11px; font-weight: 600; color: var(--ec); border: 1px solid color-mix(in srgb, var(--ec) 55%, transparent); background: color-mix(in srgb, var(--ec) 8%, transparent); clip-path: polygon(0 0, 72% 0, 100% 22%, 100% 100%, 0 100%); }

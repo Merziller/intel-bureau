@@ -134,9 +134,22 @@ def research_gate(rc: RunContext, provider: Any) -> tuple[Any, str]:
 
 
 async def run_research(rc: RunContext, provider: Any, ctx_holder: dict[str, Any]) -> dict[str, Any]:
-    # 涉密四闸隔离：涉密签约群（confidential=1）话题严禁外发检索词或写入公开研究缓存
-    feats = [it for it in rc.items if it.is_feature and not is_illegal(it) and not int(getattr(it, "confidential", 0))]
-    stats = {"queries": 0, "searches": 0, "fetches": 0, "hits": 0, "skipped": ""}
+    # 涉密四闸隔离：涉密签约群（confidential=1）话题与备忘录严禁外发检索词或写入公开研究缓存
+    cand_feats = [
+        it for it in rc.items
+        if it.is_feature
+        and not is_illegal(it)
+        and not int(getattr(it, "confidential", 0))
+        and not bool(getattr(it, "is_memo", False))
+    ]
+    # 聚焦 Top N 高分专题精搜（默认 Top 5），根除对几十篇长尾专题盲搜空转
+    max_articles = int(rc.cfg("research.max_articles", 5) or 0)
+    cand_feats.sort(key=lambda it: (-float(it.score or 0.0), it.seq))
+    feats = cand_feats[:max_articles] if max_articles > 0 else cand_feats
+    stats: dict[str, Any] = {
+        "queries": 0, "searches": 0, "fetches": 0, "hits": 0,
+        "skipped": "", "early_stopped": False, "focused_articles": len(feats),
+    }
     mod, why = research_gate(rc, provider)
     if mod is None:
         stats["skipped"] = why
@@ -152,43 +165,78 @@ async def run_research(rc: RunContext, provider: Any, ctx_holder: dict[str, Any]
         return stats
     last = ctx_holder.setdefault("usd", [0.0])
     plans: dict[str, list[str]] = {}
-    try:
-        plans = await llm_queries(rc, eff_provider, feats, n)
-    except Exception as exc:                                         # noqa: BLE001
-        rc.log.warn("WRITER", f"检索词生成失败，改按话题和工具名拼检索词：{exc}", "compose")
+    if feats:
+        try:
+            plans = await llm_queries(rc, eff_provider, feats, n)
+        except Exception as exc:                                     # noqa: BLE001
+            rc.log.warn("WRITER", f"检索词生成失败，改按话题和工具名拼检索词：{exc}", "compose")
     names = forbidden_names(rc, {t for it in rc.items for t in it.tools})
     max_s, max_f = int(rc.cfg("research.max_searches", 30) or 0), int(rc.cfg("research.max_fetches", 30) or 0)
+    early_stop_limit = max(2, int(rc.cfg("research.anti_bot_early_stop", 3) or 3))
+    consec_empty_searches = 0
+    consec_fetch_failures = 0
+    fetch_stopped = False
+    search_stopped = False
+
     for it in feats:
+        if search_stopped or stats["searches"] >= max_s or rc.budget_exhausted(bucket="compose")[0]:
+            break
         qs = [clean_query(q, names) for q in (plans.get(it.id) or offline_queries(it, n))]
         qs = [q for q in dict.fromkeys(qs) if q][:n]
         stats["queries"] += len(qs)
         refs: list[dict[str, Any]] = []
         for q in qs:
-            if stats["searches"] >= max_s or rc.budget_exhausted()[0]:
+            if search_stopped or stats["searches"] >= max_s or rc.budget_exhausted(bucket="compose")[0]:
                 break
             try:
                 hits = await asyncio.wait_for(mod.web_search(ctx, q, count=5), CALL_TIMEOUT)
             except Exception as exc:                                 # noqa: BLE001
                 rc.log.warn("WRITER", f"检索「{q}」失败：{exc or '超时'}", "compose")
-                continue
+                hits = []
             finally:
                 stats["searches"] += 1
                 charge(rc, ctx, last)
+            if not hits:
+                consec_empty_searches += 1
+                if consec_empty_searches >= early_stop_limit:
+                    search_stopped = True
+                    stats["early_stopped"] = True
+                    rc.log.warn(
+                        "WRITER",
+                        f"联网检索连续 {consec_empty_searches} 次无结果或触发反爬，已提前早停避免空转",
+                        "compose",
+                    )
+                    break
+                continue
+            consec_empty_searches = 0
             for h in (hits or [])[:3]:
                 url = str(getattr(h, "url", "") or "")
                 if not url.startswith(("http://", "https://")) or any(norm_url(url) == norm_url(r["url"]) for r in refs):
                     continue
                 excerpt = str(getattr(h, "content", None) or getattr(h, "summary", "") or "")
-                if stats["fetches"] < max_f and not rc.budget_exhausted()[0] and len(refs) < 2:
+                if not fetch_stopped and stats["fetches"] < max_f and not rc.budget_exhausted(bucket="compose")[0] and len(refs) < 2:
+                    fetched_ok = False
                     try:
                         page = await asyncio.wait_for(mod.fetch_page(ctx, url, max_chars=6000), CALL_TIMEOUT)
                         if getattr(page, "ok", False) and getattr(page, "markdown", ""):
                             excerpt = page.markdown
+                            fetched_ok = True
                     except Exception:                                # noqa: BLE001
                         pass
                     finally:
                         stats["fetches"] += 1
                         charge(rc, ctx, last)
+                    if fetched_ok:
+                        consec_fetch_failures = 0
+                    else:
+                        consec_fetch_failures += 1
+                        if consec_fetch_failures >= early_stop_limit:
+                            fetch_stopped = True
+                            rc.log.warn(
+                                "WRITER",
+                                f"网页正文抓取连续 {consec_fetch_failures} 次失败，剩余参考仅保留检索摘要",
+                                "compose",
+                            )
                 refs.append({"n": len(refs) + 1, "title": str(getattr(h, "title", "") or url)[:80], "url": url,
                              "site": getattr(h, "site", None), "excerpt": truncate(excerpt.strip(), 1500), "query": q})
                 if len(refs) >= 5:
@@ -197,8 +245,14 @@ async def run_research(rc: RunContext, provider: Any, ctx_holder: dict[str, Any]
         stats["hits"] += len(refs)
     rc.totals["research_searches"] = max(stats["searches"], int(getattr(ctx, "used_searches", 0) or 0))
     rc.totals["research_fetches"] = max(stats["fetches"], int(getattr(ctx, "used_fetches", 0) or 0))
-    rc.log.info("WRITER", f"扩展研究：{len(feats)} 篇专题，检索 {stats['searches']} 次、读取网页 {stats['fetches']} 篇，"
-                          f"得到参考资料 {stats['hits']} 条；费用 ¥{rc.totals.get('research_cost_cny', 0):g}", "compose")
+    rc.log.info(
+        "WRITER",
+        f"扩展研究：聚焦 Top {len(feats)} 篇专题，检索 {stats['searches']} 次、读取网页 {stats['fetches']} 篇，"
+        f"得到参考资料 {stats['hits']} 条"
+        + ("（触发反爬/空命中早停）" if stats["early_stopped"] else "")
+        + f"；费用 ¥{rc.totals.get('research_cost_cny', 0):g}",
+        "compose",
+    )
     return stats
 
 

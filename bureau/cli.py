@@ -242,8 +242,25 @@ def cmd_groups(args: argparse.Namespace) -> int:
     from bureau.api.errors import ApiError
     from bureau.api.routes_sources import refresh_groups
     from bureau.core.constants import ALL_LIVE_PLATFORMS
+    from bureau.pipeline.collect import prune_stale_whitelisted_groups
 
     ctx = _app()
+    if args.action == "prune-stale":
+        res = asyncio.run(prune_stale_whitelisted_groups(
+            ctx,
+            platform=args.platform,
+            probe=bool(getattr(args, "probe", False)),
+            name_suffix=(getattr(args, "name_suffix", None) or None),
+            dry_run=not bool(getattr(args, "apply", False)),
+        ))
+        mode = "正式执行" if not res["dry_run"] else "预览(dry-run)"
+        print(f"废旧群清理 [{mode}]：检查 {res['checked']} 群，命中 {res['matched']} 群，归档移出 {res['archived']} 群")
+        for c in res["candidates"]:
+            print(f"  - [{c['platform']}] {c['name']} ({c['key']}) -> {c['reason']}")
+        for p, err in (res.get("probe_errors") or {}).items():
+            print(f"  ! 平台 {p} 探测失败：{err}")
+        ctx.close()
+        return 0
     platforms = [args.platform] if args.platform else [p for p in ALL_LIVE_PLATFORMS if ctx.config.get(f"sources.{p}.enabled")]
     if not platforms:
         print(f"没有启用的平台。用 --platform {'|'.join(ALL_LIVE_PLATFORMS)} 指定，或先在「情报源」页面启用。")
@@ -296,9 +313,12 @@ def build_parser() -> argparse.ArgumentParser:
     dm.add_argument("--keep", action="store_true", help="seed 时保留已有演示数据的时间锚点")
     dm.add_argument("--scale", type=float, default=None, help="数据量倍数（默认 1.0）")
     dm.set_defaults(func=cmd_demo)
-    g = sub.add_parser("groups", help="群列表")
-    g.add_argument("action", choices=["refresh"])
+    g = sub.add_parser("groups", help="群列表与废旧群自愈")
+    g.add_argument("action", choices=["refresh", "prune-stale"])
     g.add_argument("--platform", choices=list(ALL_LIVE_PLATFORMS), default=None)
+    g.add_argument("--probe", action="store_true", help="prune-stale 时实时比对平台群列表")
+    g.add_argument("--name-suffix", default=None, help="prune-stale 时仅过滤特定名称后缀的失效群")
+    g.add_argument("--apply", action="store_true", help="prune-stale 时正式落盘（默认仅 dry-run 预览）")
     g.set_defaults(func=cmd_groups)
     i = sub.add_parser("init", help="初始化配置与数据库")
     i.set_defaults(func=cmd_init)

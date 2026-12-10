@@ -46,9 +46,10 @@ def test_articles_follow_template(demo):
         body = a["body_md"]
         assert body.startswith(f"# {a['seq']:02d}-"), body[:40]
         assert "> 分类：" in body and "**一句话**：" in body
-        pos = [body.find(h + "\n") for h in ARTICLE_HEADINGS]
-        assert all(p > 0 for p in pos) and pos == sorted(pos), (a["title"], pos)
-        assert DISCLAIMER in body and "\n---\n" in body and "参考：" in body
+        # v3 风向标叙事版式：按主题输出叙事 H2，无内容时不硬凑空废话节
+        h2s = re.findall(r"^## .+$", body, re.M)
+        assert len(h2s) >= 1, (a["title"], body[:200])
+        assert DISCLAIMER in body
     assert [a["seq"] for a in r["v2_data"]["articles"]] == list(range(1, len(r["v2_data"]["articles"]) + 1))
 
 

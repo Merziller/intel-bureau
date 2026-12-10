@@ -142,6 +142,25 @@ color:var(--text2);margin:0 6px 4px 0}
 .badge.arb{color:var(--green);border-color:#1f6e3f;background:rgba(74,222,128,.08)}
 .badge.comp{color:var(--warn);border-color:#6b5520;background:rgba(251,191,36,.08)}
 .badge.comp.comp-high{color:var(--red);border-color:#7a2f35;background:rgba(248,113,113,.12)}
+.badge.memo{color:#93c5fd;border-color:#2b4f85;background:rgba(56,189,248,.10)}
+.pills-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:6px 0 12px}
+.pill{display:inline-block;font-size:12px;line-height:19px;padding:0 8px;border-radius:10px;border:1px solid var(--line2);background:var(--panel2);color:var(--text2);vertical-align:middle}
+.pill.pill-lead{color:var(--warn);border-color:#6b5520;background:rgba(251,191,36,.08)}
+.pill.pill-ready{color:var(--green);border-color:#1f6e3f;background:rgba(74,222,128,.10)}
+.pill.pill-memo{color:#93c5fd;border-color:#2b4f85;background:rgba(56,189,248,.10)}
+.art-nav{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 12px;margin:10px 0 14px;background:var(--panel2);border:1px solid var(--line);border-radius:6px;font-size:13px}
+.art-nav .nav-dis{color:var(--text3);opacity:.5}
+.art-nav .nav-toc{font-weight:600}
+.vid-fig{margin:10px 0 14px}
+.vid-card{border:1px solid var(--line);border-radius:8px;background:var(--bg2);overflow:hidden}
+.vid-card>summary{display:block;padding:0;cursor:pointer}
+.vid-card>summary:before{content:none}
+.vid-poster{display:block;width:100%;max-height:360px;object-fit:cover;border:0;border-radius:0}
+.vid-placeholder{padding:26px 16px;text-align:center;color:var(--text2);background:var(--panel2);font-size:14px}
+.vid-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;font-size:13px;color:var(--text)}
+.vid-meta{color:var(--text3);font-size:12px}
+.vid-cta{margin-left:auto;color:var(--accent);font-size:12px}
+.vid-card video{display:block;width:100%;max-height:480px;background:#000}
 .nda-banner{display:block;margin:10px 0 0;padding:8px 12px;border:1px solid #ef4444;background:rgba(239,68,68,.14);color:#fca5a5;border-radius:6px;font-weight:600;font-size:13px}
 body.nda-watermark:after{content:"🔒 涉密签约群内参 · 严禁外传 · NDA CONFIDENTIAL";position:fixed;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;font:700 32px/1.4 "Microsoft YaHei UI",sans-serif;color:rgba(248,113,113,.10);transform:rotate(-24deg);z-index:999}
 details.art{background:var(--panel);border:1px solid var(--line);border-radius:8px;margin:12px 0;scroll-margin-top:16px}

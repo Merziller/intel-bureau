@@ -15,11 +15,14 @@ def _decode_group(row: dict[str, Any] | None) -> dict[str, Any] | None:
     if row is None:
         return None
     row["tags"] = jload(row.get("tags"), [])
-    row["extra"] = jload(row.get("extra"), {})
+    extra = jload(row.get("extra"), {})
+    row["extra"] = extra if isinstance(extra, dict) else {}
     row["whitelisted"] = bool(row.get("whitelisted"))
     row["is_demo"] = bool(row.get("is_demo"))
     row["confidential"] = bool(row.get("confidential"))
     row["export_safe"] = False if row["confidential"] else bool(row.get("export_safe"))
+    row["stale_archived"] = bool(row["extra"].get("stale_archived", False))
+    row["permanent_fail_count"] = int(row["extra"].get("permanent_fail_count") or 0)
     return row
 
 
@@ -146,12 +149,22 @@ class GroupMixin(LinkMixin):
             sets.append("updated_at=?")
             params += [self.now_iso(), key]
             with self.db.tx():
-                cur_row = self.db.query_one("SELECT key, confidential FROM groups WHERE key=?", (key,))
+                cur_row = self.db.query_one("SELECT key, confidential, extra FROM groups WHERE key=?", (key,))
                 if cur_row is None:
                     return None
                 effective_conf = new_conf if new_conf is not None else int(cur_row.get("confidential") or 0)
                 if req_export_safe == 1 and effective_conf == 1:
                     raise ValueError(f"涉密群严禁开启出口授权（export_safe）：{key}")
+                # 用户手动重新开启白名单时，自动清除旧的 stale_archived 归档标记与永久失败计数
+                if fields.get("whitelisted") is True:
+                    cur_extra = jload(cur_row.get("extra"), {})
+                    if isinstance(cur_extra, dict) and (cur_extra.get("stale_archived") or cur_extra.get("permanent_fail_count")):
+                        cur_extra.pop("stale_archived", None)
+                        cur_extra.pop("stale_archived_at", None)
+                        cur_extra.pop("stale_reason", None)
+                        cur_extra["permanent_fail_count"] = 0
+                        sets.insert(-1, "extra=?")
+                        params.insert(-2, jdump(cur_extra))
                 self.db.execute(f"UPDATE groups SET {', '.join(sets)} WHERE key=?", params)
                 # 涉密级联：切换群密级时同事务刷新 messages / link_mentions / message_media_map，0→1 强制清零 export_safe
                 if new_conf is not None:
@@ -162,22 +175,117 @@ class GroupMixin(LinkMixin):
 
     def bulk_whitelist(self, keys: list[str], whitelisted: bool) -> int:
         n = 0
+        ts = self.now_iso()
         with self.db.tx():
-            for part in chunked(list(keys)):
-                cur = self.db.execute(f"UPDATE groups SET whitelisted=?, updated_at=? WHERE key IN ({placeholders(len(part))})",
-                                      [int(whitelisted), self.now_iso(), *part])
-                n += cur.rowcount
+            if whitelisted:
+                # 批量重新开启白名单时，同步清除 stale_archived 与永久失败计数，避免被 whitelisted_groups() 永久过滤死锁
+                for key in keys:
+                    row = self.db.query_one("SELECT key, extra FROM groups WHERE key=?", (key,))
+                    if row is None:
+                        continue
+                    extra = jload(row.get("extra"), {})
+                    if not isinstance(extra, dict):
+                        extra = {}
+                    extra.pop("stale_archived", None)
+                    extra.pop("stale_archived_at", None)
+                    extra.pop("stale_reason", None)
+                    extra["permanent_fail_count"] = 0
+                    cur = self.db.execute(
+                        "UPDATE groups SET whitelisted=1, extra=?, updated_at=? WHERE key=?",
+                        (jdump(extra), ts, key),
+                    )
+                    n += cur.rowcount
+            else:
+                for part in chunked(list(keys)):
+                    cur = self.db.execute(f"UPDATE groups SET whitelisted=?, updated_at=? WHERE key IN ({placeholders(len(part))})",
+                                          [0, ts, *part])
+                    n += cur.rowcount
         return n
 
     def whitelisted_groups(self, *, platforms: list[str] | None = None, keys: list[str] | None = None,
-                           is_demo: bool | None = None, confidential: bool | None = None) -> list[dict[str, Any]]:
+                           is_demo: bool | None = None, confidential: bool | None = None,
+                           include_stale: bool = False) -> list[dict[str, Any]]:
         rows, _ = self.list_groups(whitelisted=True, is_demo=is_demo, confidential=confidential)
+        if not include_stale:
+            rows = [r for r in rows if not r.get("stale_archived")]
         if platforms:
             rows = [r for r in rows if r["platform"] in platforms]
         if keys:
             ks = set(keys)
             rows = [r for r in rows if r["key"] in ks]
         return rows
+
+    def record_group_permanent_failure(self, key: str, error: str, *, threshold: int = 2) -> dict[str, Any]:
+        """记录群的永久不可访问错误（如已退群/无权限/群已解散）；连续达到 threshold 次自动标 stale_archived 并移出活跃采集。"""
+        ts = self.now_iso()
+        limit = max(1, int(threshold))
+        with self.db.tx():
+            row = self.db.query_one("SELECT key, whitelisted, extra FROM groups WHERE key=?", (key,))
+            if row is None:
+                return {"found": False, "count": 0, "archived": False, "group": None}
+            extra = jload(row.get("extra"), {})
+            if not isinstance(extra, dict):
+                extra = {}
+            count = int(extra.get("permanent_fail_count") or 0) + 1
+            extra["permanent_fail_count"] = count
+            extra["last_perm_error"] = str(error or "")[:240]
+            extra["last_perm_error_at"] = ts
+            archived = count >= limit
+            if archived:
+                extra["stale_archived"] = True
+                extra["stale_archived_at"] = ts
+                extra["stale_reason"] = str(error or "permanent_inaccessible")[:240]
+                self.db.execute(
+                    "UPDATE groups SET whitelisted=0, extra=?, updated_at=? WHERE key=?",
+                    (jdump(extra), ts, key),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE groups SET extra=?, updated_at=? WHERE key=?",
+                    (jdump(extra), ts, key),
+                )
+        return {"found": True, "count": count, "archived": archived, "group": self.get_group(key)}
+
+    def reset_group_permanent_failure(self, key: str) -> None:
+        """群采集恢复成功时，清零历史永久失败计数。"""
+        row = self.db.query_one("SELECT extra FROM groups WHERE key=?", (key,))
+        if row is None:
+            return
+        extra = jload(row.get("extra"), {})
+        if not isinstance(extra, dict):
+            return
+        if extra.get("permanent_fail_count") or extra.get("last_perm_error"):
+            extra["permanent_fail_count"] = 0
+            extra.pop("last_perm_error", None)
+            extra.pop("last_perm_error_at", None)
+            self.db.execute("UPDATE groups SET extra=?, updated_at=? WHERE key=?", (jdump(extra), self.now_iso(), key))
+
+    def archive_stale_groups(self, keys: list[str], *, reason: str = "permanent_inaccessible") -> int:
+        """批量将永久失效的旧群归档为 stale_archived 并移出活跃白名单（不删除历史消息）。"""
+        ts = self.now_iso()
+        n = 0
+        with self.db.tx():
+            for key in dict.fromkeys(keys):
+                row = self.db.query_one("SELECT extra FROM groups WHERE key=?", (key,))
+                if row is None:
+                    continue
+                extra = jload(row.get("extra"), {})
+                if not isinstance(extra, dict):
+                    extra = {}
+                extra["stale_archived"] = True
+                extra["stale_archived_at"] = ts
+                extra["stale_reason"] = str(reason or "permanent_inaccessible")[:240]
+                extra["permanent_fail_count"] = max(2, int(extra.get("permanent_fail_count") or 0))
+                cur = self.db.execute(
+                    "UPDATE groups SET whitelisted=0, extra=?, updated_at=? WHERE key=?",
+                    (jdump(extra), ts, key),
+                )
+                n += cur.rowcount
+        return n
+
+    def list_stale_groups(self, *, platform: str | None = None) -> list[dict[str, Any]]:
+        rows, _ = self.list_groups(platform=platform, is_demo=False)
+        return [r for r in rows if r.get("stale_archived") or int(r.get("permanent_fail_count") or 0) > 0]
 
     def group_activity(self, keys: list[str], end: datetime) -> dict[str, dict[str, int]]:
         """每个群在 end 之前 24 小时和 7 天的消息数。"""

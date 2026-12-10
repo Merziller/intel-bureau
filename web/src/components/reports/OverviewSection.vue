@@ -1,10 +1,12 @@
 <script setup lang="ts">
-/** 今日总览（§3.1）：数据卡 → 一句话总结与今日风向 → 今日 N 篇专题（点击直达）→ 资源计数 */
+/** 今日总览四件套：数据口径块 → 3–4 条今日风向速览 → 编号专题直达目录 → 底部四大全局资源池（无宽表 ul/li + 管道符） */
 import { computed } from 'vue'
-import type { ArticleDTO, ReportDTO, SectionKey } from '@/api/types'
+import type { ArticleDTO, ReportDTO, ResourceDTO, SectionKey } from '@/api/types'
 import { enhanceMarkdown } from '@/utils/mdEnhance'
+import { safeUrl } from '@/utils/markdown'
 import { categoryColor, categoryName } from '@/utils/meta'
-import { fmtInt } from '@/utils/format'
+import { fmtCompact, fmtInt } from '@/utils/format'
+import CopyButton from '../ui/CopyButton.vue'
 import MdView from '../ui/MdView.vue'
 import RiskBadge from '../ui/RiskBadge.vue'
 import { RESOURCE_GROUPS, pad2, stripLeadHeading } from './sections'
@@ -29,10 +31,45 @@ const cards = computed(() => {
 })
 const md = computed(() => {
   const raw = props.rep.sections?.overview ?? ''
-  return raw.trim() ? enhanceMarkdown(stripLeadHeading(raw, '今日总览'), { fold: false, overview: props.articles.length > 0 }).html : ''
+  return raw.trim() ? enhanceMarkdown(stripLeadHeading(raw, '今日总览'), { fold: false, overview: true, reportId: props.rep.id }).html : ''
 })
-const resCounts = computed(() => RESOURCE_GROUPS.map((g) => ({ ...g, n: (props.rep.resources ?? []).filter((r) => g.kinds.includes(r.kind)).length }))
-  .filter((g) => g.n > 0))
+
+const PROVIDER: Record<string, string> = {
+  baidu: '百度网盘', quark: '夸克网盘', uc: 'UC 网盘', aliyun: '阿里云盘', alipan: '阿里云盘',
+  '115': '115 网盘', lanzou: '蓝奏云', '123pan': '123 云盘', tianyi: '天翼云盘',
+  xunlei: '迅雷云盘', caiyun: '移动云盘', google_drive: 'Google Drive',
+}
+const metaStr = (r: ResourceDTO, ...keys: string[]) => {
+  for (const k of keys) {
+    const v = r.meta?.[k]
+    if (v !== undefined && v !== null && v !== '') return String(v)
+  }
+  return ''
+}
+const metaNum = (r: ResourceDTO, k: string) => {
+  const v = Number(r.meta?.[k])
+  return Number.isFinite(v) && r.meta?.[k] !== undefined && r.meta?.[k] !== null ? fmtCompact(v) : ''
+}
+const providerName = (r: ResourceDTO) => {
+  const raw = metaStr(r, 'provider')
+  return PROVIDER[raw.toLowerCase()] ?? (raw || '网盘')
+}
+const isReadyNetdisk = (r: ResourceDTO) => (
+  r.monetize_status === 'ready'
+  || r.monetize_status === 'monetize_ready'
+  || Boolean(r.meta?.monetize_ready || r.meta?.monetized || r.meta?.relayed || r.meta?.own_link)
+)
+const monetizeLabel = (r: ResourceDTO) => r.monetize_label || (isReadyNetdisk(r) ? '创收可用' : '待洗内阅线索')
+
+const FOUR_POOL_KEYS = ['github', 'x', 'wechat_article', 'netdisk'] as const
+const resourcePools = computed(() => {
+  const all = props.rep.resources ?? []
+  return FOUR_POOL_KEYS.map((key) => {
+    const g = RESOURCE_GROUPS.find((x) => x.key === key)!
+    const rows = all.filter((r) => g.kinds.includes(r.kind))
+    return { key, title: g.title, rows: rows.slice(0, 8), total: rows.length }
+  }).filter((p) => p.total > 0)
+})
 </script>
 
 <template>
@@ -47,20 +84,23 @@ const resCounts = computed(() => RESOURCE_GROUPS.map((g) => ({ ...g, n: (props.r
 
     <MdView v-if="md" :html="md" @anchor="emit('anchor', $event)" />
     <div v-else-if="rep.judgments.length" class="md read">
-      <h2>今日风向</h2>
-      <ol><li v-for="(j, i) in rep.judgments" :key="i"><strong>{{ j.text }}</strong><br /><span class="dim">依据：{{ j.basis }}</span></li></ol>
+      <h2>今日风向速览</h2>
+      <ol><li v-for="(j, i) in rep.judgments.slice(0, 4)" :key="i"><strong>{{ j.text }}</strong><br /><span class="dim">依据：{{ j.basis }}</span></li></ol>
     </div>
 
     <section v-if="articles.length" class="feat">
       <div class="fh">
-        <h4>今日 {{ articles.length }} 篇专题</h4>
+        <h4>今日 {{ articles.length }} 篇专题直达目录</h4>
         <button class="btn sm ghost" @click="emit('go', 'articles')">卡片视图</button>
       </div>
       <ol class="list-reset fl">
         <li v-for="a in articles" :key="a.id">
           <button class="fi" :style="{ '--cc': categoryColor(a.category) }" @click="emit('open', a.seq)">
             <span class="sq num">{{ pad2(a.seq) }}</span>
-            <span class="ft">{{ a.title }}</span>
+            <span class="ft">
+              {{ a.title }}
+              <span v-if="a.is_memo" class="memo-tag">备忘录</span>
+            </span>
             <span class="fc">{{ categoryName(a.category) }}</span>
             <RiskBadge :flags="a.risk_flags" :max="2" sm />
           </button>
@@ -68,17 +108,66 @@ const resCounts = computed(() => RESOURCE_GROUPS.map((g) => ({ ...g, n: (props.r
       </ol>
     </section>
 
-    <section v-if="resCounts.length" class="res">
-      <h4>外部精选资源</h4>
-      <div class="rc">
-        <button v-for="g in resCounts" :key="g.key" class="chip" @click="emit('go', 'resources')">{{ g.title }} <b class="num">{{ g.n }}</b></button>
+    <section v-if="resourcePools.length" class="res">
+      <div class="fh">
+        <h4>底部四大全局资源池</h4>
+        <button class="btn sm ghost" @click="emit('go', 'resources')">进入完整资源库</button>
+      </div>
+      <div class="pools">
+        <div v-for="p in resourcePools" :key="p.key" class="pool">
+          <h5>{{ p.title }}<span class="num">{{ p.total }}</span></h5>
+          <ul class="pool-ul">
+            <li v-for="(r, idx) in p.rows" :key="r.url + idx" class="pool-li">
+              <a v-if="safeUrl(r.url)" :href="safeUrl(r.url)!" target="_blank" rel="noopener noreferrer" class="pl-title">{{ r.title || r.url }}</a>
+              <span v-else class="pl-title">{{ r.title || r.url }}</span>
+              <template v-if="p.key === 'github'">
+                <span v-if="metaNum(r, 'stars')" class="pl-sep">｜</span>
+                <span v-if="metaNum(r, 'stars')" class="pl-meta num">Star {{ metaNum(r, 'stars') }}</span>
+                <span v-if="metaStr(r, 'language')" class="pl-sep">｜</span>
+                <span v-if="metaStr(r, 'language')" class="pl-meta">{{ metaStr(r, 'language') }}</span>
+                <span v-if="metaStr(r, 'description') || r.note" class="pl-sep">｜</span>
+                <span v-if="metaStr(r, 'description') || r.note" class="pl-desc">{{ metaStr(r, 'description') || r.note }}</span>
+              </template>
+              <template v-else-if="p.key === 'x'">
+                <span v-if="metaStr(r, 'author', 'screen_name')" class="pl-sep">｜</span>
+                <span v-if="metaStr(r, 'author', 'screen_name')" class="pl-meta">{{ metaStr(r, 'author', 'screen_name') }}</span>
+                <span v-if="metaNum(r, 'likes')" class="pl-sep">｜</span>
+                <span v-if="metaNum(r, 'likes')" class="pl-meta num">赞 {{ metaNum(r, 'likes') }}</span>
+                <span v-if="metaNum(r, 'retweets')" class="pl-sep">｜</span>
+                <span v-if="metaNum(r, 'retweets')" class="pl-meta num">转 {{ metaNum(r, 'retweets') }}</span>
+                <span v-if="metaStr(r, 'summary', 'text') || r.note" class="pl-sep">｜</span>
+                <span v-if="metaStr(r, 'summary', 'text') || r.note" class="pl-desc">{{ metaStr(r, 'summary', 'text') || r.note }}</span>
+              </template>
+              <template v-else-if="p.key === 'wechat_article'">
+                <span v-if="metaStr(r, 'author')" class="pl-sep">｜</span>
+                <span v-if="metaStr(r, 'author')" class="pl-meta">{{ metaStr(r, 'author') }}</span>
+                <span v-if="metaNum(r, 'words')" class="pl-sep">｜</span>
+                <span v-if="metaNum(r, 'words')" class="pl-meta num">{{ metaNum(r, 'words') }} 字</span>
+                <span v-if="metaStr(r, 'summary') || r.note" class="pl-sep">｜</span>
+                <span v-if="metaStr(r, 'summary') || r.note" class="pl-desc">{{ metaStr(r, 'summary') || r.note }}</span>
+              </template>
+              <template v-else-if="p.key === 'netdisk'">
+                <span class="pl-sep">｜</span>
+                <span class="pl-meta">{{ providerName(r) }}</span>
+                <template v-if="r.code">
+                  <span class="pl-sep">｜</span>
+                  <span class="pl-code">提取码 <b class="num">{{ r.code }}</b> <CopyButton :text="r.code" what="提取码" /></span>
+                </template>
+                <span class="pl-sep">｜</span>
+                <span class="pl-flag" :class="isReadyNetdisk(r) ? 'ok' : 'pending'">{{ monetizeLabel(r) }}</span>
+                <span v-if="r.note" class="pl-sep">｜</span>
+                <span v-if="r.note" class="pl-desc">{{ r.note }}</span>
+              </template>
+            </li>
+          </ul>
+        </div>
       </div>
     </section>
   </div>
 </template>
 
 <style scoped>
-.ov { display: flex; flex-direction: column; gap: 24px; max-width: 920px; }
+.ov { display: flex; flex-direction: column; gap: 24px; max-width: 960px; }
 .cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
 .card { display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; text-align: left; border: 1px solid var(--line); background: rgba(10, 22, 46, 0.5); min-width: 0; }
 .card.link:hover { border-color: var(--line-strong); background: rgba(34, 228, 255, 0.05); }
@@ -94,9 +183,22 @@ const resCounts = computed(() => RESOURCE_GROUPS.map((g) => ({ ...g, n: (props.r
 .fi .sq { font-size: 14px; font-weight: 600; color: var(--cc); }
 .fi .ft { font-size: 15.5px; color: var(--text-0); line-height: 1.5; }
 .fi .fc { font-size: 12px; color: var(--cc); white-space: nowrap; }
-.res h4 { margin-bottom: 10px; }
-.rc { display: flex; flex-wrap: wrap; gap: 8px; }
-.rc .chip { height: 26px; padding: 0 12px; font-size: 13px; border-radius: 13px; }
-.rc .chip b { color: var(--cyan); margin-left: 4px; }
-.rc .chip:hover { border-color: var(--line-strong); color: var(--text-0); }
+.memo-tag { display: inline-block; margin-left: 6px; padding: 0 6px; font-size: 11px; color: var(--cyan); border: 1px solid rgba(34, 228, 255, 0.35); border-radius: 9px; vertical-align: 1px; }
+.pools { display: flex; flex-direction: column; gap: 14px; }
+.pool { padding: 12px 14px; border: 1px solid var(--line); background: rgba(10, 22, 46, 0.45); border-radius: 4px; }
+.pool h5 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: 14.5px; color: var(--text-0); }
+.pool h5 .num { font-size: 12px; color: var(--cyan); font-weight: 500; }
+.pool-ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; line-height: 1.65; }
+.pool-li { color: var(--text-1); word-break: break-word; }
+.pl-title { color: var(--text-0); font-weight: 600; }
+.pl-title:hover { color: var(--cyan); }
+.pl-sep { margin: 0 4px; color: var(--text-2); }
+.pl-meta { color: var(--cyan); font-size: 12.5px; }
+.pl-desc { color: var(--text-2); font-size: 13px; }
+.pl-code { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--text-1); }
+.pl-code b { color: var(--cyan); }
+.pl-flag { display: inline-block; padding: 0 6px; font-size: 11.5px; border-radius: 9px; border: 1px solid var(--line); }
+.pl-flag.pending { color: #f2c879; border-color: rgba(255, 176, 32, 0.38); background: rgba(255, 176, 32, 0.08); }
+.pl-flag.ok { color: var(--green); border-color: rgba(43, 255, 154, 0.38); background: rgba(43, 255, 154, 0.08); }
+@media (max-width: 720px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 </style>

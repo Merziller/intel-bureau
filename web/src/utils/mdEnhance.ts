@@ -8,6 +8,7 @@
  * - 行内代码里的风险标签（`⚠ 账号风险`）变成风险徽标；免责声明、「一句话」段落单独样式。
  */
 import { renderMarkdown, safeUrl } from './markdown'
+import { resolveAssetUrl } from '@/api/endpoints'
 import { RISK_LABELS, isSevereRisk } from './risk'
 
 export interface TocEntry { i: number; level: 2 | 3; text: string }
@@ -28,6 +29,10 @@ export interface EnhanceOptions {
    * 板块里的 h3 升为 h2。
    */
   overview?: boolean
+  /** 报告 ID：传入后允许正文中的同源报告配图就地渲染为 <figure> */
+  reportId?: string
+  /** 隐藏正文中重复的纯文本连读导航（由 ArticleReader 交互栏接管） */
+  dropInlineNav?: boolean
 }
 export interface Enhanced { html: string; toc: TocEntry[] }
 
@@ -180,14 +185,21 @@ function bracketRisks(doc: Document, root: DocumentFragment): void {
 
 function overviewTidy(root: DocumentFragment): void {
   for (const el of [...root.children]) {
-    if (el.tagName === 'P' && /^\s*数据卡[：:]/.test(el.textContent ?? '')) el.remove()
+    if (el.tagName === 'P' && /^\s*(?:数据卡|数据口径)[：:]/.test(el.textContent ?? '')) el.remove()
   }
   const kids = [...root.children]
-  const i = kids.findIndex((e) => /^H[2-4]$/.test(e.tagName) && /今日\s*\d+\s*篇专题/.test(e.textContent ?? ''))
-  if (i >= 0) {
-    kids[i]!.remove()
-    const next = kids[i + 1]
-    if (next && (next.tagName === 'OL' || next.tagName === 'UL' || next.tagName === 'P')) next.remove()
+  for (let idx = 0; idx < kids.length; idx++) {
+    const e = kids[idx]!
+    const txt = e.textContent ?? ''
+    if (/^H[2-4]$/.test(e.tagName) && (/今日\s*\d+\s*篇专题/.test(txt) || /(?:今日|底部)四大全局资源池|全局精选资源池/.test(txt))) {
+      const stopRe = /(?:今日|底部)四大全局资源池|全局精选资源池/.test(txt) ? /^H2$/ : /^H[2-3]$/
+      e.remove()
+      for (let j = idx + 1; j < kids.length; j++) {
+        const nxt = kids[j]!
+        if (stopRe.test(nxt.tagName)) break
+        nxt.remove()
+      }
+    }
   }
   ;[...root.children].filter((e) => e.tagName === 'H3').forEach((h) => {
     const h2 = h.ownerDocument.createElement('h2')
@@ -201,7 +213,11 @@ export function enhanceMarkdown(src: string | null | undefined, opt: EnhanceOpti
   // 参考列表：正文里的「参考：」块总是切掉，统一重建；有 research_refs 时以它为准
   const split = splitRefs(src)
   const refs = opt.refs?.length ? opt.refs : split.refs
-  const clean = renderMarkdown(split.body)
+  const reportId = opt.reportId
+  const clean = renderMarkdown(
+    split.body,
+    reportId ? { resolveImage: (raw) => resolveAssetUrl(reportId, raw) } : undefined,
+  )
   if (!clean) return { html: '', toc: [] }
   const tpl = document.createElement('template')
   tpl.innerHTML = clean
@@ -214,6 +230,19 @@ export function enhanceMarkdown(src: string | null | undefined, opt: EnhanceOpti
     const bq = [...root.children].slice(0, 3).find((e) => e.tagName === 'BLOCKQUOTE')
     if (bq && /分类[：:]|来源[：:]/.test(bq.textContent ?? '')) bq.remove()
   }
+  if (opt.dropInlineNav) {
+    for (const el of [...root.children]) {
+      const txt = el.textContent ?? ''
+      if ((el.tagName === 'P' || el.tagName === 'BLOCKQUOTE') && (/(?:←\s*上一篇|已到首篇).*目录/.test(txt) || /目录.*(?:下一篇|→)/.test(txt))) {
+        el.remove()
+      }
+    }
+  }
+  // 将 <p><figure>...</figure></p> 展开避免块级嵌套
+  root.querySelectorAll('p > figure.md-fig').forEach((fig) => {
+    const p = fig.parentElement
+    if (p && p.childNodes.length === 1) p.replaceWith(fig)
+  })
 
   if (opt.appendDisclaimer) root.appendChild(mk(doc, 'p', 'md-disclaimer', opt.appendDisclaimer))
   if (refs.length) {

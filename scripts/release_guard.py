@@ -120,6 +120,19 @@ OSS_CHANNEL_TERM_ALLOW_FILES = frozenset({
 })
 PRIVATE_PATH_RE = re.compile(r"(?:opc-data|private-finance|private-study)", re.I)
 PRIVATE_DOMAIN_RE = re.compile(r"\bso\.heyangai\.com\b", re.I)
+# 样例配置文件严格禁入个人垂直赛道硬编码（不误杀 config/taxonomy.yaml 通用行业分类与合法版权声明）
+OSS_EXAMPLE_PRIVATE_TRACKS: tuple[str, ...] = (
+    "网盘拉新与副业实操",
+    "轻纺面料与垂直电商",
+    "轻纺面料",
+    "柯桥面料",
+    "色织格条",
+    "泡泡布",
+    "右豹",
+)
+OSS_EXAMPLE_STRICT_FILES = frozenset({
+    "config/settings.example.yaml",
+})
 
 
 @dataclass
@@ -232,6 +245,36 @@ def scan_repository(root: Path, *, extra_blocked_terms: Iterable[str] = ()) -> l
                 findings.append(Finding("oss_purity_private_path", rel, lineno, f"禁止在开源仓库硬编码私有目录路径：{m.group(0)}"))
             for m in PRIVATE_DOMAIN_RE.finditer(line):
                 findings.append(Finding("oss_purity_private_domain", rel, lineno, f"禁止在开源仓库硬编码私域站点：{m.group(0)}"))
+            if rel in OSS_EXAMPLE_STRICT_FILES:
+                for term in OSS_EXAMPLE_PRIVATE_TRACKS:
+                    if term in line:
+                        findings.append(Finding(
+                            "oss_purity_example_private_track",
+                            rel,
+                            lineno,
+                            f"禁止在样例配置 {rel} 中残留作者个人垂直赛道词：{term}",
+                        ))
+
+    # 8. 结构性安全契约门禁：核验 Stage 5.5 Planner 与 merge 显式传递 confidential_scope 实现涉密物理分轨
+    planner_file = root / "bureau" / "pipeline" / "planner.py"
+    merge_file = root / "bureau" / "pipeline" / "merge.py"
+    if planner_file.is_file() and merge_file.is_file():
+        p_txt = planner_file.read_text(encoding="utf-8", errors="ignore")
+        m_txt = merge_file.read_text(encoding="utf-8", errors="ignore")
+        if "confidential_scope" not in p_txt or "ConfidentialIsolationError" not in p_txt:
+            findings.append(Finding(
+                "planner_confidential_scope_guard",
+                "bureau/pipeline/planner.py",
+                0,
+                "Stage 5.5 Editorial Planner 缺少 confidential_scope 参数或 ConfidentialIsolationError 强隔离断言",
+            ))
+        if "confidential_scope=" not in m_txt:
+            findings.append(Finding(
+                "planner_confidential_scope_guard",
+                "bureau/pipeline/merge.py",
+                0,
+                "merge.py 调用 Planner 时必须显式按双轨传递 confidential_scope=0/1",
+            ))
 
     return findings
 

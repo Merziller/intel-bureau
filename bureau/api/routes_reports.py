@@ -68,19 +68,20 @@ def export_report(rid: str, request: Request, format: str = "md", inline: int = 
         content = json.dumps(report_dto(r, ctx.store.report_items(rid, confidential=0)), ensure_ascii=False, indent=2)
     disp = "inline" if inline else "attachment"
     headers = {"Content-Disposition": f"{disp}; filename=\"{rid}.{format}\"; filename*=UTF-8''{rid}.{format}"}
-    if format == "html":   # 报告 HTML 自带内联样式，不含脚本；图片只能来自本服务的 assets 接口
-        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
+    if format == "html":   # 报告 HTML 自带内联样式，不含脚本；图片与视频只能来自本服务的 assets 接口
+        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'"
         token = request.query_params.get("token")
-        if inline and token:                    # 浏览器里预览：相对路径的图片改走 assets 接口（同一个令牌）
-            content = _ASSET_SRC.sub(lambda m: f'src="/api/reports/{rid}/assets/{m.group(2)}?token={quote(token)}"',
+        if inline and token:                    # 浏览器里预览：相对路径的图片/视频改走 assets 接口（同一个令牌）
+            content = _ASSET_SRC.sub(lambda m: f'{m.group(1)}="/api/reports/{rid}/assets/{m.group(3)}?token={quote(token)}"',
                                      content or "")
     return Response(content=content, media_type=media[format], headers=headers)
 
 
-_ASSET_SRC = re.compile(r'src="([\w.-]+)_assets/([\w.-]+)"')
+_ASSET_SRC = re.compile(r'(src|poster)="([\w.-]+)_assets/([\w.-]+)"')
 _ASSET_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,80}$")
 ASSET_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
-               ".bmp": "image/bmp", ".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8",
+               ".bmp": "image/bmp", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+               ".m4v": "video/mp4", ".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8",
                ".md": "text/markdown; charset=utf-8", ".csv": "text/csv; charset=utf-8",
                ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -89,7 +90,7 @@ ASSET_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 
 @router.get("/reports/{rid}/assets/{name}")
 def report_asset(rid: str, name: str, ctx: AppContext = Depends(get_ctx)) -> Response:
-    """报告图片 / 文档。只能读这份报告的 <report_id>_assets/ 目录里、报告登记过的文件（防路径穿越）。"""
+    """报告图片 / 视频 / 文档。只能读这份报告的 <report_id>_assets/ 目录里、报告登记过的文件（防路径穿越）。"""
     r = _report_or_404(ctx, rid)
     if not _ASSET_NAME.match(name) or ".." in name:
         raise ApiError(400, "invalid_asset", "文件名不合法")
@@ -102,10 +103,15 @@ def report_asset(rid: str, name: str, ctx: AppContext = Depends(get_ctx)) -> Res
     reports_root = ctx.paths.reports.resolve()
     folder = assets_dir_for(html, rid).resolve()
     target = (folder / name).resolve()
-    known = {m.get("url", "").rsplit("/", 1)[-1] for m in (r.get("v2_data") or {}).get("media") or []}
+    known: set[str] = set()
+    for m in (r.get("v2_data") or {}).get("media") or []:
+        for ukey in ("url", "poster_url"):
+            uval = str(m.get(ukey) or "")
+            if uval:
+                known.add(uval.rsplit("/", 1)[-1])
     if reports_root not in folder.parents or target.parent != folder or name not in known or not target.is_file():
         raise ApiError(404, "asset_not_found", "文件不存在")
-    disp = "inline" if ASSET_TYPES[ext].startswith("image/") else "attachment"
+    disp = "inline" if ASSET_TYPES[ext].startswith(("image/", "video/")) else "attachment"
     return FileResponse(target, media_type=ASSET_TYPES[ext], headers={
         "Content-Disposition": f"{disp}; filename=\"{name}\"", "Cache-Control": "private, max-age=86400",
         "Content-Security-Policy": "default-src 'none'; sandbox"})

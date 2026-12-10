@@ -164,6 +164,11 @@ async def deliver_ordered(app: Any, channels: list[dict[str, Any]], payload: Any
 
 
 async def run(rc: RunContext) -> StageResult:
+    if getattr(rc, "llm_circuit_open", False):
+        alert = getattr(rc, "fail_closed_alert", "") or "触发 Fail-Closed 熔断，已跳过全部正式对外推送"
+        rc.log.warn("COURIER", alert, "deliver")
+        return StageResult(metrics={"channels": 0, "ok": 0, "failed": 0, "circuit_broken": 1},
+                           message="Fail-Closed 熔断，跳过推送")
     if rc.dry_run:
         rc.log.info("COURIER", "仅预览（dry_run）：不投递任何通道，报告已写入本地", "deliver")
         return StageResult(metrics={"channels": 0, "ok": 0, "failed": 0, "dry_run": 1}, message="仅预览，未投递")

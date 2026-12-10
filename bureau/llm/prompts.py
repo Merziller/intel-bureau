@@ -11,13 +11,14 @@ from typing import Any
 
 from bureau.llm.base import INJECTION_GUARD
 
-# v1 的三个模板仍保留（v1 服务在读）；v2 的流水线读后四个新文件（docs/V2_KNOWLEDGE.md §9）
-PROMPT_NAMES = ("extract", "compose", "merge", "extract_v2", "article", "digest", "research_queries")
+# v1 的三个模板仍保留（v1 服务在读）；v2/v3 的流水线读后五个新文件
+PROMPT_NAMES = ("extract", "compose", "merge", "extract_v2", "planner", "article", "digest", "research_queries")
 REQUIRED: dict[str, tuple[str, ...]] = {
     "extract": ("{{chat_log}}",),
     "compose": ("{{data}}",),
     "merge": ("{{pair}}",),
     "extract_v2": ("{{chat_log}}",),
+    "planner": ("{{data}}",),
     "article": ("{{data}}",),
     "digest": ("{{data}}",),
     "research_queries": ("{{data}}",),

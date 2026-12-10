@@ -18,9 +18,31 @@ from bureau.core.store.base import jdump, jload
 _JSON_COLS = (("tags", []), ("risk_flags", []), ("keywords", []), ("links", []), ("sources", []))
 _UPDATE_RE = re.compile(r"^## (\d{4}-\d{2}-\d{2}) 更新[ \t]*$", re.M)
 MATCH_THRESHOLD = 0.5
+KB_MAX_KEYWORDS = 20
+KB_MAX_BODY_CHARS = 15000
+KB_MAX_UPDATES = 5
+KB_SEALED_TAG = "已封卷"
+KB_SEALED_FP_SUFFIX = "#sealed"
 _SUMMARY_COLS = ("a.rid, a.id, a.scope, a.title, a.category, a.tags, a.hook, a.risk_flags, a.sources, a.first_day, "
                  "a.last_day, a.created_at, a.updated_at, a.confidential, "
                  "(SELECT COUNT(*) FROM kb_versions v WHERE v.kb_id=a.id) AS n_versions")
+
+
+def is_sealed_kb(row: dict[str, Any]) -> bool:
+    fp = str(row.get("fingerprint") or "")
+    if fp.endswith(KB_SEALED_FP_SUFFIX):
+        return True
+    tags = row.get("tags") or []
+    return KB_SEALED_TAG in tags
+
+
+def freeze_keywords(existing: Iterable[str], incoming: Iterable[str], limit: int = KB_MAX_KEYWORDS) -> list[str]:
+    """核心词冻结：已有词达到上限后严格冻结不再吸纳新词，杜绝关键词膨胀引发黑洞合并。"""
+    old = list(dict.fromkeys(str(k).strip().lower() for k in existing if str(k).strip()))[:limit]
+    if len(old) >= limit:
+        return old
+    inc = [str(k).strip().lower() for k in incoming if str(k).strip()]
+    return list(dict.fromkeys([*old, *inc]))[:limit]
 
 
 def _decode(row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -118,16 +140,18 @@ class KbMixin:
     # ---------------- 写入 ----------------
     def kb_match(self, scope: str, fingerprint: str, keywords: list[str], links: list[str],
                  exclude: set[str] | None = None, *, confidential: int = 0) -> tuple[dict[str, Any] | None, float]:
-        """按密级强隔离匹配已有知识库条目：严禁跨密级合并。"""
+        """按密级强隔离匹配已有知识库条目：严禁跨密级合并，且自动跳过已封卷条目。"""
         cval = 1 if int(confidential) else 0
         rows = self.db.query(
-            "SELECT id, fingerprint, keywords, links, first_day, confidential FROM kb_articles "
+            "SELECT id, fingerprint, keywords, links, tags, first_day, confidential FROM kb_articles "
             "WHERE scope=? AND confidential=?", (scope, cval))
         best, best_sim = None, 0.0
         for r in rows:
             if exclude and r["id"] in exclude:
                 continue
             r = _decode(r) or r
+            if is_sealed_kb(r):
+                continue
             sim = similarity(fingerprint, keywords, links, r)
             if sim > best_sim:
                 best, best_sim = r, sim
@@ -135,42 +159,90 @@ class KbMixin:
 
     def kb_upsert(self, scope: str, art: dict[str, Any], *, day: str, report_id: str,
                   claimed: set[str] | None = None, confidential: int | None = None) -> tuple[str, str]:
-        """写入一篇专题。严格按 confidential 隔离，绝不跨密级合并。返回 (kb_id, created|merged)。"""
+        """写入一篇专题。严格按 confidential 隔离，核心词冻结 <=20，单篇超 15000 字或超 5 次更新自动封卷拆新卷。"""
         now = self.now_iso()
         cval = 1 if int(art.get("confidential", 0) if confidential is None else confidential) else 0
-        kws = [str(k).lower() for k in art.get("keywords") or []][:60]
+        kws = freeze_keywords([], art.get("keywords") or [], KB_MAX_KEYWORDS)
         links = [str(u) for u in art.get("links") or []][:40]
-        target, _sim = self.kb_match(scope, str(art.get("fingerprint") or ""), kws, links, claimed, confidential=cval)
+        raw_fp = str(art.get("fingerprint") or "").removesuffix(KB_SEALED_FP_SUFFIX)
+        target, _sim = self.kb_match(scope, raw_fp, kws, links, claimed, confidential=cval)
         with self.db.tx():
             if target is None:
                 kb_id = f"kb-{day.replace('-', '')}-{secrets.token_hex(3)}"
                 body = (art.get("body_md") or "").rstrip() + "\n"
                 sources = merge_sources([], art.get("sources") or [])
+                clean_tags = [t for t in dict.fromkeys(art.get("tags") or []) if t != KB_SEALED_TAG][:12]
                 self.db.execute(
                     "INSERT INTO kb_articles(id, scope, title, category, tags, hook, risk_flags, fingerprint, keywords, "
                     "links, body_md, sources, first_day, last_day, confidential, created_at, updated_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (kb_id, scope, art.get("title") or "未命名", art.get("category") or "", jdump(art.get("tags") or []),
-                     art.get("hook") or "", jdump(art.get("risk_flags") or []), art.get("fingerprint") or "",
+                    (kb_id, scope, art.get("title") or "未命名", art.get("category") or "", jdump(clean_tags),
+                     art.get("hook") or "", jdump(art.get("risk_flags") or []), raw_fp,
                      jdump(kws), jdump(links), body, jdump(sources), day, day, cval, now, now))
                 note, status, title = _note(True, False, day, report_id, len(sources)), "created", art.get("title") or ""
             else:
-                kb_id = target["id"]
-                cur = _decode(self.db.query_one("SELECT * FROM kb_articles WHERE id=?", (kb_id,))) or {}
-                body = merge_body(cur.get("body_md", ""), cur.get("first_day", day), art.get("body_md") or "", day)
-                sources = merge_sources(cur.get("sources") or [], art.get("sources") or [])
-                added = len(sources) - len(cur.get("sources") or [])
-                tags = list(dict.fromkeys([*(cur.get("tags") or []), *(art.get("tags") or [])]))[:12]
-                flags = list(dict.fromkeys([*(cur.get("risk_flags") or []), *(art.get("risk_flags") or [])]))
-                kw_all = list(dict.fromkeys([*(cur.get("keywords") or []), *kws]))[-80:]
-                links_all = list(dict.fromkeys([*(cur.get("links") or []), *links]))[-60:]
-                self.db.execute(
-                    "UPDATE kb_articles SET tags=?, hook=?, risk_flags=?, keywords=?, links=?, body_md=?, sources=?, "
-                    "last_day=?, updated_at=? WHERE id=?",
-                    (jdump(tags), art.get("hook") or cur.get("hook") or "", jdump(flags), jdump(kw_all), jdump(links_all),
-                     body, jdump(sources), max(cur.get("last_day") or day, day), now, kb_id))
-                same = day == cur.get("first_day") or day == cur.get("last_day")
-                note, status, title = _note(False, same, day, report_id, added), "merged", cur.get("title") or ""
+                old_kb_id = target["id"]
+                cur = _decode(self.db.query_one("SELECT * FROM kb_articles WHERE id=?", (old_kb_id,))) or {}
+                old_body = cur.get("body_md", "")
+                old_first = cur.get("first_day", day)
+                body_cand = merge_body(old_body, old_first, art.get("body_md") or "", day)
+                _, cand_ups = split_updates(body_cand)
+                same = day == old_first or day == cur.get("last_day")
+                need_seal = (not same) and (len(body_cand) > KB_MAX_BODY_CHARS or len(cand_ups) > KB_MAX_UPDATES)
+                if need_seal:
+                    # 1. 对旧条目写入封卷快照并标记已封卷（KB_SEALED_TAG 置首防满 12 个旧 tag 时被截断）
+                    old_tags = list(dict.fromkeys([KB_SEALED_TAG, *(cur.get("tags") or [])]))[:12]
+                    old_fp = str(cur.get("fingerprint") or raw_fp)
+                    sealed_fp = old_fp if old_fp.endswith(KB_SEALED_FP_SUFFIX) else f"{old_fp}{KB_SEALED_FP_SUFFIX}"
+                    self.db.execute(
+                        "UPDATE kb_articles SET tags=?, fingerprint=?, updated_at=? WHERE id=?",
+                        (jdump(old_tags), sealed_fp, now, old_kb_id),
+                    )
+                    self.db.execute(
+                        "INSERT INTO kb_versions(kb_id, report_id, day, note, title, body_md, created_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (
+                            old_kb_id,
+                            report_id,
+                            day,
+                            f"{day} 达黑洞上限（{len(body_cand)} 字 / {len(cand_ups)} 次更新）自动封卷，已拆建新卷",
+                            cur.get("title") or "",
+                            old_body,
+                            now,
+                        ),
+                    )
+                    # 2. 为新内容新建续卷，承接后续更新
+                    kb_id = f"kb-{day.replace('-', '')}-{secrets.token_hex(3)}"
+                    body = (art.get("body_md") or "").rstrip() + "\n"
+                    sources = merge_sources([], art.get("sources") or [])
+                    new_tags = [t for t in dict.fromkeys(art.get("tags") or []) if t != KB_SEALED_TAG][:12]
+                    new_kws = freeze_keywords([], [*kws, *(cur.get("keywords") or [])[:6]], KB_MAX_KEYWORDS)
+                    new_title = art.get("title") or cur.get("title") or "未命名"
+                    self.db.execute(
+                        "INSERT INTO kb_articles(id, scope, title, category, tags, hook, risk_flags, fingerprint, keywords, "
+                        "links, body_md, sources, first_day, last_day, confidential, created_at, updated_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (kb_id, scope, new_title, art.get("category") or cur.get("category") or "", jdump(new_tags),
+                         art.get("hook") or "", jdump(art.get("risk_flags") or []), raw_fp,
+                         jdump(new_kws), jdump(links), body, jdump(sources), day, day, cval, now, now),
+                    )
+                    note = f"{day} 接续封卷条目 {old_kb_id} 新建续卷（报告 {report_id}）"
+                    status, title = "created", new_title
+                else:
+                    kb_id = old_kb_id
+                    body = body_cand
+                    sources = merge_sources(cur.get("sources") or [], art.get("sources") or [])
+                    added = len(sources) - len(cur.get("sources") or [])
+                    tags = [t for t in dict.fromkeys([*(cur.get("tags") or []), *(art.get("tags") or [])]) if t != KB_SEALED_TAG][:12]
+                    flags = list(dict.fromkeys([*(cur.get("risk_flags") or []), *(art.get("risk_flags") or [])]))
+                    kw_all = freeze_keywords(cur.get("keywords") or [], kws, KB_MAX_KEYWORDS)
+                    links_all = list(dict.fromkeys([*(cur.get("links") or []), *links]))[-60:]
+                    self.db.execute(
+                        "UPDATE kb_articles SET tags=?, hook=?, risk_flags=?, keywords=?, links=?, body_md=?, sources=?, "
+                        "last_day=?, updated_at=? WHERE id=?",
+                        (jdump(tags), art.get("hook") or cur.get("hook") or "", jdump(flags), jdump(kw_all), jdump(links_all),
+                         body, jdump(sources), max(cur.get("last_day") or day, day), now, kb_id))
+                    note, status, title = _note(False, same, day, report_id, added), "merged", cur.get("title") or ""
             self.db.execute("INSERT INTO kb_versions(kb_id, report_id, day, note, title, body_md, created_at) "
                             "VALUES(?,?,?,?,?,?,?)", (kb_id, report_id, day, note, title, body, now))
         if claimed is not None:

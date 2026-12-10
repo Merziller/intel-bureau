@@ -15,7 +15,7 @@ from bureau.core.textutil import desensitize, norm_url, number_supported, number
 from bureau.pipeline.links import classify, default_title, netdisk_provider
 from bureau.pipeline.models import CleanMsg, Item, RunContext, StageResult
 from bureau.pipeline.risk import policy_of
-from bureau.pipeline.score import max_features_of, select_v2
+from bureau.pipeline.score import confidential_max_features_of, max_features_of, select_by_track
 
 _ELLIPSIS = re.compile(r"…+|\.{3,}|。。。")
 PROMPT_MIN = 12
@@ -235,11 +235,40 @@ async def run(rc: RunContext) -> StageResult:
             kept.append(it)
         else:
             dropped += 1
-    rc.items = kept
-    select_v2(rc.items, rc.top_n, max_features_of(rc), policy_of(rc))
+    rc.items = select_by_track(kept, rc.top_n, max_features_of(rc), confidential_max_features_of(rc), policy_of(rc))
     report_id = rc.report.get("id", rc.run_id)
-    for it in rc.items:                                   # 最终 id 与序号一致，由代码决定
-        it.id = f"{report_id}-{it.rank:02d}"
+    for it in rc.items:                                   # 最终 id 与序号分轨独立，严禁公开与涉密碰撞
+        if int(getattr(it, "confidential", 0)):
+            it.id = f"{report_id}-nda-{it.rank:02d}"
+        else:
+            it.id = f"{report_id}-{it.rank:02d}"
+
+    # 回填 Stage 5.5 宏观风向速览的 item_ids（分轨物理隔离，按 1-based 专题 seq 精确映射）
+    def _backfill_trend_item_ids(trends: list[dict[str, Any]], scope: int) -> None:
+        track_feats = sorted(
+            (it for it in rc.items if it.is_feature and (1 if int(getattr(it, "confidential", 0)) else 0) == scope),
+            key=lambda x: x.seq,
+        )
+        by_seq = {int(it.seq): it.id for it in track_feats}
+        ordered_ids = [it.id for it in track_feats]
+        for t in trends:
+            if not isinstance(t, dict):
+                continue
+            resolved: list[str] = []
+            for raw_idx in t.get("feature_indices") or []:
+                try:
+                    idx_int = int(raw_idx)
+                except (TypeError, ValueError):
+                    continue
+                iid = by_seq.get(idx_int) or (ordered_ids[idx_int - 1] if 1 <= idx_int <= len(ordered_ids) else None)
+                if iid and iid not in resolved:
+                    resolved.append(iid)
+            if not resolved and ordered_ids:
+                resolved = [ordered_ids[0]]
+            t["item_ids"] = resolved
+
+    _backfill_trend_item_ids(rc.macro_trends, 0)
+    _backfill_trend_item_ids(rc.confidential_macro_trends, 1)
     flagged = sum(1 for it in kept if it.unverified)
     rc.totals["items"] = len(kept)
     rc.log.info("AUDITOR", f"核验证据 {totals['valid']}/{totals['checked']} 条有效；剔除无证据条目 {dropped} 条，"

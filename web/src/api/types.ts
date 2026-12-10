@@ -80,12 +80,16 @@ export interface ArticleSource { group_name: string; platform: Platform; sender:
 export interface ArticleDTO { id: string; seq: number; title: string; hook: string; category: string; body_md: string;
   risk_flags: string[]; risk_note?: string; sources: ArticleSource[];
   arbitrage_score?: number; compliance_risk_score?: number; confidential?: number;
-  images: string[]; kb_id?: string; research_refs: {n: number; title: string; url: string}[] }
+  images: string[]; videos?: MediaDTO[]; is_memo?: boolean; outline?: string[];
+  kb_id?: string; research_refs: {n: number; title: string; url: string}[] }
 
 export interface ResourceDTO { kind: ResourceKind; title: string; url: string;
-  code?: string; meta: Record<string, unknown>; note?: string; shared_by?: string; group_name?: string; sent_at?: string }
+  code?: string; meta: Record<string, unknown>; note?: string; shared_by?: string; group_name?: string; sent_at?: string;
+  monetize_status?: string; monetize_label?: string }
 
-export interface MediaDTO { kind: 'image'|'file'; name: string; url?: string; ocr_text?: string; summary?: string; why?: string;
+export interface MediaDTO { kind: 'image'|'file'|'video'; name: string; url?: string; poster_url?: string;
+  duration_sec?: number; width?: number; height?: number;
+  ocr_text?: string; summary?: string; why?: string;
   group_name?: string; sender?: string; sent_at?: string; article_seq?: number }
 
 export interface GroupDigestDTO { group_key: string; group_name: string; platform: Platform; messages: number; summary: string;
@@ -309,7 +313,7 @@ export interface SettingsDTO { app: Record<string, unknown>; llm: Record<string,
 export type SettingsPatch = Partial<Record<'app' | 'llm' | 'pipeline' | 'interests' | 'privacy' | 'sources' | 'research' | 'media' | 'delivery' | 'remote' | 'link_enrich' | 'connectors',
   Record<string, unknown>>>
 export interface LlmTestResult { ok: boolean; provider: string; model: string; latency_ms: number; detail: string }
-export type PromptName = 'extract' | 'compose' | 'merge' | 'extract_v2' | 'article' | 'digest' | 'research_queries'
+export type PromptName = 'extract' | 'compose' | 'merge' | 'extract_v2' | 'planner' | 'article' | 'digest' | 'research_queries'
 export interface PromptDTO { name: string; content: string }
 export interface LogQuery { level?: LogDTO['level']; limit?: number }
 export interface DemoSeedResult { groups: number; messages: number }

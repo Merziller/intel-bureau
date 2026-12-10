@@ -191,12 +191,21 @@ def test_p0_3_confidential_logs_sse_media_ocr_and_stats_zero_leak(app, client, m
     ocr_calls: list[tuple[Path, str]] = []
 
     async def fake_fetch_media(_cfg, _sec, _platform, attachment, dest_dir: Path):
+        import io as _io
+        from PIL import Image as _PILImage
         fname = str(attachment.get("title") or "img.png")
         out_path = Path(dest_dir) / fname
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(b"\x89PNG\r\n\x1a\nfakedata")
+        # 构造合法 640x480 >= 16KB PNG，通过图片质量漏斗（过滤 <15KB / <200px 表情包）以实测 OCR 隔离
+        im = _PILImage.new("RGB", (640, 480), color=(42, 96, 168))
+        buf = _io.BytesIO()
+        im.save(buf, format="PNG")
+        raw = buf.getvalue()
+        if len(raw) < 18000:
+            raw = raw + b"\x00" * (18000 - len(raw))
+        out_path.write_bytes(raw)
         fetched_calls.append((fname, out_path))
-        return SimpleNamespace(ok=True, path=str(out_path), mime="image/png", size=24, width=100, height=100, filename=fname)
+        return SimpleNamespace(ok=True, path=str(out_path), mime="image/png", size=len(raw), width=640, height=480, filename=fname)
 
     async def fake_ocr_image(path: Path, *, mode: str, settings: dict, secrets: dict):
         ocr_calls.append((Path(path), mode))

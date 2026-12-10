@@ -52,7 +52,7 @@ def build_threads(msgs: list[CleanMsg], gap_minutes: int = 20) -> list[Thread]:
     return threads
 
 
-def pack_chunks(threads: list[Thread], tz: str, budget: int = 6000) -> list[Chunk]:
+def pack_chunks(threads: list[Thread], tz: str, budget: int = 4200, *, max_msgs: int = 0) -> list[Chunk]:
     by_group: dict[str, list[Thread]] = defaultdict(list)
     for t in threads:
         by_group[t.group_key].append(t)
@@ -83,10 +83,10 @@ def pack_chunks(threads: list[Thread], tz: str, budget: int = 6000) -> list[Chun
         for t in ts:
             lines = [format_line(m, tz) for m in t.msgs]
             tsize = sum(len(x) + 1 for x in lines)
-            if size + tsize > budget and cur_msgs:
+            if cur_msgs and ((size + tsize > budget) or (max_msgs > 0 and len(cur_msgs) + len(t.msgs) > max_msgs)):
                 flush()
             for m, line in zip(t.msgs, lines):
-                if size + len(line) + 1 > budget and cur_msgs:
+                if cur_msgs and ((size + len(line) + 1 > budget) or (max_msgs > 0 and len(cur_msgs) >= max_msgs)):
                     flush()
                 cur_msgs.append(m)
                 cur_lines.append(line)
@@ -105,11 +105,12 @@ def route_chunks(chunks: list[Chunk], max_llm: int) -> None:
 
 async def run(rc: RunContext) -> StageResult:
     gap = int(rc.cfg("pipeline.segment_gap_minutes", 20))
-    budget = int(rc.cfg("llm.chunk_chars", 6000))
+    budget = int(rc.cfg("llm.chunk_chars", 4200))
+    max_msgs = int(rc.cfg("llm.chunk_max_msgs", 45) or 0)
 
     def work() -> tuple[list[Thread], list[Chunk]]:
         threads = build_threads(rc.clean, gap)
-        return threads, pack_chunks(threads, rc.tz, budget)
+        return threads, pack_chunks(threads, rc.tz, budget, max_msgs=max_msgs)
 
     rc.threads, rc.chunks = await asyncio.to_thread(work)
     route_chunks(rc.chunks, int(rc.cfg("llm.max_chunks", 40)))

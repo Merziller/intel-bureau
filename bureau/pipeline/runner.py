@@ -17,7 +17,7 @@ from bureau.core.logging import RunLogger
 from bureau.core.timeutil import iso
 from bureau.integrations.netsafe import reset_block_listener, set_block_listener
 from bureau.pipeline import STAGE_FUNCS
-from bureau.pipeline.models import RunContext, StopPipeline
+from bureau.pipeline.models import FailClosedAbort, RunContext, StopPipeline
 from bureau.pipeline.window import compute_window
 
 log = logging.getLogger("bureau.runner")
@@ -123,7 +123,8 @@ class PipelineRunner:
             settings = app.config.settings
             start, end = compute_window(app, demo=req.demo, window_mode=req.window_mode,
                                         window_hours=req.window_hours, schedule_id=req.schedule_id,
-                                        platforms=req.platforms, group_keys=req.group_keys)
+                                        platforms=req.platforms, group_keys=req.group_keys,
+                                        trigger=req.trigger)
             run_id = new_id("run", app)
             trigger = "demo" if req.demo and req.trigger == "manual" else req.trigger
             fixed_window = (not req.demo) and bool(req.window_hours) and (
@@ -221,6 +222,11 @@ class PipelineRunner:
                 ok, msg = await self._run_stage(rc, name)
                 if ok == "stop":
                     stopped = msg
+                elif ok == "fail_closed":
+                    status, error = "failed", msg
+                    stopped = "触发 Fail-Closed 熔断：已中止剩余阶段，0 篇专题、0 写库、跳过正式推送"
+                    rc.items = []
+                    rc.candidates = []
                 elif ok == "failed":
                     if name in NON_FATAL:
                         status = "partial"
@@ -273,6 +279,11 @@ class PipelineRunner:
             self._finish_stage(rc, name, "done", {}, str(exc), t0, started)
             rc.log.info(STAGE_AGENT[name], f"{exc}，后续阶段跳过", name)
             return "stop", str(exc)
+        except FailClosedAbort as exc:
+            alert = str(exc) or rc.fail_closed_alert or "触发 Fail-Closed 熔断"
+            self._finish_stage(rc, name, "failed", {"circuit_broken": 1}, alert, t0, started)
+            rc.log.error(STAGE_AGENT[name], alert, name)
+            return "fail_closed", alert
         except asyncio.CancelledError:
             self._finish_stage(rc, name, "failed", {}, "已取消", t0, started)
             raise

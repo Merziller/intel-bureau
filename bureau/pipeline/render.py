@@ -26,16 +26,17 @@ from bureau.pipeline.sections import build_sections, full_markdown, section_mark
 from bureau.pipeline.summary import build_summary, summary_meta
 
 IMG_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+VID_EXT = {".mp4", ".webm", ".mov", ".m4v"}
 DOC_EXT = {".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".md", ".csv"}
 
 
 def _allowed_roots(rc: RunContext) -> list[Path]:
-    """只从这些目录复制图片（取回的媒体缓存、演示素材），不跟随任意路径。"""
+    """只从这些目录复制媒体（取回的媒体缓存、演示素材），不跟随任意路径。"""
     return [rc.app.paths.media_cache.resolve(), rc.app.paths.demo_media.resolve()]
 
 
 def copy_assets(rc: RunContext, assets: Path) -> int:
-    """把取回的公开图片复制到报告的 assets 目录，给媒体条目补上 asset（相对路径）与 url（工作台接口）。严禁复制涉密媒体。"""
+    """把取回的公开图片/视频（含关键帧缩略图）/文档复制到报告的 assets 目录。严禁复制涉密媒体。"""
     roots = _allowed_roots(rc)
     conf_root = (rc.app.paths.media_cache / "confidential").resolve()
     n = 0
@@ -47,7 +48,7 @@ def copy_assets(rc: RunContext, assets: Path) -> int:
         src = Path(m["path"]).resolve()
         if src == conf_root or conf_root in src.parents:
             continue
-        allowed = IMG_EXT if m["kind"] == "image" else DOC_EXT
+        allowed = IMG_EXT if m["kind"] == "image" else (VID_EXT if m["kind"] == "video" else DOC_EXT)
         if src.suffix.lower() not in allowed or not src.is_file() or not any(r in src.parents for r in roots):
             continue
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{m['ref']}{src.suffix.lower()}")
@@ -55,8 +56,23 @@ def copy_assets(rc: RunContext, assets: Path) -> int:
         shutil.copyfile(src, assets / name)
         m["asset_name"] = name
         m["url"] = f"/api/reports/{rc.report['id']}/assets/{name}"
-        if m["kind"] == "image":                          # 文档只供下载，不在正文里引用
+        if m["kind"] in ("image", "video"):                # 图片与视频正文内联，文档供下载
             m["asset"] = f"{assets.name}/{name}"
+        # 视频伴随复制关键帧缩略图 poster
+        if m["kind"] == "video" and m.get("poster_path"):
+            psrc = Path(str(m["poster_path"])).resolve()
+            if (
+                psrc != conf_root
+                and conf_root not in psrc.parents
+                and psrc.suffix.lower() in IMG_EXT
+                and psrc.is_file()
+                and any(r in psrc.parents for r in roots)
+            ):
+                pname = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{m['ref']}_poster{psrc.suffix.lower()}")
+                shutil.copyfile(psrc, assets / pname)
+                m["poster_asset_name"] = pname
+                m["poster_asset"] = f"{assets.name}/{pname}"
+                m["poster_url"] = f"/api/reports/{rc.report['id']}/assets/{pname}"
         n += 1
     return n
 

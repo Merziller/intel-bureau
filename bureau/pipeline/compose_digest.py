@@ -153,14 +153,27 @@ async def llm_digest(rc: RunContext, provider: Any, groups: list[dict[str, Any]]
 async def run_digest(rc: RunContext, provider: Any) -> dict[str, Any]:
     groups = digest_groups(rc)
     summary, trends, source = "", [], "offline"
-    if provider is not None and getattr(provider, "name", "offline") != "offline" and not rc.budget_exhausted()[0]:
+    # 优先承接 Stage 5.5 Editorial Planner 公开轨产出的 3~4 条宏观风向速览
+    planner_trends = [
+        {"text": str(t.get("text") or "").strip(), "basis": str(t.get("basis") or "").strip(),
+         "item_ids": list(t.get("item_ids") or [])}
+        for t in (getattr(rc, "macro_trends", None) or [])
+        if str(t.get("text") or "").strip()
+    ]
+    if provider is not None and getattr(provider, "name", "offline") != "offline" and not rc.budget_exhausted(bucket="compose")[0]:
         try:
             summary, trends = await llm_digest(rc, provider, groups)
             source = provider.name
         except Exception as exc:                                     # noqa: BLE001
             rc.log.warn("WRITER", f"总览和分群摘要改由程序撰写：{exc}", "compose")
+    if planner_trends:
+        existing_txt = {x["text"] for x in trends}
+        if not trends:
+            trends = planner_trends[:4]
+        else:
+            trends = (trends + [t for t in planner_trends if t["text"] not in existing_txt])[:4]
     if len(trends) < 3:
-        trends = (trends + [j for j in offline_trends(rc) if j["text"] not in {x["text"] for x in trends}])[:5]
+        trends = (trends + [j for j in offline_trends(rc) if j["text"] not in {x["text"] for x in trends}])[:4]
     for g in groups:
         if not g["summary"]:
             g["summary"], g["highlights"] = offline_group(g)

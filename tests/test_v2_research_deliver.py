@@ -36,8 +36,9 @@ def test_missing_b2_modules_fall_back(tmp_path, monkeypatch):
         assert any("跳过媒体子步骤" in m for m in logs) and any("跳过链接增强" in m for m in logs)
         r = app.store.get_report(dto["report_id"])
         arts = r["v2_data"]["articles"]
-        assert len(arts) >= 8 and all("## 扩展研究" in a["body_md"] for a in arts)
-        assert all("未做联网扩展" in a["body_md"] for a in arts)              # 没有模型：不写扩展研究，其余照常
+        assert len(arts) >= 8 and all(a["body_md"].startswith(f"# {a['seq']:02d}-") for a in arts)
+        # v3 无研究结果时不硬印空「## 扩展研究」废话节
+        assert all("## 扩展研究" not in a["body_md"] for a in arts)
         assert r["v2_data"]["resources"]                                     # 链接按本地规则分类
     finally:
         app.close()

@@ -22,12 +22,18 @@ from bureau.llm.factory import resolve_provider
 from bureau.llm.prompts import render_prompt
 from bureau.llm.schemas import MERGE_SCHEMA, MergeOut
 from bureau.pipeline.models import Candidate, CleanMsg, Item, RunContext, StageResult
+from bureau.pipeline.planner import (
+    ConfidentialIsolationError,
+    PlannedFeatureSpec,
+    assert_cluster_confidential_isolation,
+    plan_track,
+)
 
 GENERIC = {"ai", "分享", "教程", "工具", "方法", "经验", "问题", "大家", "今天", "最近", "群里", "一下", "这个", "那个",
            "效果", "感觉", "推荐", "使用", "可以", "需要", "怎么", "什么", "时候", "现在", "一个", "出来", "看看",
            "提示词", "流程", "模型", "生成", "图片", "视频", "内容", "复盘", "数据", "收藏", "学到", "实测"}
 TOPIC_OVERLAP = 0.4
-TOPIC_MAX_POINTS = 8
+TOPIC_MAX_POINTS = 20
 _LEAD = re.compile(r"^(分享一个|分享一下|分享下|分享|提醒一下|提醒|同步一下|同步|求助|整理了|更新|补充)[：:，,\s]*")
 
 
@@ -86,19 +92,23 @@ def topic_keys(cs: list[Candidate]) -> set[str]:
 
 def topic_groups(cands: list[Candidate], points: list[list[int]], *, threshold: float = TOPIC_OVERLAP,
                  max_points: int = TOPIC_MAX_POINTS) -> list[list[int]]:
-    """把要点（cands 的下标组）贪心合并成话题，返回每个话题包含的要点下标（points 的下标）。"""
+    """把要点（cands 的下标组）贪心合并成话题，返回每个话题包含的要点下标（points 的下标）。
+    保留工具名作核心聚类锚点（修复旧版剔除 tools 导致跨群同一工具生态碎片化的问题）。"""
     if not points:
         return []
-    tools = {t.lower() for c in cands for t in c.tools}
+    for p in points:
+        assert_cluster_confidential_isolation([cands[i] for i in p])
     keys = [topic_keys([cands[i] for i in p]) for p in points]
     df: Counter[str] = Counter(k for ks in keys for k in ks)
-    if len(points) >= 8:                                   # 在本次运行里太普遍的词不能决定话题
-        common = {k for k, n in df.items() if n / len(points) > 0.35}
-        keys = [ks - common for ks in keys]
-    # 工具名（剪映、即梦…）很多话题都会提到，只算共同的话题词；工具名只在话题名相同时起作用
-    keys = [ks - tools or ks for ks in keys]
+    if len(points) >= 8:                                   # 在本次运行里超过半数都出现的泛词才降权，保留工具名锚点
+        tools_all = {t.lower() for c in cands for t in c.tools if t}
+        common = {k for k, n in df.items() if n / len(points) > 0.50 and k not in tools_all}
+        keys = [ks - common or ks for ks in keys]
     names = [Counter(norm_topic(cands[i].topic) for i in p if cands[i].topic).most_common(1) for p in points]
     names_s = [n[0][0] if n else "" for n in names]
+    tools_of = [{t.lower() for i in p for t in cands[i].tools if t} for p in points]
+    cats_of = [Counter(cands[i].category for i in p if cands[i].category).most_common(1) for p in points]
+    cats_s = [c[0][0] if c else "" for c in cats_of]
     flags = [_flag_class(cands[p[0]]) for p in points]
     weight = [sum(len(cands[i].evidence) + 1 for i in p) for p in points]
     order = sorted(range(len(points)), key=lambda k: (-weight[k], k))
@@ -108,12 +118,15 @@ def topic_groups(cands: list[Candidate], points: list[list[int]], *, threshold: 
         for t in topics:
             if t["flags"] != flags[k] or len(t["members"]) >= max_points:
                 continue
+            shared_tools = tools_of[k] & t["tools"]
             if names_s[k] and names_s[k] in t["names"]:
                 sim = 1.0
+            elif shared_tools and cats_s[k] and cats_s[k] == t["cat"]:
+                sim = 0.85
             elif not keys[k] & t["core"]:              # 和话题核心词一个都不沾：不合并（防止链式滚雪球）
                 sim = 0.0
             else:
-                # 与话题里任一要点共享 2 个以上区分性的词，或与核心词的重叠系数够高
+                # 与话题里任一要点共享 2 个以上区分性的词（含工具锚点），或与核心词的重叠系数够高
                 pair = max(len(keys[k] & keys[m]) for m in t["members"])
                 shared = keys[k] & t["core"]
                 sim = 1.0 if pair >= 2 else (overlap(keys[k], t["core"]) if len(shared) >= 2 else 0.0)
@@ -122,11 +135,13 @@ def topic_groups(cands: list[Candidate], points: list[list[int]], *, threshold: 
         if best is not None and best_sim >= threshold:
             best["members"].append(k)
             best["seen"].update(keys[k])
+            best["tools"].update(tools_of[k])
             best["core"] = best["seed"] | {w for w, n in best["seen"].items() if n >= 2}
             if names_s[k]:
                 best["names"].add(names_s[k])
         else:
             topics.append({"members": [k], "seed": set(keys[k]), "core": set(keys[k]), "seen": Counter(keys[k]),
+                           "tools": set(tools_of[k]), "cat": cats_s[k],
                            "flags": flags[k], "names": {names_s[k]} if names_s[k] else set()})
     return [list(t["members"]) for t in topics]
 
@@ -218,8 +233,15 @@ def _title(cs: list[Candidate], rep: Candidate) -> str:
     return tidy_title(rep.title) if rep.provider == "offline" else rep.title
 
 
-def build_items(rc: RunContext, topics: list[list[list[int]]], cands: list[Candidate]) -> list[Item]:
-    """topics：每个话题是若干要点，每个要点是若干候选的下标。"""
+def build_items(
+    rc: RunContext,
+    topics: list[list[list[int]]],
+    cands: list[Candidate],
+    *,
+    expected_scope: int | None = None,
+    id_prefix: str = "tmp",
+) -> list[Item]:
+    """topics：每个话题是若干要点，每个要点是若干候选的下标。合并入口强制执行涉密隔离硬断言。"""
     children: dict[str, list[str]] = defaultdict(list)
     for m in rc.clean:
         if m.reply_ref:
@@ -229,10 +251,16 @@ def build_items(rc: RunContext, topics: list[list[list[int]]], cands: list[Candi
     for gi, pts in enumerate(topics):
         point_cs = [[cands[i] for i in p] for p in pts]
         cs = [c for p in point_cs for c in p]
+        cluster_conf = assert_cluster_confidential_isolation(cs, expected_scope=expected_scope)
         rep = _rep(cs)
         order = [rep, *[c for c in cs if c is not rep]]
         refs = {r for c in cs for r in c.refs} | {e["msg"] for c in cs for e in c.evidence}
-        expanded = expand_refs({r for r in refs if r in rc.by_ref}, rc.by_ref, children)
+        # 同密级消息过滤，防止异常编号跨轨引用
+        same_scope_refs = {
+            r for r in refs
+            if r in rc.by_ref and (1 if int(getattr(rc.by_ref[r], "confidential", 0)) else 0) == cluster_conf
+        }
+        expanded = expand_refs(same_scope_refs, rc.by_ref, children)
         msgs = [rc.by_ref[r] for r in expanded]
         group_counts: Counter[str] = Counter(m.group_key for m in msgs)
         for m in msgs:
@@ -250,7 +278,7 @@ def build_items(rc: RunContext, topics: list[list[list[int]]], cands: list[Candi
             points.append({"title": pr.title, "hook": pr.hook, "summary": pr.summary, "group_key": pr.group_key,
                            "steps": pr.steps[:6]})
         it = Item(
-            id=f"tmp{gi}", title=_title(cs, rep), hook=rep.hook, summary=rep.summary,
+            id=f"{id_prefix}{gi}", title=_title(cs, rep), hook=rep.hook, summary=rep.summary,
             category=rep.category if cat_w[rep.category] == max(cat_w.values()) else cat_w.most_common(1)[0][0],
             kind=rep.kind, steps=rep.steps or next((c.steps for c in order if c.steps), []),
             tools=_uniq([t for c in order for t in c.tools], str.lower, 10),
@@ -270,8 +298,7 @@ def build_items(rc: RunContext, topics: list[list[list[int]]], cands: list[Candi
         it.tool_notes = _uniq([x for c in order for x in c.tool_notes], lambda x: (x["msg"], x["tool"]), 8)
         it.media_refs = _uniq([x for c in order for x in c.media_refs], lambda x: x["msg"], 8)
         it.privacy = any(c.privacy for c in cs)
-        it.confidential = 1 if (any(int(getattr(c, "confidential", 0)) for c in cs)
-                                or any(int(getattr(m, "confidential", 0)) for m in msgs)) else 0
+        it.confidential = cluster_conf
         it.heat_raw = {"messages": len(msgs), "participants": len({m.sender for m in msgs}),
                        "groups": len(group_counts), "depth": chain_depth(expanded, rc.by_ref),
                        "group_weight": max((m.group_weight for m in msgs), default=1.0)}
@@ -307,10 +334,39 @@ async def judge_unsure(rc: RunContext, cands: list[Candidate], unsure: list[tupl
     return out
 
 
-async def run(rc: RunContext) -> StageResult:
-    threshold = float(rc.cfg("pipeline.merge_threshold", 0.35))
-    groups, unsure = cluster(rc.candidates, threshold)
-    extra = await judge_unsure(rc, rc.candidates, unsure)
+def _apply_planner_spec(it: Item, spec: PlannedFeatureSpec) -> Item:
+    if spec.title:
+        it.title = spec.title
+    if spec.category:
+        it.category = spec.category
+    if spec.outline:
+        it.outline = list(spec.outline)
+    if spec.one_liner:
+        it.one_liner = spec.one_liner
+        if not it.hook:
+            it.hook = spec.one_liner[:40]
+    it.is_memo = bool(spec.is_memo)
+    if spec.memo_groups:
+        it.memo_groups = dict(spec.memo_groups)
+    return it
+
+
+async def _run_track(
+    rc: RunContext,
+    track_cands: list[Candidate],
+    *,
+    confidential_scope: int,
+    threshold: float,
+    topic_overlap: float,
+    provider: Any,
+) -> tuple[list[Item], dict[str, Any]]:
+    """对单条物理隔离轨道执行：要点聚类 → 话题合并 → Stage 5.5 总编聚类规划 → Item 组装。"""
+    exp_scope = 1 if int(confidential_scope) else 0
+    if not track_cands:
+        return [], {"points": 0, "topics": 0, "llm_judged": 0, "dropped": 0, "memo": 0, "planner_source": "empty"}
+    assert_cluster_confidential_isolation(track_cands, expected_scope=exp_scope)
+    groups, unsure = cluster(track_cands, threshold)
+    extra = await judge_unsure(rc, track_cands, unsure) if exp_scope == 0 else []
     if extra:
         index = {i: gi for gi, g in enumerate(groups) for i in g}
         for i, j in extra:
@@ -321,12 +377,108 @@ async def run(rc: RunContext) -> StageResult:
                     index[k] = a
                 groups[b] = []
         groups = [g for g in groups if g]
-    topics = topic_groups(rc.candidates, groups, threshold=float(rc.cfg("pipeline.topic_overlap", TOPIC_OVERLAP)))
-    rc.items = build_items(rc, [[groups[k] for k in t] for t in topics], rc.candidates)
-    merged = len(rc.candidates) - len(rc.items)
+    topics = topic_groups(track_cands, groups, threshold=topic_overlap, max_points=TOPIC_MAX_POINTS)
+    topic_clusters = [[groups[k] for k in t] for t in topics]
+    raw_mf = rc.cfg("pipeline.max_features", 0)
+    try:
+        mf_override = int(raw_mf) if raw_mf not in (None, "") else 0
+    except (TypeError, ValueError):
+        mf_override = 0
+    plan = await plan_track(
+        rc,
+        cands=track_cands,
+        topic_clusters=topic_clusters,
+        provider=provider,
+        confidential_scope=exp_scope,
+        max_features_override=mf_override if (exp_scope == 0 and mf_override > 0) else None,
+    )
+    prefix = "nda" if exp_scope else "pub"
+    items: list[Item] = []
+    feature_items = build_items(
+        rc,
+        [f.points for f in plan.features],
+        track_cands,
+        expected_scope=exp_scope,
+        id_prefix=f"{prefix}_f",
+    )
+    for it, spec in zip(feature_items, plan.features):
+        items.append(_apply_planner_spec(it, spec))
+    if plan.memo is not None:
+        memo_built = build_items(
+            rc,
+            [plan.memo.points],
+            track_cands,
+            expected_scope=exp_scope,
+            id_prefix=f"{prefix}_memo",
+        )
+        if memo_built:
+            items.append(_apply_planner_spec(memo_built[0], plan.memo))
+    if plan.briefs:
+        items.extend(
+            build_items(
+                rc,
+                plan.briefs,
+                track_cands,
+                expected_scope=exp_scope,
+                id_prefix=f"{prefix}_b",
+            )
+        )
+    if exp_scope == 0:
+        rc.macro_trends = list(plan.macro_trends)
+    else:
+        rc.confidential_macro_trends = list(plan.macro_trends)
+    return items, {
+        "points": len(groups),
+        "topics": len(items),
+        "llm_judged": len(extra),
+        "dropped": plan.dropped_count,
+        "memo": 1 if plan.memo is not None else 0,
+        "planner_source": plan.source,
+        "precompressed_from": plan.precompressed_from,
+        "precompressed_to": plan.precompressed_to,
+    }
+
+
+async def run(rc: RunContext) -> StageResult:
+    threshold = float(rc.cfg("pipeline.merge_threshold", 0.35))
+    t_overlap = float(rc.cfg("pipeline.topic_overlap", TOPIC_OVERLAP))
+    resolved = resolve_provider(rc.app)
+    provider = resolved.provider if resolved.provider.name != "offline" else None
+
+    # 公开 / 涉密物理先分轨：在预压与 Stage 5.5 总编规划前严格劈成两条独立管道
+    pub_cands = [c for c in rc.candidates if not int(getattr(c, "confidential", 0))]
+    conf_cands = [c for c in rc.candidates if int(getattr(c, "confidential", 0))]
+
+    pub_items, pub_m = await _run_track(
+        rc, pub_cands, confidential_scope=0, threshold=threshold, topic_overlap=t_overlap, provider=provider,
+    )
+    conf_items, conf_m = await _run_track(
+        rc, conf_cands, confidential_scope=1, threshold=threshold, topic_overlap=t_overlap, provider=provider,
+    )
+    rc.items = pub_items + conf_items
+    merged = max(0, len(rc.candidates) - len(rc.items))
     cross = sum(1 for it in rc.items if it.heat_raw["groups"] > 1)
-    rc.log.info("STRATEGIST", f"合并 {len(rc.candidates)} 条候选 → {len(groups)} 个要点 → {len(rc.items)} 个话题"
-                              f"（跨群话题 {cross} 个）", "merge")
-    return StageResult(metrics={"candidates": len(rc.candidates), "points": len(groups), "topics": len(rc.items),
-                                "merged": merged, "cross_group": cross, "llm_judged": len(extra)},
-                       message=f"{len(rc.items)} 个话题")
+    rc.log.info(
+        "STRATEGIST",
+        f"双轨合并+总编规划：{len(rc.candidates)} 条候选 → 公开 {len(pub_items)} 话题"
+        + (f"（规划引擎 {pub_m['planner_source']}，剔除噪声 {pub_m['dropped']}）" if pub_cands else "")
+        + (f"；涉密独立轨 {len(conf_items)} 话题" if conf_cands else "")
+        + f"（跨群话题 {cross} 个）",
+        "merge",
+    )
+    return StageResult(
+        metrics={
+            "candidates": len(rc.candidates),
+            "points": pub_m["points"] + conf_m["points"],
+            "topics": len(rc.items),
+            "public_topics": len(pub_items),
+            "confidential_topics": len(conf_items),
+            "merged": merged,
+            "cross_group": cross,
+            "llm_judged": pub_m["llm_judged"] + conf_m["llm_judged"],
+            "planner_dropped": pub_m["dropped"] + conf_m["dropped"],
+            "planner_memo": pub_m["memo"] + conf_m["memo"],
+            "planner_source": pub_m["planner_source"],
+        },
+        message=f"{len(rc.items)} 个话题",
+    )

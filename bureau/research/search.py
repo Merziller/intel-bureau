@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 from html import unescape
 from pathlib import Path
@@ -256,10 +257,24 @@ _BING_SNIP = re.compile(r'<p[^>]*>(.*?)</p>', re.I | re.S)
 _BAIDU_H3_LINK = re.compile(r'<h3[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>.*?</h3>', re.I | re.S)
 _BAIDU_SNIP = re.compile(r'class="[^"]*(?:content-right|c-abstract|c-span)[^"]*"[^>]*>(.*?)</(?:div|span)>', re.I | re.S)
 _HTML_TAG = re.compile(r"<[^>]+>")
+_ANTI_BOT_RE = re.compile(
+    r"(?:wappass\.baidu\.com|百度安全验证|网络不给力，请稍后重试|您的访问异常|"
+    r"verify you are human|anomaly-modal|cf-challenge|enable javascript and cookies|"
+    r"captcha(?:-container|-form|_img)?|access denied|too many requests)",
+    re.I,
+)
 
 
 def _clean_html_text(raw: str) -> str:
     return re.sub(r"\s+", " ", _HTML_TAG.sub("", unescape(raw or ""))).strip()
+
+
+def _is_anti_bot_html(html: str) -> bool:
+    """检测搜索引擎是否返回了反爬/安全验证拦截页（严格遵守不绕过验证码原则，立即熔断该源）。"""
+    sample = (html or "")[:12000]
+    if not sample.strip():
+        return False
+    return bool(_ANTI_BOT_RE.search(sample))
 
 
 def _unwrap_search_url(href: str) -> str:
@@ -271,6 +286,20 @@ def _unwrap_search_url(href: str) -> str:
         uddg = parse_qs(parsed.query).get("uddg")
         if uddg:
             return unquote(uddg[0]).strip()
+    # Bing 重定向链接 /ck/a?...&u=a1<urlsafe_base64> 标准参数还原真实目标地址
+    if parsed.path.startswith("/ck/a") and "u=" in parsed.query:
+        u_vals = parse_qs(parsed.query).get("u")
+        if u_vals:
+            token = u_vals[0].strip()
+            if token.startswith("a1") and len(token) > 6:
+                b64 = token[2:]
+                b64 += "=" * (-len(b64) % 4)
+                try:
+                    decoded = base64.urlsafe_b64decode(b64.encode("ascii")).decode("utf-8", errors="ignore").strip()
+                    if decoded.lower().startswith(("http://", "https://")):
+                        return decoded
+                except Exception:  # noqa: BLE001
+                    pass
     return raw
 
 
@@ -454,18 +483,31 @@ async def _magpie_search(ctx: ResearchContext, query: str, count: int) -> list[S
 
 
 async def _generic_web_search(ctx: ResearchContext, query: str, count: int) -> list[SearchHit]:
-    """通用模式：按国内可达检索源降级链走 netsafe.py 安全抓取，并用当前激活模型提炼要点。"""
+    """通用模式：按国内可达检索源降级链走 netsafe.py 安全抓取；单源命中反爬立即在本轮熔断跳过。"""
     hits: list[SearchHit] = []
+    blocked_hosts: set[str] = getattr(ctx, "_blocked_search_hosts", None) or set()
+    try:
+        setattr(ctx, "_blocked_search_hosts", blocked_hosts)
+    except Exception:  # noqa: BLE001
+        pass
     for template in _search_endpoints(ctx):
         url = template.format(query=quote_plus(query))
+        host = (urlparse(url).hostname or "").lower()
+        if host and host in blocked_hosts:
+            continue
         try:
             resp = await safe_get(url, transport=ctx.transport, resolver=ctx.resolver, timeout=PAGE_TIMEOUT,
                                   max_bytes=PAGE_MAX_BYTES)
         except (UnsafeURLError, FetchError) as exc:
-            ctx.logger.info("通用联网搜索源抓取失败（%s）：%s", urlparse(url).hostname, exc)
+            ctx.logger.info("通用联网搜索源抓取失败（%s）：%s", host, exc)
+            continue
+        if resp.status in (403, 429):
+            if host:
+                blocked_hosts.add(host)
+            ctx.logger.warning("通用联网搜索源（%s）返回 HTTP %s，疑似触发反爬，本轮跳过该源", host, resp.status)
             continue
         if resp.status >= 400:
-            ctx.logger.info("通用联网搜索源（%s）返回 HTTP %s，尝试下一降级源", urlparse(url).hostname, resp.status)
+            ctx.logger.info("通用联网搜索源（%s）返回 HTTP %s，尝试下一降级源", host, resp.status)
             continue
         ctype = resp.content_type
         if ctype == "application/json" or ctype.endswith("+json"):
@@ -478,7 +520,13 @@ async def _generic_web_search(ctx: ResearchContext, query: str, count: int) -> l
                 hits = [h for h in (_hit(r) for r in raw_list if isinstance(r, dict)) if h][:count]
                 if hits:
                     break
-        hits = _parse_generic_search_html(resp.text(), count)
+        body_text = resp.text()
+        if _is_anti_bot_html(body_text):
+            if host:
+                blocked_hosts.add(host)
+            ctx.logger.warning("通用联网搜索源（%s）返回安全验证/反爬页面，本轮已熔断跳过", host)
+            continue
+        hits = _parse_generic_search_html(body_text, count)
         if hits:
             break
     if not hits:

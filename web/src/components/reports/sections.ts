@@ -12,7 +12,7 @@ export const SECTION_META: Record<SectionKey, { title: string; code: string; emp
   data: { title: '收益与数据', code: 'DATA', empty: '今天没有群友自述的数字', note: '群友自述，非平台口径' },
   risks: { title: '风险与踩坑', code: 'RISKS', empty: '今天没有风险条目' },
   quotes: { title: '金句与判断', code: 'QUOTES', empty: '今天没有收录金句', note: '群内原话' },
-  media: { title: '图片与文档', code: 'MEDIA', empty: '今天没有提取到有用的图片或文档', note: '图片点开看大图与 OCR 要点；文档已读取正文并提炼' },
+  media: { title: '媒体与文档', code: 'MEDIA', empty: '今天没有提取到有用的图片、视频或文档', note: '图片支持大图与 OCR 要点；视频可按关键帧展开播放；文档已提炼要点' },
   groups: { title: '分群摘要', code: 'GROUPS', empty: '今天没有达到摘要门槛的群' },
   briefs: { title: '快讯与其余', code: 'BRIEFS', empty: '没有其余情报', note: '没有进专题的其余情报，每条一行' },
 }

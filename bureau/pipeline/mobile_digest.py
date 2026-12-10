@@ -278,7 +278,7 @@ def _parse_overview_trends(overview_md: str, summary_md: str) -> tuple[str, list
         m = re.search(r"\*\*一句话\*\*[：:]\s*(.+)", ov)
         if m:
             summary_line = m.group(1).strip()
-        sec = re.search(r"###\s*今日风向\s*\n(.*?)(?:\n###|\Z)", ov, re.S)
+        sec = re.search(r"###\s*今日风向(?:速览)?\s*\n(.*?)(?:\n###|\Z)", ov, re.S)
         if sec:
             for line in sec.group(1).splitlines():
                 line = line.strip()
@@ -385,6 +385,7 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
             "github": [],
             "articles_links": [],
             "links": [],
+            "resource_pools": {"github": [], "x": [], "wechat_article": [], "netdisk": []},
             "vault_highlights": [],
             "fallback_notes": [],
             "dashboard_url": None,
@@ -468,6 +469,22 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
             elif isinstance(s, dict):
                 parts = [str(s.get("group_name") or ""), str(s.get("sender") or "")]
                 src_strs.append(" · ".join(x for x in parts if x))
+        raw_vids = list(_field(a, "videos", None) or [])
+        videos: list[dict[str, Any]] = []
+        for v in raw_vids:
+            if not isinstance(v, dict) or _is_conf(v):
+                continue
+            videos.append({
+                "name": str(v.get("name") or "群视频"),
+                "url": str(v.get("url") or ""),
+                "poster_url": str(v.get("poster_url") or ""),
+                "duration_sec": float(v.get("duration_sec") or 0.0),
+                "width": _safe_int(v.get("width"), 0),
+                "height": _safe_int(v.get("height"), 0),
+                "why": str(v.get("why") or ""),
+                "group_name": str(v.get("group_name") or ""),
+                "sender": str(v.get("sender") or ""),
+            })
         articles.append({
             "id": str(_field(a, "id", "") or ""),
             "seq": _safe_int(_field(a, "seq", len(articles) + 1), len(articles) + 1),
@@ -479,6 +496,8 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
             "risk_flags": flags,
             "sources": [x for x in src_strs if x],
             "image_paths": list(_field(a, "image_paths", None) or _field(a, "images", None) or []),
+            "videos": videos,
+            "is_memo": bool(_field(a, "is_memo", False)),
         })
     articles.sort(key=lambda x: x["seq"])
 
@@ -522,6 +541,14 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
                 copy_text = f"{passphrase}\n{pub_url}"
             else:
                 copy_text = pub_url or passphrase
+            ext_sync = meta.get("external_sync") if isinstance(meta.get("external_sync"), dict) else {}
+            pw_sync = ext_sync.get("pan_workbench") if isinstance(ext_sync.get("pan_workbench"), dict) else {}
+            raw_mstatus = str(_field(r, "monetize_status", "") or "").strip().lower()
+            is_ready = (
+                raw_mstatus in ("ready", "monetize_ready")
+                or bool(meta.get("monetize_ready") or meta.get("monetized") or meta.get("relayed") or meta.get("own_link"))
+                or str(pw_sync.get("relay_status") or "").strip().lower() in ("relayed", "completed", "done", "success")
+            )
             netdisk.append({
                 "title": r_title,
                 "provider": provider,
@@ -533,6 +560,8 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
                 "shared_by": shared_by,
                 "note": note,
                 "risk_flags": flags,
+                "monetize_status": "ready" if is_ready else "pending_wash",
+                "monetize_label": "创收可用" if is_ready else "待洗内阅线索",
             })
         else:
             if not pub_url or _is_high_risk(r):
@@ -571,6 +600,8 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
 
     github_list = [t[2] for t in github_candidates[: max(0, int(max_links))]]
     art_links_list = [t[2] for t in other_candidates[: max(0, int(max_links))]]
+    x_list = [t[2] for t in other_candidates if t[2].get("kind") == "x"][: max(0, int(max_links))]
+    wx_list = [t[2] for t in other_candidates if t[2].get("kind") == "wechat_article"][: max(0, int(max_links))]
 
     # 合并精选链接：优先 GitHub（按星数），再穿插文章/精品站
     combined_links: list[dict[str, Any]] = []
@@ -626,6 +657,12 @@ def build_mobile_sections(report: Any, *, max_netdisk: int = 10, max_links: int 
         "github": github_list,
         "articles_links": art_links_list,
         "links": combined_links,
+        "resource_pools": {
+            "github": github_list,
+            "x": x_list,
+            "wechat_article": wx_list,
+            "netdisk": netdisk,
+        },
         "vault_highlights": vault_highlights,
         "fallback_notes": fallback_notes,
         "dashboard_url": dash_url,

@@ -67,6 +67,28 @@ def img(src: str, alt: str, caption: str = "") -> Block:
     return {"t": "img", "src": src, "alt": alt, "caption": caption}
 
 
+def video(src: str, poster: str = "", title: str = "", meta: str = "", caption: str = "") -> Block:
+    return {"t": "video", "src": src, "poster": poster, "title": title, "meta": meta, "caption": caption}
+
+
+def nav(prev_anchor: str | None = None, prev_title: str = "",
+        toc_anchor: str = "overview",
+        next_anchor: str | None = None, next_title: str = "") -> Block:
+    return {
+        "t": "nav",
+        "prev_anchor": re.sub(r"[^A-Za-z0-9-]", "", prev_anchor or ""),
+        "prev_title": prev_title,
+        "toc_anchor": re.sub(r"[^A-Za-z0-9-]", "", toc_anchor or "overview"),
+        "next_anchor": re.sub(r"[^A-Za-z0-9-]", "", next_anchor or ""),
+        "next_title": next_title,
+    }
+
+
+def pill(text: str, kind: str = "src") -> tuple[str, str, str]:
+    """行内胶囊（用于跨群发言人与群名出处、网盘线索状态标签等）。"""
+    return ("pill", text, re.sub(r"[^A-Za-z0-9_-]", "", kind or "src"))
+
+
 def hr() -> Block:
     return {"t": "hr"}
 
@@ -152,6 +174,8 @@ def md_inline(x: Inline, table: bool = False) -> str:
             f = _fence(seg[1], 1)
             pad = " " if str(seg[1]).startswith("`") or str(seg[1]).endswith("`") else ""
             out.append(f"{f}{pad}{str(seg[1]).replace(chr(10), ' ')}{pad}{f}")
+        elif seg[0] == "pill":
+            out.append(f"`{_esc_md(seg[1], table)}`")
     return "".join(out)
 
 
@@ -204,8 +228,33 @@ def _md_block(b: Block, hoff: int) -> list[str]:
         return [ln for x in b["blocks"] for ln in _md_block(x, hoff)]
     if t == "img":
         ok = _ASSET.match(b["src"] or "")
-        return ([f"![{_esc_md(b['alt'])}]({b['src']})"] if ok else []) + \
-            ([f"*{_esc_md(b['caption'])}*"] if b.get("caption") else []) + [""]
+        if not ok:
+            return [f"*{_esc_md(b['caption'])}*", ""] if b.get("caption") else []
+        # 将结论型图注放入 alt，前端 <figure><figcaption> 直接展示结论图注，避免图片下方重复斜体文字
+        label = b.get("caption") or b.get("alt") or "图片"
+        return [f"![{_esc_md(label)}]({b['src']})", ""]
+    if t == "video":
+        src_ok = bool(b.get("src") and _ASSET.match(b["src"] or ""))
+        poster_ok = bool(b.get("poster") and _ASSET.match(b["poster"] or ""))
+        title = str(b.get("title") or "群内视频")
+        meta_s = f"（{b['meta']}）" if b.get("meta") else ""
+        cap_s = f"：{b['caption']}" if b.get("caption") else ""
+        label = f"视频《{title}》{meta_s}{cap_s}"
+        if src_ok:
+            # 标准 Markdown 媒体语法（#poster= 携带同源关键帧），前端识别为就地 <video controls>
+            target = f"{b['src']}#poster={b['poster']}" if poster_ok else b["src"]
+            return [f"![{_esc_md(label)}]({target})", ""]
+        if poster_ok:
+            return [f"![{_esc_md(label)}]({b['poster']})", ""]
+        return [f"> {_esc_md(label)}", ""]
+    if t == "nav":
+        parts = []
+        if b.get("prev_anchor"):
+            parts.append(f"← 上一篇：{_esc_md(b.get('prev_title') or b['prev_anchor'])}")
+        parts.append("目录")
+        if b.get("next_anchor"):
+            parts.append(f"下一篇：{_esc_md(b.get('next_title') or b['next_anchor'])} →")
+        return ["> " + " ｜ ".join(parts), ""]
     if t == "hr":
         return ["---", ""]
     return []
@@ -234,6 +283,8 @@ def html_inline(x: Inline) -> str:
             out.append(f"<b>{e(seg[1])}</b>")
         elif seg[0] == "code":
             out.append(f"<code>{e(seg[1])}</code>")
+        elif seg[0] == "pill":
+            out.append(f'<span class="pill pill-{e(seg[2])}">{e(seg[1])}</span>')
     return "".join(out)
 
 
@@ -287,6 +338,37 @@ def _html_block(b: Block, hoff: int) -> str:
             return ""
         cap = f"<figcaption>{e(b['caption'])}</figcaption>" if b.get("caption") else ""
         return f'<figure><img src="{e(b["src"])}" alt="{e(b["alt"])}" loading="lazy">{cap}</figure>'
+    if t == "video":
+        src_ok = bool(b.get("src") and _ASSET.match(b["src"] or ""))
+        poster_ok = bool(b.get("poster") and _ASSET.match(b["poster"] or ""))
+        title = e(b.get("title") or "群内视频")
+        meta = f'<span class="vid-meta">{e(b["meta"])}</span>' if b.get("meta") else ""
+        cap = f'<figcaption>{e(b["caption"])}</figcaption>' if b.get("caption") else ""
+        poster_html = (
+            f'<img class="vid-poster" src="{e(b["poster"])}" alt="{title}" loading="lazy">'
+            if poster_ok else '<div class="vid-placeholder">视频预览</div>'
+        )
+        if src_ok:
+            poster_attr = f' poster="{e(b["poster"])}"' if poster_ok else ""
+            return (
+                f'<figure class="vid-fig"><details class="vid-card">'
+                f'<summary>{poster_html}<div class="vid-bar"><b>[视频] {title}</b>{meta}<span class="vid-cta">点击展开播放</span></div></summary>'
+                f'<video controls preload="metadata"{poster_attr} src="{e(b["src"])}"></video>'
+                f'</details>{cap}</figure>'
+            )
+        return f'<figure class="vid-fig">{poster_html}<div class="vid-bar"><b>[视频] {title}</b>{meta}</div>{cap}</figure>'
+    if t == "nav":
+        parts = []
+        if b.get("prev_anchor"):
+            parts.append(f'<a class="nav-lnk" href="#{e(b["prev_anchor"])}">← 上一篇</a>')
+        else:
+            parts.append('<span class="nav-dis">← 上一篇</span>')
+        parts.append(f'<a class="nav-lnk nav-toc" href="#{e(b.get("toc_anchor") or "overview")}">目录</a>')
+        if b.get("next_anchor"):
+            parts.append(f'<a class="nav-lnk" href="#{e(b["next_anchor"])}">下一篇 →</a>')
+        else:
+            parts.append('<span class="nav-dis">下一篇 →</span>')
+        return f'<nav class="art-nav" aria-label="合集连读">{" ｜ ".join(parts)}</nav>'
     if t == "hr":
         return "<hr>"
     return ""
