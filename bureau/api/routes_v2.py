@@ -34,6 +34,7 @@ from bureau.core.docx_export import (
     save_public_docx_artifact,
 )
 from bureau.core.dto import kb_summary_dto, report_dto, report_summary_dto
+from bureau.core.demand_radar import query_demand_radar
 from bureau.core.netdisk_feed import query_public_netdisk_feed
 from bureau.core.qrcode_gen import render_qr_png
 from bureau.core.timeutil import iso
@@ -107,6 +108,30 @@ async def get_netdisk_feed(
     lim = max(1, min(int(limit or 50), 200))
     items = await asyncio.to_thread(query_public_netdisk_feed, ctx, limit=lim, q=q)
     return {"ok": True, "items": items}
+
+
+# ---------------- 1b. 公开群「求资源 Top N 缺货热词榜」（含引用 +1 权重，严锁 confidential=0） ----------------
+@router.get("/demand-radar")
+async def get_demand_radar(
+    confidential: str | None = None,
+    hours: int = 24,
+    limit: int = 10,
+    platform: str = "qq",
+    group_keys: str | None = None,
+    check_stock: bool = True,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    _assert_public_only(confidential)
+    gkeys = [x.strip() for x in (group_keys or "").split(",") if x.strip()] or None
+    return await asyncio.to_thread(
+        query_demand_radar,
+        ctx,
+        hours=hours,
+        limit=limit,
+        platform=platform,
+        group_keys=gkeys,
+        check_stock=check_stock,
+    )
 
 
 # ---------------- 2. 公开群 FTS5 一键导出 Word（总控台 T05 锁死契约） ----------------

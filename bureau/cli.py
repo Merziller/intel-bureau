@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import socket
 import sys
@@ -288,6 +289,29 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_demand_radar(args: argparse.Namespace) -> int:
+    from bureau.core.demand_radar import format_demand_radar_text, query_demand_radar
+
+    ctx = _app()
+    try:
+        gkeys = [x.strip() for x in (args.group_keys or "").split(",") if x.strip()] or None
+        res = query_demand_radar(
+            ctx,
+            hours=args.hours,
+            limit=args.limit,
+            platform=args.platform,
+            group_keys=gkeys,
+            check_stock=not args.no_stock,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(format_demand_radar_text(res))
+        return 0
+    finally:
+        ctx.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     from bureau.core.constants import ALL_LIVE_PLATFORMS
 
@@ -322,6 +346,14 @@ def build_parser() -> argparse.ArgumentParser:
     g.set_defaults(func=cmd_groups)
     i = sub.add_parser("init", help="初始化配置与数据库")
     i.set_defaults(func=cmd_init)
+    dr = sub.add_parser("demand-radar", help="公开白名单群求资源 Top N 缺货热词榜（含引用 +1 权重）")
+    dr.add_argument("--hours", type=int, default=24, help="回溯小时数（1~744，默认 24）")
+    dr.add_argument("--limit", type=int, default=10, help="返回 Top 条数（1~50，默认 10）")
+    dr.add_argument("--platform", default="qq", help="平台过滤（qq / all / wechat / feishu 等，默认 qq）")
+    dr.add_argument("--group-keys", default="", help="可选：逗号分隔的群 key 白名单子集")
+    dr.add_argument("--no-stock", action="store_true", help="跳过外部网盘工作台库存比对")
+    dr.add_argument("--json", action="store_true", help="输出 JSON 格式（供脚本或自动化调用）")
+    dr.set_defaults(func=cmd_demand_radar)
     return p
 
 

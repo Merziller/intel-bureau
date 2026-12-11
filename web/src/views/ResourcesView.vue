@@ -43,6 +43,7 @@ import Icon from '@/components/Icon.vue'
 import ManualPasteModal from '@/components/resources/ManualPasteModal.vue'
 import NdaExportGateModal from '@/components/resources/NdaExportGateModal.vue'
 import PanQuickConnectModal from '@/components/resources/PanQuickConnectModal.vue'
+import DemandRadarPanel from '@/components/resources/DemandRadarPanel.vue'
 import {
   buildAttributionText,
   CORE_PAN_PROVIDERS,
@@ -107,6 +108,7 @@ const groupStatsLoaded = ref(false)
 const authorizedGroupsCount = ref(0)
 const unauthorizedGroupsCount = ref(0)
 const ndaBannerDismissed = ref(localStorage.getItem(NDA_DISMISS_STORAGE_KEY) === '1')
+const demandRadarOpen = ref(false)
 
 const showNdaBanner = computed(
   () =>
@@ -1114,6 +1116,17 @@ function goPage(delta: number): void {
         />
       </div>
 
+      <button
+        type="button"
+        class="btn sm"
+        :class="demandRadarOpen ? 'primary' : 'ghost'"
+        data-testid="btn-demand-radar"
+        @click="demandRadarOpen = !demandRadarOpen"
+      >
+        <Icon name="bolt" :size="13" />
+        <span>{{ demandRadarOpen ? '收起求资源缺货榜' : '求资源缺货榜' }}</span>
+      </button>
+
       <!-- 按当前 Tab 动态显示 1 个轻量二级筛选 -->
       <select
         v-if="activeTab === 'netdisk'"
@@ -1189,6 +1202,9 @@ function goPage(delta: number): void {
 
       <span class="total-txt num">共 {{ total }} 条</span>
     </section>
+
+    <!-- 群聊求资源 Top 10 缺货热词榜（点击上方「求资源缺货榜」展开） -->
+    <DemandRadarPanel v-if="demandRadarOpen" @close="demandRadarOpen = false" />
 
     <!-- 待复核/疑似线索模式提示条 -->
     <div v-if="activeTab === 'leads'" class="leads-bar">
