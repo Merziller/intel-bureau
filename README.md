@@ -5,7 +5,7 @@
 [![python 3.12](https://img.shields.io/badge/python-3.12-3776ab.svg)](requirements.txt)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey.svg)](#快速开始)
 
-每天按你设定的时间，从你加入白名单的**微信群、QQ 群、飞书群**采集消息，提炼出有价值的情报，生成「每日风向标」，推送到飞书 / 微信 / QQ / 邮箱（可多选），并在本地的「AI Agent 作战大屏」里实时展示整个过程。
+每天按你设定的时间，从你加入白名单的**微信群、QQ 群、飞书群、钉钉群、企业微信合规归档**采集消息，经 Stage 5.5 宏观总编聚类规划器提炼为风向标式 **8–15 篇专题**与文末实战备忘录，生成「每日风向标」，推送到飞书 / 微信 / QQ / 邮箱（可多选），并在本地 10 大页面的「AI Agent 作战大屏」里实时展示整个过程。
 
 - **只读、只在本机运行**：服务只监听 `127.0.0.1:8765`，不上云；只有白名单群会被读取和存储。
 - **每条情报都有出处**：附发言人、时间和原文摘录，摘录必须与原消息逐字一致，否则剔除；原文里找不到的数字标「待核实」。
@@ -52,11 +52,11 @@
 
 | 目录 | 内容 |
 |---|---|
-| `bureau/core/` | 配置、路径、数据库（WAL + FTS5）、事件总线、日志、安全、分词 |
-| `bureau/pipeline/` | 12 个阶段与运行器（锁、取消、dry_run、阶段事件） |
-| `bureau/llm/` | 大模型提供方：`claude_code`、`openai_compat`、`anthropic`、`offline`、`auto` |
-| `bureau/api/` | REST 接口、SSE、安全中间件、静态托管 |
-| `bureau/collectors/`、`bureau/channels/`、`bureau/integrations/` | 平台采集器、推送通道、第三方工具封装 |
+| `bureau/core/` | 配置、路径、数据库（WAL + FTS5 + DB v4 链接库）、事件总线、日志、安全、分词、公开群求资源缺货雷达（`demand_radar.py`）、知识库无损洗净（`store/kb_sanitize.py`） |
+| `bureau/pipeline/` | 12+ 阶段流水线（含 Stage 5.5 宏观总编聚类规划 `planner.py`、多媒体/视频图注 `compose_media.py`、Fail-Closed 熔断、锁、取消、dry_run、阶段事件） |
+| `bureau/llm/` | 严格锁模提供方：`openai_compat`、`anthropic`、`codex_cli`、`agy_cli`、`claude_code`、`offline` 与通用 PATH CLI 自动探测（`cli_detect.py`） |
+| `bureau/api/` | REST 接口、SSE、远程 PBKDF2 鉴权、SSRF/端口护栏、静态托管 |
+| `bureau/collectors/`、`bureau/channels/`、`bureau/connectors/`、`bureau/integrations/` | 5 平台采集器、多推送通道、可选外部网盘工作台四线连接器（`pan_workbench.py`）、第三方工具封装 |
 | `bureau/research/`、`bureau/media/` | 联网研究（搜索、读网页、链接增强）、图片文字识别与文档解析 |
 | `bureau/demo/` | 演示数据生成器（9 个群 × 7 天，固定随机种子） |
 | `config/` | 设置样例、提示词（`prompts/`）、分类体系（`taxonomy.yaml`）、自定义词典（`dicts/`） |
@@ -114,12 +114,13 @@ bash scripts/start-mac.sh                      # 用 Edge/Chrome 应用窗口打
 | `python -m bureau run [--demo] [--dry-run] [--platforms wechat,qq] [--window-hours 24]` | 立即运行一次，控制台打印各阶段进度 |
 | `python -m bureau doctor` | 体检表格 |
 | `python -m bureau demo seed [--scale 1.0]` / `demo clear` | 写入 / 清除演示数据 |
-| `python -m bureau groups refresh [--platform qq]` | 从平台拉群列表 |
+| `python -m bureau groups refresh [--platform qq]` / `groups prune-stale` | 从平台拉群列表 / 废旧群自愈预览与归档 |
+| `python -m bureau demand-radar [--hours 24] [--limit 10] [--platform qq] [--json]` | 公开白名单群「求资源 Top N 缺货热词榜」（引用 `+1` 按人去重加权 + 可选库存比对） |
 | `python -m bureau init` | 初始化配置与数据库 |
 
-### 双击启动（没有黑窗口）
+### 双击启动（Win11 真零黑窗 `pythonw` GUI 启动器）
 
-Windows 双击「启动情报局.bat」，macOS 双击「启动情报局.command」：服务在后台隐藏运行，只弹出大屏窗口。**关闭大屏窗口约 20 秒后，服务自动停止**（`--exit-when-idle 20`）；如果这时正有任务在运行，会等它跑完再停。
+Windows 双击「启动情报局.bat」（由 `.venv\Scripts\pythonw.exe` 直接运行 `scripts/launch-gui.py`，彻底绕过 PowerShell / cmd / 终端黑窗，服务已在线时 `<30ms` 秒开大屏），macOS 双击「启动情报局.command」：服务在后台隐藏运行，只弹出大屏窗口。**关闭大屏窗口约 20 秒后，服务自动停止**（`--exit-when-idle 20`）；如果这时正有任务在运行，会等它跑完再停。
 
 - 「是否还开着」由服务统计大屏的实时连接来判断，所以开多个标签页、刷新页面、最小化窗口都不会让它停。
 - 出错时会弹出提示框，详细记录在 `data/logs/launcher.log` 和 `data/logs/server-console.err.log`。
@@ -174,20 +175,32 @@ bash scripts/tools/install-bundled-tools-mac.sh feishu    # 飞书（按 CPU 自
 
 暂时接不了平台时，可以把导出的聊天记录（WeChatDataAnalysis / WeFlow / ChatLab JSON、CSV，或复制粘贴的文本）拖进「情报源」页面的导入区，或放进 `data/inbox/<平台>/`。
 
-### 大模型
+### 大模型（严格锁模 · 所选即所用）
 
-默认 `auto`：优先已配置密钥的 API，其次本机 `claude` CLI，最后离线规则提取。
+v3.0.0 全面采用**严格按用户所选模型执行、零静默切换**策略，已彻底废除旧版 `llm.provider: auto`（API 保存 `auto` 会明确返回 `400 legacy_auto_removed`；旧配置文件残留 `auto` 时安全退回 `offline` 并在界面提示用户手动选定具体提供方）。首次开箱默认 `offline`（离线纯规则）。
 
 | 提供方 | 说明 |
 |---|---|
-| `openai_compat` | 置顶本机 Magpie（`:3425`）与禾杨算力（`https://api.heyangai.com/v1`），预设 DeepSeek、通义千问（DashScope 兼容模式）、Kimi、智谱、硅基流动、OpenRouter、本地 Ollama；支持实时拉取 `/models` 筛选 |
+| `openai_compat` | 内置本机 Magpie（`:3425`）与禾杨算力（`https://api.heyangai.com/v1`），预设 DeepSeek、通义千问（DashScope 兼容模式）、Kimi、智谱、硅基流动、OpenRouter、本地 Ollama；支持实时拉取 `/models` 筛选 |
 | `anthropic` | Anthropic Messages API，地址可改 |
-| `codex_cli` / `agy_cli` / `claude_code` | 本机 CLI 三通道（Codex 只读沙盒、AGY 强制独立隔离沙盒、Claude Code 空目录模式），支持自动探测 PATH 与 Cherry Studio 工具链 |
+| `codex_cli` / `agy_cli` / `claude_code` | 本机独立 CLI 三通道（Codex 只读沙盒默认 **600s** 超时、AGY 强制独立隔离沙盒、Claude Code 纯文本空目录模式），支持系统 `PATH`（含 Windows 注册表实时读取）、`npm` 与自定义绝对路径自动探测 |
 | `offline` | 不需要模型：按线索词、链接、数字打分，只摘录原文 |
 
-提示词在 `config/prompts/`，可以在「智能体」页面修改；v2 用到的文件见下一节。
+提示词在 `config/prompts/`，可以在「智能体」页面修改；v2/v3 用到的文件见下一节。
 
-**费用上限。** `llm.max_cost_cny` 默认每次运行 5 元（按 token 估算），到达后剩下的块改用离线规则，日志里会提示；设为 0 表示不限。本机 `claude` CLI 默认用的是最贵的模型（一次极小调用约 0.2 元），正式使用前建议在「智能体」页把 Claude Code 的模型改成更便宜的型号，或改用 DeepSeek 这类 OpenAI 兼容接口。
+**Fail-Closed 熔断与分阶段预算上限。** 当同一真实模型或本机 CLI 连续失败/超时达到阈值或整阶段 100% 失败时，流水线立刻熔断中止并告警，**绝不放行空报、绝不推进高水位线**。`llm.max_cost_cny` 默认每次运行 5 元（按 `extract 55% / planner 10% / compose 35%` 分阶段隔离预算），设为 0 表示不限。本机 `claude` CLI 默认用的是较高规格模型，正式使用前建议在「智能体」页按需指定更经济的模型，或改用 DeepSeek / 本机 Codex CLI 等方案。
+
+## v3.0.0 核心升级（风向标专题漏斗、资源金库与缺货雷达、严格锁模与随手教程）
+
+完整变更历史见 [CHANGELOG.md](CHANGELOG.md)。
+
+- **风向标式 8–15 专题编排（Stage 5.5 Editorial Planner）**：物理先按 `confidential_scope` 分轨、本地预压至 `≤80` 簇节点，由宏观总编聚类规划器动态收敛为「3–4 条宏观风向速览 + 8–15 篇双段式深度专题 + 文末《今日社群实战排障与技巧备忘录》」，自动剔除纯口令/识别码/水聊/会议邀请，解决大信息量下篇幅失控问题。
+- **视频与多媒体图注全链路 + 知识库无损洗净**：图片接入 64-bit dHash 感知哈希去重、离线 OCR / 视觉模型图注生成；视频抽帧、关键图注与文档正文解析贯通报告与知识库；提供知识库无损洗净引擎（`bureau/core/store/kb_sanitize.py`）与废旧群自愈（`groups prune-stale`）。
+- **严格锁模 + `codex_cli` 600s 超时 + Fail-Closed 熔断**：彻底废除 `llm.provider: auto`（`400 legacy_auto_removed`），严格按用户指定模型执行、零静默偷切；`codex_cli` 默认超时提升至 **600s**；连续失败/超时或小窗口 100% 失败立刻 Fail-Closed 熔断并冻结水位线，保障不漏采、不出空报。
+- **资源金库（`/resources`）与公开群「求资源 Top 10 缺货热词榜」**：数据库升级至 DB v4 链接库，支持 14 类网盘 0 遗漏抽取与上下文提取码、GitHub 绿/黄/红三色开源协议灯、2-hop 正文深挖、实时 NDA 双闸导出及可选**外部网盘工作台四线连接器**（经 `validate_connector_base_url` SSRF 与端口护栏校验，默认关闭）；新增公开群「求资源 Top 10 缺货热词榜」（前端面板 + `GET /api/v2/demand-radar` + `python -m bureau demand-radar` CLI），支持引用 `+1 / 同求 / 蹲` 按人去重防刷屏、大群倒序扫描最新 20,000 条（含 `truncated` 标记）以及外部网盘工作台 `title`/`aliases`/`subItems` 实时库存比对。
+- **情报源 / 推送通道内嵌随手教程 & 10 大页面完善**：在「情报源」配置表单与「推送通道」编辑弹窗旁直接内嵌 `InlineGuideCard` 随手配置教程（与 `/guide` 共用数据源，支持 `copyText` 跨环境复制降级与提示），边看步骤边填参数；`/guide` 速览升级为完整 10 大页面。
+- **Win11 真零黑窗 `pythonw` 启动器 & 双态远程安全鉴权**：新增 `scripts/launch-gui.py`（`pythonw.exe` 直启零黑窗、已在线 `<30ms` 秒开大屏）；支持可选远程访问模式（PBKDF2 口令 + 同源 HttpOnly Cookie + 涉密密钥隔离）与 SSRF/DoH 端口锁。
+- **通用标准 PATH CLI 探测引导**：`bureau/llm/cli_detect.py` 优先扫描系统/用户 `PATH`（含 Windows 注册表免重启实时读取与 `.cmd/.ps1` 原生 `.exe` 解析）、全局 `npm` 与常见独立安装目录，兼容自定义绝对路径与主流本机 CLI 工具链。
 
 ## v2：情报 + 知识库
 
@@ -261,7 +274,7 @@ bash scripts/tools/install-bundled-tools-mac.sh feishu    # 飞书（按 CPU 自
 
 测试使用临时目录，不会改动 `data/` 和 `config/settings.yaml`。外部服务都用假服务器（httpx MockTransport）测试。
 
-当前：**449 个测试**（Windows 全跑；macOS 上会跳过几个只有 Windows 才有的检查，例如系统自带 OCR 和 `.bat` 启动器），本地 Windows 全绿；GitHub Actions 在 `windows-latest` 与 `macos-latest`（Apple Silicon）上各跑一遍 pytest + `init` / `demo seed` / `run --demo --dry-run` / `doctor`，见 [.github/workflows/tests.yml](.github/workflows/tests.yml)。
+当前：**695 个测试**（Windows 全跑；macOS 上会跳过几个只有 Windows 才有的检查，例如系统自带 OCR 和 `.bat` 启动器），本地 Windows 全绿并通过 `scripts/release_guard.py` 0 泄露隐私门禁；GitHub Actions 在 `windows-latest` 与 `macos-latest`（Apple Silicon）上各跑一遍 pytest + `init` / `demo seed` / `run --demo --dry-run` / `doctor`，见 [.github/workflows/tests.yml](.github/workflows/tests.yml)。
 
 ## 用 GitHub Desktop 维护
 
@@ -276,7 +289,7 @@ bash scripts/tools/install-bundled-tools-mac.sh feishu    # 飞书（按 CPU 自
 
 完整变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 
-- **Cherry Studio / 全局 CLI 自动探测与调用修复**：新增通用动态路径探测模块 `bureau/llm/cli_detect.py` 与 `GET /api/config/llm/detect-cli`，自动扫描 `PATH`、Cherry Studio 工具链（`%APPDATA%\CherryStudio\Toolchain\mise\installs\` 最高版本优先于 `shims`，自动忽略 `.old` 备份）、`npm` 及常见用户目录；保留默认命令名 `codex` / `agy` 时后端自动回落至探测到的真实可执行文件。修复 `agy 1.5.x` 参数顺序（`--output-format json` 前置 + `-p=<prompt>`）以及 `codex` JSONL 非致命 warning 容错。
+- **通用 CLI 自动探测与调用修复**：新增通用动态路径探测模块 `bureau/llm/cli_detect.py` 与 `GET /api/config/llm/detect-cli`，自动扫描系统/用户 `PATH`、全局 `npm` 及常见工具链安装目录；保留默认命令名 `codex` / `agy` 时后端自动回落至探测到的真实可执行文件。修复 `agy 1.5.x` 参数顺序（`--output-format json` 前置 + `-p=<prompt>`）以及 `codex` JSONL 非致命 warning 容错。
 - **OpenAI 兼容接口实时拉取 `/models` 筛选**：新增 `POST /api/config/llm/models`（自动复用已保存掩码密钥、10 秒超时、回环地址自动绕过代理劫持、自动回退 `/v1/models`、兼容 `{data}` / `{models}` / 顶层数组格式，异常信息绝不泄露明文 Key）；前端「智能体」页提供一键「拉取模型列表」、关键词搜索筛选与下拉选择，同时保留手动输入框以兼容关闭 `/models` 的中转站。
 - **专题研究区解除 DeepSeek 误导并内置 GitHub Token 获取教程**：默认搜索模式 `follow_llm` 直接跟随上方主模型（支持 Magpie / OpenAI / Anthropic / Claude / Codex / AGY），明确解耦 DeepSeek 依赖；仅在显式选择 `deepseek` 时展开独立 DeepSeek Key 输入；内置 Fine-grained 与 Classic 两种零高危写权限 GitHub Token 获取步骤指引，一键将限额从 60 次/小时提升至 5000 次/小时。
 - **内置 6 大板块赛博风新手使用教程 + 离线文档同步**：大屏侧栏与顶栏新增 `/guide`「新手使用教程」视图（左侧粘性目录 TOC、全词即时搜索、步骤折叠与一键直达各配置页），并与根目录 [新手使用说明.md](新手使用说明.md) 及 [新手使用说明.html](新手使用说明.html) 同步更新至 v2.2。

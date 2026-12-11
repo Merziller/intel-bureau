@@ -82,7 +82,7 @@ function normalizeSession(raw: Partial<SessionDTO> | null | undefined): SessionD
   return {
     ...(raw ?? {}),
     token: tok,
-    version: typeof raw?.version === 'string' && raw.version ? raw.version : '2.2.0',
+    version: typeof raw?.version === 'string' && raw.version ? raw.version : '3.0.0',
     mode: raw?.mode === 'demo' ? 'demo' : 'live',
     auth_required: raw?.auth_required === true,
     authenticated: raw?.authenticated ?? Boolean(tok),

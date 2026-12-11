@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import re
 import time
 from collections import Counter
@@ -23,8 +22,15 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from bureau.connectors.pan_workbench import (
+    ConnectorError,
+    _assert_connector_dns_safe,
+    validate_connector_base_url,
+)
 from bureau.core.textutil import desensitize
 from bureau.core.timeutil import iso
+
+MAX_SCAN_ROWS = 20000
 
 _PII_KINDS = ["phone", "email", "idcard", "bankcard", "wechat_id"]
 
@@ -193,17 +199,19 @@ class _TopicBucket:
     direct_mentions: int = 0
     reply_boosts: int = 0
     requesters: set[str] = field(default_factory=set)
+    direct_requesters: set[str] = field(default_factory=set)
+    reply_requesters: set[str] = field(default_factory=set)
     groups: Counter[str] = field(default_factory=Counter)
     samples: list[dict[str, Any]] = field(default_factory=list)
     first_ts: int = 0
     last_ts: int = 0
 
-    def touch(self, display: str, ts: int, group_label: str, requester: str) -> None:
-        if display:
+    def touch(self, display: str, ts: int, group_label: str, requester: str, *, count_hit: bool = True) -> None:
+        if count_hit and display:
             self.display_counter[display] += 1
         if requester:
             self.requesters.add(requester)
-        if group_label:
+        if count_hit and group_label:
             self.groups[group_label] += 1
         if ts:
             if not self.first_ts or ts < self.first_ts:
@@ -217,7 +225,7 @@ class _TopicBucket:
         return self.display_counter.most_common(1)[0][0]
 
     def heat_score(self) -> int:
-        # 人数权重更高（防单人刷屏）+ 直接求词次数 + 引用跟帖 +1 次数
+        # 人数权重更高（防单人刷屏）+ 按人去重后的直提人数 + 按人去重后的引用跟帖 +1 人数
         return len(self.requesters) * 2 + self.direct_mentions + self.reply_boosts
 
 
@@ -234,8 +242,57 @@ def _is_loopback_url(url: str) -> bool:
         return False
 
 
-def _fetch_pan_library_titles(app: Any, *, timeout_sec: float = 3.0) -> tuple[bool, list[str]]:
-    """可选只读查询外部网盘工作台公开资料库标题清单，用于缺货比对；不可达时静默降级。"""
+def _extract_library_terms(row: Any) -> tuple[str, list[str]]:
+    """从资料库条目（字符串或 /api/library 字典）提取主标题及可匹配的 aliases / subItems 词条。"""
+    if isinstance(row, str):
+        t = row.strip()
+        return (t, [t]) if t else ("", [])
+    if not isinstance(row, dict):
+        return "", []
+
+    title = str(row.get("title") or "").strip()
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _push(val: Any) -> None:
+        s = str(val or "").strip()
+        if not s:
+            return
+        k = normalize_topic_key(s)
+        if k and k not in seen:
+            seen.add(k)
+            terms.append(s)
+
+    if title:
+        _push(title)
+
+    raw_aliases = row.get("aliases")
+    if isinstance(raw_aliases, str):
+        for part in re.split(r"[,，;\n|]+", raw_aliases):
+            _push(part)
+    elif isinstance(raw_aliases, (list, tuple, set)):
+        for a in raw_aliases:
+            _push(a)
+
+    raw_subs = row.get("subItems")
+    if raw_subs is None:
+        raw_subs = row.get("sub_items")
+    if isinstance(raw_subs, (list, tuple)):
+        for sub in raw_subs:
+            if isinstance(sub, str):
+                _push(sub)
+            elif isinstance(sub, dict):
+                for field_name in ("title", "name", "label", "text"):
+                    if sub.get(field_name):
+                        _push(sub.get(field_name))
+                        break
+
+    display = title or (terms[0] if terms else "")
+    return display, terms
+
+
+def _fetch_pan_library_titles(app: Any, *, timeout_sec: float = 3.0) -> tuple[bool, list[dict[str, Any]]]:
+    """可选只读查询外部网盘工作台公开资料库条目（含 title/aliases/subItems），执行 SSRF 校验；不可达时静默降级。"""
     cm = getattr(app, "config", None)
     if cm is None or not hasattr(cm, "get"):
         return False, []
@@ -243,8 +300,14 @@ def _fetch_pan_library_titles(app: Any, *, timeout_sec: float = 3.0) -> tuple[bo
     if not isinstance(block, dict):
         return False, []
     enabled = bool(block.get("enabled", False))
-    base_url = str(block.get("base_url") or "").strip().rstrip("/")
-    if not enabled or not base_url:
+    raw_base_url = str(block.get("base_url") or "").strip().rstrip("/")
+    if not enabled or not raw_base_url:
+        return False, []
+
+    try:
+        base_url = validate_connector_base_url(raw_base_url)
+        _assert_connector_dns_safe(base_url)
+    except ConnectorError:
         return False, []
 
     headers: dict[str, str] = {"Accept": "application/json"}
@@ -262,7 +325,11 @@ def _fetch_pan_library_titles(app: Any, *, timeout_sec: float = 3.0) -> tuple[bo
             pass
 
     try:
-        with httpx.Client(timeout=timeout_sec, trust_env=not _is_loopback_url(base_url)) as client:
+        with httpx.Client(
+            timeout=timeout_sec,
+            trust_env=not _is_loopback_url(base_url),
+            follow_redirects=False,
+        ) as client:
             resp = client.get(f"{base_url}/api/library", params={"limit": 200}, headers=headers)
             if resp.status_code != 200:
                 return False, []
@@ -274,31 +341,51 @@ def _fetch_pan_library_titles(app: Any, *, timeout_sec: float = 3.0) -> tuple[bo
     if not isinstance(rows, list):
         return False, []
 
-    titles: list[str] = []
+    entries: list[dict[str, Any]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
-        t = str(row.get("title") or "").strip()
-        if t:
-            titles.append(t)
-    return True, titles
+        display, terms = _extract_library_terms(row)
+        if display and terms:
+            entries.append({
+                "title": display,
+                "aliases": row.get("aliases") or [],
+                "subItems": row.get("subItems") if row.get("subItems") is not None else (row.get("sub_items") or []),
+            })
+    return True, entries
 
 
-def _match_stock_status(topic: str, pan_checked: bool, library_titles: list[str]) -> tuple[str, list[str]]:
+def _match_stock_status(
+    topic: str,
+    pan_checked: bool,
+    library_titles: list[str | dict[str, Any]],
+) -> tuple[str, list[str]]:
     if not pan_checked:
         return "unknown", []
     key = normalize_topic_key(topic)
     if not key:
         return "missing", []
     matched: list[str] = []
-    for title in library_titles:
-        nt = normalize_topic_key(title)
-        if not nt:
+    seen_labels: set[str] = set()
+    for entry in library_titles:
+        display, terms = _extract_library_terms(entry)
+        if not display or not terms:
             continue
-        if key in nt or (len(nt) >= 4 and nt in key):
-            matched.append(title)
-            if len(matched) >= 3:
+        hit_term: str | None = None
+        for term in terms:
+            nt = normalize_topic_key(term)
+            if not nt:
+                continue
+            if key in nt or (len(nt) >= 4 and nt in key):
+                hit_term = term
                 break
+        if hit_term is not None:
+            label = display if normalize_topic_key(hit_term) == normalize_topic_key(display) else f"{display}（{hit_term}）"
+            if label not in seen_labels:
+                seen_labels.add(label)
+                matched.append(label)
+                if len(matched) >= 3:
+                    break
     return ("in_stock", matched) if matched else ("missing", [])
 
 
@@ -310,7 +397,7 @@ def query_demand_radar(
     platform: str = "qq",
     group_keys: list[str] | None = None,
     check_stock: bool = True,
-    pan_library_titles: list[str] | None = None,
+    pan_library_titles: list[str | dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """查询公开白名单群的「求资源 Top N 缺货热词榜」。
 
@@ -344,18 +431,26 @@ def query_demand_radar(
         where.append(f"m.group_key IN ({ph})")
         params.extend(clean_gkeys)
 
+    # 先倒序取最新 MAX_SCAN_ROWS（+1 用于精确判定是否发生截断），再按时间正序还原，防止大群截断丢掉最新消息
+    scan_limit = max(1, int(MAX_SCAN_ROWS))
     sql = f"""
-        SELECT m.id, m.group_key, m.platform, m.native_id, m.sender_id, m.sender_name,
-               m.sent_at, m.ts, m.text, m.reply_to, m.quote_text,
-               g.name AS group_name, g.alias AS group_alias, g.tags AS group_tags
-        FROM messages m
-        JOIN groups g ON g.key = m.group_key
-        WHERE {' AND '.join(where)}
-        ORDER BY m.ts ASC, m.id ASC
-        LIMIT 20000
+        SELECT * FROM (
+            SELECT m.id, m.group_key, m.platform, m.native_id, m.sender_id, m.sender_name,
+                   m.sent_at, m.ts, m.text, m.reply_to, m.quote_text,
+                   g.name AS group_name, g.alias AS group_alias, g.tags AS group_tags
+            FROM messages m
+            JOIN groups g ON g.key = m.group_key
+            WHERE {' AND '.join(where)}
+            ORDER BY m.ts DESC, m.id DESC
+            LIMIT ?
+        ) sub
+        ORDER BY ts ASC, id ASC
     """
 
-    rows = app.db.query(sql, params)
+    rows = app.db.query(sql, [*params, scan_limit + 1])
+    truncated = len(rows) > scan_limit
+    if truncated:
+        rows = rows[-scan_limit:]
 
     # 建立 (group_key, native_id) -> 需求词条索引（覆盖前 24h 历史父消息）
     parent_topics: dict[tuple[str, str], list[str]] = {}
@@ -388,9 +483,12 @@ def query_demand_radar(
             for topic in direct_topics:
                 tkey = normalize_topic_key(topic)
                 b = buckets.setdefault(tkey, _TopicBucket(key=tkey))
-                b.direct_mentions += 1
-                b.touch(topic, ts, glabel, requester_id)
-                if len(b.samples) < 3 and safe_snippet:
+                is_new_direct = requester_id not in b.direct_requesters
+                if is_new_direct:
+                    b.direct_requesters.add(requester_id)
+                    b.direct_mentions = len(b.direct_requesters)
+                b.touch(topic, ts, glabel, requester_id, count_hit=is_new_direct)
+                if is_new_direct and len(b.samples) < 3 and safe_snippet:
                     b.samples.append({
                         "group": glabel,
                         "sent_at": str(r.get("sent_at") or ""),
@@ -399,7 +497,7 @@ def query_demand_radar(
                     })
             continue
 
-        # 阶段 2：识别「+1 / 同求 / 蹲一个」引用跟帖，把热度精准叠加回父需求
+        # 阶段 2：识别「+1 / 同求 / 蹲一个」引用跟帖，把热度按 (topic_key, requester_id) 去重叠加回父需求
         if is_demand_echo(raw_text):
             ref_id = str(r.get("reply_to") or "").strip() or (extract_cq_reply_id(raw_text) or "")
             boosted_topics: list[str] = []
@@ -409,19 +507,26 @@ def query_demand_radar(
                 boosted_topics = extract_demand_topics(str(r.get("quote_text") or ""))
 
             if boosted_topics:
-                reply_boost_msgs += 1
+                any_new_boost = False
                 for topic in boosted_topics:
                     tkey = normalize_topic_key(topic)
                     b = buckets.setdefault(tkey, _TopicBucket(key=tkey))
-                    b.reply_boosts += 1
-                    b.touch(topic, ts, glabel, requester_id)
+                    is_new_reply = requester_id not in b.reply_requesters
+                    if is_new_reply:
+                        b.reply_requesters.add(requester_id)
+                        b.reply_boosts = len(b.reply_requesters)
+                        any_new_boost = True
+                    b.touch(topic, ts, glabel, requester_id, count_hit=is_new_reply)
+                if any_new_boost:
+                    reply_boost_msgs += 1
 
     # 阶段 3：可选只读比对外部网盘工作台公开资料库，标注是否缺货
     if pan_library_titles is not None:
         pan_checked = True
-        lib_titles = list(pan_library_titles)
+        lib_titles: list[str | dict[str, Any]] = list(pan_library_titles)
     elif check_stock:
-        pan_checked, lib_titles = _fetch_pan_library_titles(app)
+        pan_checked, fetched = _fetch_pan_library_titles(app)
+        lib_titles = list(fetched)
     else:
         pan_checked, lib_titles = False, []
 
@@ -460,6 +565,7 @@ def query_demand_radar(
         "hours": win_hours,
         "platform": plat,
         "generated_at": iso(app.now(), app.tz),
+        "truncated": truncated,
         "total_messages_scanned": scanned_in_window,
         "total_request_messages": request_msgs_in_window,
         "total_reply_boosts": reply_boost_msgs,
@@ -471,14 +577,15 @@ def query_demand_radar(
 
 
 def format_demand_radar_text(result: dict[str, Any]) -> str:
-    """将缺货热词榜渲染为人类可读的精简中文简报（供 CLI 与每日 10:00 打卡使用）。"""
+    """将缺货热词榜渲染为人类可读的精简中文简报（供 CLI 与定时简报使用）。"""
     items = result.get("items") or []
     hours = result.get("hours", 24)
     plat = result.get("platform", "qq")
     plat_label = "QQ 公开白名单群" if plat == "qq" else ("全部公开白名单群" if plat == "all" else f"{plat} 公开白名单群")
+    trunc_note = "（已按最新扫描上限截断）" if result.get("truncated") else ""
     lines = [
         f"【求资源缺货热词榜 · 近 {hours} 小时 · {plat_label}】",
-        f"扫描消息 {result.get('total_messages_scanned', 0)} 条 | 显式求资源 {result.get('total_request_messages', 0)} 条 | 引用 +1/同求加权 {result.get('total_reply_boosts', 0)} 次",
+        f"扫描消息 {result.get('total_messages_scanned', 0)} 条 | 显式求资源 {result.get('total_request_messages', 0)} 条 | 引用 +1/同求加权 {result.get('total_reply_boosts', 0)} 次{trunc_note}",
     ]
     if not items:
         lines.append("当前时间窗内暂未命中有效求资源记录（如尚未启用 QQ 群只读采集，请先在「情报源 → QQ」接入并勾选白名单群）。")

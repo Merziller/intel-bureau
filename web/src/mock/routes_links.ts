@@ -2364,6 +2364,185 @@ export const ROUTES_LINKS: Route[] = [
     })
   }],
 
+  ['GET', /^\/v2\/demand-radar$/, ({ q }) => {
+    const conf = (q.get('confidential') ?? '').trim().toLowerCase()
+    if (conf && !['0', 'false', 'no'].includes(conf)) {
+      return err(403, 'confidential_forbidden', '公开求资源榜单接口严禁访问涉密 NDA 数据')
+    }
+    const hours = Math.max(1, Math.min(Number(q.get('hours') ?? 24) || 24, 744))
+    const limit = Math.max(1, Math.min(Number(q.get('limit') ?? 10) || 10, 50))
+    const platform = (q.get('platform') ?? 'qq').trim().toLowerCase() || 'qq'
+    const checkStockRaw = (q.get('check_stock') ?? 'true').trim().toLowerCase()
+    const checkStock = !['0', 'false', 'no'].includes(checkStockRaw)
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    interface MockDemandSeed {
+      topic: string
+      topic_key: string
+      platform: 'qq' | 'wechat' | 'feishu'
+      ageHours: number
+      direct_mentions: number
+      reply_boosts: number
+      unique_requesters: number
+      stock_status: 'missing' | 'in_stock'
+      matched_library_titles: string[]
+      groups: { name: string; count: number }[]
+      samples: { group: string; sent_at: string; text: string; kind: string }[]
+    }
+
+    const seeds: MockDemandSeed[] = [
+      {
+        topic: 'Claude Code 多智能体 Hooks 实战模板',
+        topic_key: 'claudecode多智能体hooks实战模板',
+        platform: 'qq',
+        ageHours: 3,
+        direct_mentions: 3,
+        reply_boosts: 6,
+        unique_requesters: 8,
+        stock_status: 'in_stock',
+        matched_library_titles: ['Claude Code 多智能体工作流配置与 Hooks 范例合集（12GB）'],
+        groups: [{ name: 'Claude Code 实战营', count: 9 }],
+        samples: [{ group: 'Claude Code 实战营', sent_at: iso(NOW - 3 * HOUR), text: '大佬们求《Claude Code 多智能体 Hooks 实战模板》网盘链接', kind: 'request' }],
+      },
+      {
+        topic: 'ComfyUI 线稿上色两步法整合包',
+        topic_key: 'comfyui线稿上色两步法整合包',
+        platform: 'qq',
+        ageHours: 5,
+        direct_mentions: 3,
+        reply_boosts: 5,
+        unique_requesters: 7,
+        stock_status: 'missing',
+        matched_library_titles: [],
+        groups: [{ name: 'ComfyUI 工作流研究', count: 8 }],
+        samples: [{ group: 'ComfyUI 工作流研究', sent_at: iso(NOW - 5 * HOUR), text: '有没有《ComfyUI 线稿上色两步法整合包》的夸克或百度链接呀', kind: 'request' }],
+      },
+      {
+        topic: 'Whisper 双语字幕批量压制脚本',
+        topic_key: 'whisper双语字幕批量压制脚本',
+        platform: 'qq',
+        ageHours: 9,
+        direct_mentions: 2,
+        reply_boosts: 4,
+        unique_requesters: 5,
+        stock_status: 'missing',
+        matched_library_titles: [],
+        groups: [{ name: '短剧出海交流', count: 6 }],
+        samples: [{ group: '短剧出海交流', sent_at: iso(NOW - 9 * HOUR), text: '跪求《Whisper 双语字幕批量压制脚本》绿色工具包', kind: 'request' }],
+      },
+      {
+        topic: 'CosyVoice 本地音色参考音频包',
+        topic_key: 'cosyvoice本地音色参考音频包',
+        platform: 'qq',
+        ageHours: 14,
+        direct_mentions: 2,
+        reply_boosts: 2,
+        unique_requesters: 4,
+        stock_status: 'in_stock',
+        matched_library_titles: ['本地语音合成音色参考包与模型权重备份（16GB）'],
+        groups: [{ name: 'ComfyUI 工作流研究', count: 4 }],
+        samples: [{ group: 'ComfyUI 工作流研究', sent_at: iso(NOW - 14 * HOUR), text: '谁有《CosyVoice 本地音色参考音频包》分享一下', kind: 'request' }],
+      },
+      {
+        topic: 'FastAPI 异步任务调度工程脚手架',
+        topic_key: 'fastapi异步任务调度工程脚手架',
+        platform: 'qq',
+        ageHours: 42,
+        direct_mentions: 2,
+        reply_boosts: 3,
+        unique_requesters: 5,
+        stock_status: 'missing',
+        matched_library_titles: [],
+        groups: [{ name: 'Claude Code 实战营', count: 5 }],
+        samples: [{ group: 'Claude Code 实战营', sent_at: iso(NOW - 42 * HOUR), text: '求《FastAPI 异步任务调度工程脚手架》开源模板', kind: 'request' }],
+      },
+      {
+        topic: 'n8n 自动化选题与字幕校对流水线',
+        topic_key: 'n8n自动化选题与字幕校对流水线',
+        platform: 'feishu',
+        ageHours: 6,
+        direct_mentions: 2,
+        reply_boosts: 4,
+        unique_requesters: 6,
+        stock_status: 'in_stock',
+        matched_library_titles: ['n8n 自动化选题与字幕校对流水线 JSON 工程'],
+        groups: [{ name: '飞书 · 增长小组', count: 6 }],
+        samples: [{ group: '飞书 · 增长小组', sent_at: iso(NOW - 6 * HOUR), text: '求《n8n 自动化选题与字幕校对流水线》JSON 模板', kind: 'request' }],
+      },
+      {
+        topic: '水彩分镜光影参考图集',
+        topic_key: '水彩分镜光影参考图集',
+        platform: 'wechat',
+        ageHours: 11,
+        direct_mentions: 2,
+        reply_boosts: 3,
+        unique_requesters: 5,
+        stock_status: 'missing',
+        matched_library_titles: [],
+        groups: [{ name: '水彩手绘研习社', count: 5 }],
+        samples: [{ group: '水彩手绘研习社', sent_at: iso(NOW - 11 * HOUR), text: '有没有《水彩分镜光影参考图集》高清打包资源', kind: 'request' }],
+      },
+      {
+        topic: 'Markdown 技术专栏排版样式包',
+        topic_key: 'markdown技术专栏排版样式包',
+        platform: 'wechat',
+        ageHours: 96,
+        direct_mentions: 1,
+        reply_boosts: 3,
+        unique_requesters: 4,
+        stock_status: 'in_stock',
+        matched_library_titles: ['轻量 Markdown 排版样式包与 SVG 图标库'],
+        groups: [{ name: '小红书起号营', count: 4 }],
+        samples: [{ group: '小红书起号营', sent_at: iso(NOW - 96 * HOUR), text: '蹲一个《Markdown 技术专栏排版样式包》', kind: 'request' }],
+      },
+    ]
+
+    const filtered = seeds
+      .filter((s) => s.ageHours <= hours && (platform === 'all' || s.platform === platform))
+      .map((s) => {
+        const heatScore = s.unique_requesters * 2 + s.direct_mentions + s.reply_boosts
+        return {
+          topic: s.topic,
+          topic_key: s.topic_key,
+          heat_score: heatScore,
+          direct_mentions: s.direct_mentions,
+          reply_boosts: s.reply_boosts,
+          unique_requesters: s.unique_requesters,
+          stock_status: checkStock ? s.stock_status : ('unknown' as const),
+          matched_library_titles: checkStock ? s.matched_library_titles : [],
+          groups: s.groups,
+          samples: s.samples,
+          last_seen_ts: nowSec - s.ageHours * 3600,
+        }
+      })
+      .sort((a, b) => (
+        b.heat_score - a.heat_score
+        || b.unique_requesters - a.unique_requesters
+        || (b.stock_status === 'missing' ? 1 : 0) - (a.stock_status === 'missing' ? 1 : 0)
+        || b.last_seen_ts - a.last_seen_ts
+      ))
+
+    const topItems = filtered.slice(0, limit)
+    const totalReq = filtered.reduce((acc, it) => acc + it.direct_mentions, 0)
+    const totalBoost = filtered.reduce((acc, it) => acc + it.reply_boosts, 0)
+    const missingInTop = topItems.filter((it) => it.stock_status === 'missing').length
+
+    return ok({
+      ok: true,
+      hours,
+      platform,
+      generated_at: iso(Date.now()),
+      truncated: false,
+      total_messages_scanned: Math.max(120, Math.round((hours / 24) * (platform === 'all' ? 980 : 420))),
+      total_request_messages: totalReq,
+      total_reply_boosts: totalBoost,
+      total_topics_found: filtered.length,
+      pan_stock_checked: checkStock,
+      missing_in_top: missingInTop,
+      items: clone(topItems),
+    })
+  }],
+
   ['GET', /^\/links\/(\d+)$/, ({ m }) => {
     const id = Number(m[1])
     const item = MOCK_LINKS.find((x) => x.id === id)

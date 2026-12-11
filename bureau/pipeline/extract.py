@@ -207,7 +207,7 @@ async def run(rc: RunContext) -> StageResult:
 
     results = await asyncio.gather(*(one(i, c) for i, c in enumerate(rc.chunks)))
     # P0-2 封死小窗口（<3 块）100% 失败旁路：阶段内 LLM 0 成功、100% 失败立即 Fail-Closed，绝不放行空报推进水位线
-    fail_closed_on = bool(rc.cfg("llm.fail_closed_on_circuit_break", True))
+    fail_closed_on = bool(rc.cfg("llm.fail_closed_on_circuit_break", True)) and not rc.demo
     if not rc.llm_circuit_open and not fail_closed_exc and provider.name != "offline" and fail_closed_on:
         cb = rc.get_circuit_breaker(provider.name)
         if cb.total_attempts > 0 and cb.total_failures == cb.total_attempts:

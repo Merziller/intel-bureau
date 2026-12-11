@@ -2,6 +2,8 @@
 /** 就地内嵌的配置教程卡片：与 /guide 共用同一份 guideContent.ts 数据，支持一边对照教程一边填表单 */
 import { computed, ref } from 'vue'
 import type { GuideTopic } from '@/data/guideContent'
+import { notify } from '@/stores/toast'
+import { copyText } from '@/utils/clipboard'
 import HudPanel from '@/components/hud/HudPanel.vue'
 import Icon from '@/components/Icon.vue'
 
@@ -32,15 +34,16 @@ const callouts = computed(() => [
 ])
 
 async function copySnippet(key: string, code: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(code)
-    copiedKey.value = key
-    setTimeout(() => {
-      if (copiedKey.value === key) copiedKey.value = ''
-    }, 1800)
-  } catch {
-    /* 剪贴板不可用时静默降级 */
+  const ok = await copyText(code)
+  if (!ok) {
+    notify.warn('复制失败', { detail: '浏览器拒绝访问剪贴板，请手动选中后复制' })
+    return
   }
+  copiedKey.value = key
+  notify.ok('已复制到剪贴板')
+  setTimeout(() => {
+    if (copiedKey.value === key) copiedKey.value = ''
+  }, 1800)
 }
 </script>
 

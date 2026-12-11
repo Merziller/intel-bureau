@@ -39,6 +39,7 @@ interface DemandRadarResponse {
   hours: number
   platform: string
   generated_at: string
+  truncated?: boolean
   total_messages_scanned: number
   total_request_messages: number
   total_reply_boosts: number
@@ -79,7 +80,7 @@ async function copyTopic(topic: string, key: string): Promise<void> {
   try {
     await copyText(topic)
     copiedKey.value = key
-    notify.ok(`已复制「${topic}」，可直接去云盘工坊搜盘备货`)
+    notify.ok(`已复制「${topic}」，可直接前往外部网盘工作台检索备货`)
     setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = ''
     }, 1800)
@@ -135,15 +136,16 @@ onMounted(() => { void load() })
         <span>扫描白名单公开消息 <b class="num">{{ data.total_messages_scanned }}</b> 条</span>
         <span>显式求资源 <b class="num">{{ data.total_request_messages }}</b> 条</span>
         <span>引用 +1/同求加权 <b class="num">{{ data.total_reply_boosts }}</b> 次</span>
-        <span v-if="data.pan_stock_checked" class="ok-txt">已实时比对云盘工坊库存（缺货 <b class="num">{{ data.missing_in_top }}</b> 项）</span>
+        <span v-if="data.pan_stock_checked" class="ok-txt">已实时比对外部网盘工作台库存（缺货 <b class="num">{{ data.missing_in_top }}</b> 项）</span>
         <span v-else class="dim">开启外部网盘工作台连接器后自动标注「缺货待备 / 库内已有」</span>
+        <span v-if="data.truncated" class="dim">（消息量较大，已按最新 20,000 条截断统计）</span>
       </div>
 
       <div v-if="loading && !data" class="dr-empty">正在聚合群内求资源需求与引用跟帖热度…</div>
 
       <div v-else-if="!data || !data.items.length" class="dr-empty">
         近 {{ hoursStr }} 小时在「{{ platform === 'qq' ? 'QQ 公开白名单群' : '全部公开白名单群' }}」内暂未命中求资源记录。
-        <template v-if="platform === 'qq'">接入 QQ 只读采集（OneBot 11）并勾选白名单资料群后，每天将自动统计求资源热词并同步至早 10 点打卡；也可先切「全部公开群」查看微信/飞书群现状。</template>
+        <template v-if="platform === 'qq'">接入 QQ 只读采集（OneBot 11）并勾选白名单资料群后，将按时间窗自动统计求资源热词并支持输出定时简报；也可先切「全部公开群」查看微信/飞书群现状。</template>
       </div>
 
       <ol v-else class="dr-list">

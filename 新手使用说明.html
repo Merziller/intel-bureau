@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>禾杨情报局 · 新手使用说明</title>
+<title>禾杨情报局 · 新手使用说明（v3.0.0）</title>
 <style>
 :root{color-scheme:dark light;--bg:#050b18;--card:#0a152b;--card2:#0d1c38;--line:#1b3860;--cyan:#22e4ff;--green:#2bff9a;--amber:#ffb020;--text:#e6f2ff;--muted:#9bb7d4}
 *{box-sizing:border-box}
@@ -52,59 +52,60 @@ footer{margin-top:28px;font-size:13px;color:var(--muted);text-align:center}
 <body>
 <div class="wrap">
   <header class="hero">
-    <h1>禾杨情报局工作台 · 新手使用说明（v2.2）</h1>
-    <p class="sub">给第一次使用、不懂代码也能 5 分钟跑通的完整指南。启动工作台后，也可在左侧导航栏随时打开内置的<strong>「新手教程」</strong>（<code>/guide</code>）实时搜索与一键直达各配置页。</p>
+    <h1>禾杨情报局工作台 · 新手使用说明（v3.0.0）</h1>
+    <p class="sub">给第一次使用、不懂代码也能 5 分钟跑通的完整指南。启动工作台后，既可在左侧导航栏打开<strong>「新手教程」</strong>（<code>/guide</code>），也能在「情报源」「推送通道」表单旁直接对照<strong>内嵌随手教程</strong>一键复制命令。</p>
     <nav class="toc">
       <a href="#s1">01 · 5 分钟极速上手</a>
-      <a href="#s2">02 · 情报源接入</a>
-      <a href="#s3">03 · 调度中心</a>
+      <a href="#s2">02 · 情报源与资源金库</a>
+      <a href="#s3">03 · 调度中心与 72h 补采</a>
       <a href="#s4">04 · 推送通道</a>
-      <a href="#s5">05 · 智能体与 CLI 探测</a>
-      <a href="#s6">06 · 专题研究、OCR 与系统</a>
+      <a href="#s5">05 · 智能体严格锁模与 CLI</a>
+      <a href="#s6">06 · 研究、视频图注与备份</a>
       <a href="#s7">07 · 常见排错 FAQ</a>
     </nav>
   </header>
 
   <section id="s1">
     <h2>01 · 5 分钟极速上手总览</h2>
-    <p><strong>禾杨情报局</strong>每天按你设定的时间，只读采集<strong>你自己勾选白名单的群聊与导入资料</strong>，自动清洗脱敏、聚合话题、联网扩展研究，生成包含 12 大板块的「每日风向标」并沉淀进长期「知识库」。整个程序只运行在本机 <code>127.0.0.1:8765</code>。</p>
-    <h3>首次安装与启动（Windows / macOS）</h3>
+    <p><strong>禾杨情报局 v3.0.0</strong> 每天按你设定的时间，只读采集<strong>你自己勾选白名单的群聊与导入资料</strong>，自动清洗脱敏、经 Stage 5.5 宏观总编聚类规划器编排为「宏观风向速览 + 8–15 篇双段式专题 + 文末实战备忘录」，并沉淀进长期「知识库」与「资源金库」。整个程序只运行在本机 <code>127.0.0.1:8765</code>。</p>
+    <h3>首次安装与零黑窗启动（Windows / macOS）</h3>
     <ol>
       <li><strong>准备环境</strong>：Windows 10/11（macOS 见 <code>docs/MACOS.md</code>）、Python 3.12（安装时务必勾选 <em>Add python.exe to PATH</em>）、约 1.5 GB 空闲空间。</li>
       <li><strong>一键安装并启动</strong>：双击根目录 <code>一键安装并启动.bat</code>（macOS 用 <code>.command</code>），自动建虚拟环境、装依赖、写入演示数据并弹出「作战大屏」。</li>
-      <li><strong>日常打开</strong>：以后双击 <code>启动情报局.bat</code> 即可无黑框后台启动；关掉所有大屏页面约 20 秒后自动退出，或双击 <code>停止情报局.bat</code> 立刻停止。</li>
+      <li><strong>日常零黑窗打开</strong>：以后双击 <code>启动情报局.bat</code>，由 <code>pythonw.exe</code> 直接运行 <code>scripts/launch-gui.py</code>（真零控制台黑窗，服务已在线时 <code>&lt;30ms</code> 秒开大屏）；关掉所有大屏页面约 20 秒后自动退出，或双击 <code>停止情报局.bat</code> 立刻停止。</li>
     </ol>
     <h3>5 分钟跑通第一份真实日报</h3>
     <ol>
-      <li>先在大屏体验演示模式，点右上角<strong>「立即出报」</strong>看 8 个智能体编队跑通 12 个阶段，再到「情报档案」和「知识库」查看效果。</li>
+      <li>先在大屏体验演示模式，点右上角<strong>「立即出报」</strong>看 8 位智能体编队跑通 12 个阶段，再到「情报档案」「知识库」「资源金库（<code>/resources</code>）」体验 10 大页面。</li>
       <li>接真实群前，到<strong>「系统 → 演示数据」</strong>点击<strong>「清除演示数据」</strong>（不影响后续真实数据）。</li>
-      <li>在<strong>「情报源」</strong>接入微信 / 钉钉 DWS / 飞书 / QQ / 企微归档，或直接拖入聊天记录文件，勾选<strong>白名单</strong>。</li>
-      <li>在<strong>「智能体」</strong>配好模型（支持 OpenAI 兼容拉取模型列表、或自动探测 Cherry Studio 里的 Codex / AGY / Claude CLI）并打开<strong>「云端同意」</strong>。</li>
-      <li>在<strong>「调度中心」</strong>点<strong>「立即运行」</strong>（或大屏点「立即出报」），几分钟内即可看到首份真实日报。</li>
+      <li>在<strong>「情报源」</strong>对照页内随手教程接入微信 / 钉钉 DWS / 飞书 / QQ / 企微归档，或直接拖入聊天记录文件，勾选<strong>白名单</strong>。</li>
+      <li>在<strong>「智能体」</strong>显式选定一个具体模型提供方（OpenAI 兼容一键拉取模型，或标准 <code>PATH</code> 自动探测本机独立 Codex / AGY / Claude CLI）并打开<strong>「云端同意」</strong>。</li>
+      <li>在<strong>「推送通道」</strong>对照弹窗内嵌教程配好外发通道并测试通过；再在<strong>「调度中心」</strong>定好定时任务，或点大屏右上角<strong>「补采」</strong>回溯近 72 小时产出首份真实日报。</li>
     </ol>
   </section>
 
   <section id="s2">
-    <h2>02 · 情报源接入全攻略</h2>
-    <p>所有采集器均为<strong>纯只读</strong>，绝不替你发消息或改动原软件数据。微信 / 飞书的外部接入工具不在仓库中分发，需要时双击 <code>安装接入工具.bat</code> 自动从官方发布页下载并做 SHA-256 校验。</p>
+    <h2>02 · 情报源接入、资源金库与求资源缺货榜</h2>
+    <p>所有采集器均为<strong>纯只读</strong>，绝不替你发消息或改动原软件数据。外部工具不随仓库分发，需要时双击 <code>安装接入工具.bat</code> 自动从官方发布页下载并核对 SHA-256。在「情报源」页切换任意平台时，表单旁会同步展示该平台的逐字段配置教程。</p>
     <table>
       <thead><tr><th>平台 / 来源</th><th>适配器</th><th>接入方式与说明</th></tr></thead>
       <tbody>
-        <tr><td>微信</td><td><code>wechat.wda</code> / <code>wechat.weflow</code></td><td>通过 WeChatDataAnalysis（默认 <code>http://127.0.0.1:10392</code>）或 WeFlow（<code>:5031</code>）读取本机微信 PC 版聊天记录（见 <code>docs/SETUP_WECHAT.md</code>）</td></tr>
+        <tr><td>微信</td><td><code>wechat.wda</code> / <code>wechat.weflow</code></td><td>通过 WeChatDataAnalysis（默认 <code>http://127.0.0.1:10392</code>，支持实时内核到期纯 Python 自动解密快照兜底）或 WeFlow（<code>:5031</code>）读取本机微信 PC 版聊天记录（见 <code>docs/SETUP_WECHAT.md</code>）</td></tr>
         <tr><td>钉钉</td><td><code>dingtalk.dws_cli</code></td><td>通过钉钉官方 <code>dws</code> CLI 纯只读获取群列表与消息；支持自定义 <code>cli_path</code> 与多组织 <code>profile</code></td></tr>
-        <tr><td>飞书</td><td><code>feishu.lark_cli</code></td><td>通过飞书官方 <code>lark-cli</code> 浏览器一次扫码授权（见 <code>docs/SETUP_FEISHU.md</code>），过期可运行 <code>飞书重新授权.bat</code></td></tr>
-        <tr><td>QQ</td><td><code>qq.onebot</code></td><td>对接任意 OneBot 11 服务端（默认 <code>:3010</code>），<strong>强烈建议使用小号</strong>避免主号风控（见 <code>docs/SETUP_QQ.md</code>）</td></tr>
-        <tr><td>企业微信</td><td><code>wecom.archive_import</code></td><td>读取合规会话存档导出的本地 JSON 归档目录（填写 <code>archive_dir</code>），零逆向风险</td></tr>
-        <tr><td>文件 / RSS 导出导入</td><td><code>*.file_import</code></td><td>最简上手：直接将导出的聊天记录、RSS 摘录或汇总文本（JSON / CSV / TXT）拖入「情报源」右侧导入框，或放入 <code>data/inbox/&lt;平台&gt;/</code></td></tr>
+        <tr><td>飞书</td><td><code>feishu.lark_cli</code></td><td>通过飞书官方 <code>lark-cli</code> 浏览器一次扫码授权（见 <code>docs/SETUP_FEISHU.md</code>），过期可双击 <code>飞书重新授权.bat</code></td></tr>
+        <tr><td>QQ</td><td><code>qq.onebot</code></td><td>对接任意 OneBot 11 HTTP 服务端（默认 <code>:3010</code>），<strong>强烈建议使用小号</strong>避免主号风控（见 <code>docs/SETUP_QQ.md</code>）</td></tr>
+        <tr><td>企业微信</td><td><code>wecom.archive_import</code></td><td>零逆向只读合规会话存档导出的本地 JSON/JSONL 归档目录（填写 <code>archive_dir</code>）</td></tr>
+        <tr><td>文件 / 文本导入</td><td><code>*.file_import</code></td><td>最简上手：直接将导出的聊天记录或文本（JSON / JSONL / CSV / TXT / ZIP）拖入「情报源」右侧导入框，或放入 <code>data/inbox/&lt;平台&gt;/</code></td></tr>
       </tbody>
     </table>
-    <h3>GitHub / X / 公众号 / 网页 / 网盘自动监测增强</h3>
+    <h3>资源金库（<code>/resources</code>）、外部网盘工作台连接器与「求资源 Top 10 缺货热词榜」</h3>
     <ul>
-      <li>群消息与导入文本里出现的 <strong>GitHub、X/Twitter、公众号、视频、飞书/腾讯文档、百度/夸克/迅雷/阿里网盘</strong> 链接会自动分类提取，连同上下文提取码一起汇总进「资源库」，并对元数据缓存 24 小时。</li>
+      <li><strong>14 网盘 &amp; GitHub 三色协议灯</strong>：群消息与文章正文中出现的 14 类网盘（自动关联上下文提取码）、GitHub 仓库（自动识别 MIT/Apache/GPL/NC 标绿/黄/红协议灯）、X/Twitter、公众号与视频链接统一汇聚至「资源金库」，支持按需开启可选的<strong>外部网盘工作台连接器</strong>（默认关闭，经 SSRF 与端口护栏校验）。</li>
+      <li><strong>公开群「求资源 Top 10 缺货热词榜」</strong>：旁路扫描公开白名单群最新 20,000 条消息（倒序取最新防大群截断），自动聚合显式求词并将引用回复 <code>+1 / 同求 / 蹲</code> 按发帖人去重加权防刷屏；开启外部网盘工作台连接器后自动比对 <code>title</code> / <code>aliases</code> / <code>subItems</code> 标注「缺货待备 / 库内已有」。支持在 <code>/resources</code> 面板查看，也可通过 <code>GET /api/v2/demand-radar</code> 或命令行 <code>python -m bureau demand-radar</code> 输出定时简报。</li>
     </ul>
     <div class="note ok">
       <strong>白名单、涉密 NDA 四闸隔离与清洗脱敏：</strong>
-      仅打开「白名单」开关的群会被采集入库；签约/机密群可打开<strong>「涉密 NDA」</strong>开关，其消息、热词、FTS5 检索、SSE 推送流、Word 导出与公开网盘进货流均物理级隔离、公开渠道 0 泄漏，并单独生成带红锁水印的涉密内参。在「系统 → 隐私」可配置手机号、邮箱、身份证、银行卡、微信号自动打码脱敏。
+      仅打开「白名单」开关的群会被采集入库；签约/机密群可打开<strong>「涉密 NDA」</strong>开关，其消息、热词、FTS5 检索、SSE 推送流、Word 导出、求资源热词榜与外部连接器均物理级隔离、公开渠道 0 泄漏，并单独生成带红锁水印的涉密内参。在「系统 → 隐私」可配置手机号、邮箱、身份证、银行卡、微信号自动打码脱敏。
     </div>
     <div class="note warn">
       <strong>安全提醒：</strong>WeChatDataAnalysis 的本地接口 <code>127.0.0.1:10392</code> 无密码且允许跨域，运行期间请勿访问不可信网页，用完及时关闭。
@@ -112,10 +113,10 @@ footer{margin-top:28px;font-size:13px;color:var(--muted);text-align:center}
   </section>
 
   <section id="s3">
-    <h2>03 · 调度中心配置指南</h2>
+    <h2>03 · 调度中心与 72 小时手动补采指南</h2>
     <ul>
       <li><strong>定时频率（Cron）</strong>：默认内置每天 <code>08:00</code> 晨报（<code>0 8 * * *</code>，东八区 <code>Asia/Shanghai</code>），支持快捷预设与自定义 5 位 Cron（注意「日」与「周」不能同时限定）。</li>
-      <li><strong>采集时间窗</strong>：推荐「自上次运行（<code>since_last</code>，最多回溯 72 小时）」，不重不漏；制作周报或修改规则后重跑可选「固定小时（<code>fixed_hours</code>，1~168 小时）」。</li>
+      <li><strong>高水位线与 72 小时手动补采</strong>：定时任务按高水位线增量续拉；若需补采漏拉时段或新加白名单群，点大屏右上角「补采」或在调度中心点「手动补采 / 指定窗口」，可强制跳过游标回溯 <code>1~744</code> 小时（默认 72h），并按消息原生 ID 自动去重。</li>
       <li><strong>手工触发与仅预览</strong>：点「立即运行」随时手工执行；勾选「仅预览（<code>dry_run</code>）」可跑通全流程并生成本地预览报告但不发推送。</li>
       <li><strong>关机补跑与断点排错</strong>：关机错过的任务在 36 小时内开机启动工作台时自动补跑；在下方「运行历史」点击任意一行打开详情抽屉，可查看 12 阶段耗时、Token、费用与日志。</li>
       <li><strong>开机常驻后台</strong>：在目录内 PowerShell 执行 <code>powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1</code> 即可开机静默常驻（关掉浏览器仍准点出报）；取消执行 <code>uninstall-autostart.ps1</code>。</li>
@@ -123,8 +124,8 @@ footer{margin-top:28px;font-size:13px;color:var(--muted);text-align:center}
   </section>
 
   <section id="s4">
-    <h2>04 · 推送通道配置指南</h2>
-    <p>支持多通道同时投递，单通道失败不影响其余通道；内置超长自动分段、网络重试、幂等防重复发送与失败段落补发（详细说明见 <code>docs/SETUP_PUSH.md</code>）。</p>
+    <h2>04 · 推送通道配置指南（含弹窗内嵌教程）</h2>
+    <p>支持多通道同时投递，单通道失败不影响其余通道；内置超长自动分段、网络重试、幂等防重复发送与失败段落补发（详细说明见 <code>docs/SETUP_PUSH.md</code>）。新建或编辑任意通道时，弹窗右侧直接展示该通道的逐字段填法与密钥/ID 查找指引。</p>
     <table>
       <thead><tr><th>通道类型</th><th>配置要点与特色</th></tr></thead>
       <tbody>
@@ -139,36 +140,37 @@ footer{margin-top:28px;font-size:13px;color:var(--muted);text-align:center}
   </section>
 
   <section id="s5">
-    <h2>05 · 智能体配置指南（含模型拉取与 CLI 自动探测）</h2>
-    <h3>1. 自动选择（<code>auto</code>）与离线纯规则（<code>offline</code>）</h3>
-    <p>默认 <code>auto</code> 按「已配置且可达的 OpenAI 兼容接口（含本机 Magpie / Ollama） → Anthropic API → 本机 CLI（Claude / Codex / AGY） → 离线纯规则」顺序自动择优。不配 AI 时使用 <code>offline</code> 纯规则摘录原文、零费用。</p>
+    <h2>05 · 智能体配置指南（严格锁模 · 零静默切换）</h2>
+    <h3>1. 严格按所选模型执行（彻底移除旧版 <code>auto</code>）</h3>
+    <p>v3.0.0 全面升级为<strong>所选即所用</strong>的严格锁模机制，彻底废除旧版 <code>llm.provider: auto</code> 跨提供方自动切换（后端接口已返回 <code>400 legacy_auto_removed</code>），绝不静默偷切模型。开箱默认使用 <code>offline</code>（离线纯规则，零费用不上云）；若旧配置残留 <code>auto</code>，启动后将安全退回 <code>offline</code> 并弹出黄色升级提示，在「智能体」页点选任一具体提供方保存即可。</p>
     <h3>2. OpenAI 兼容接口 + 一键拉取模型列表</h3>
     <ul>
-      <li>内置置顶<strong>本机 Magpie 号池</strong>（<code>http://127.0.0.1:3425/v1</code>）与<strong>禾杨算力</strong>（<code>https://api.heyangai.com/v1</code>），同时兼容 DeepSeek、通义千问、Kimi、智谱 GLM、硅基流动、OpenRouter、本地 Ollama 与任意自定义中转站。</li>
+      <li>内置<strong>本机 Magpie 号池</strong>（<code>http://127.0.0.1:3425/v1</code>）与<strong>禾杨算力</strong>（<code>https://api.heyangai.com/v1</code>），同时兼容 DeepSeek、通义千问、Kimi、智谱 GLM、硅基流动、OpenRouter、本地 Ollama 与任意自定义中转站。</li>
       <li><strong>实时拉取模型列表</strong>：填好接口地址与 API Key（本机 Magpie/Ollama 可留空；留空复用已保存密钥）后，点击<strong>「拉取模型列表」</strong>，后端自动请求 <code>&lt;base_url&gt;/models</code>（10 秒超时，回环地址自动绕过系统代理），支持关键词搜索筛选、下拉选择与快捷点选；若中转站关闭了 <code>/models</code>，仍可在「模型」输入框直接手动编辑。</li>
       <li>使用 DeepSeek 官方预设时，保持「思考模式」为<strong>关闭（推荐）</strong>，避免思考内容占用输出上限导致 JSON 截断。</li>
     </ul>
-    <h3>3. 本机 CLI 三通道与 Cherry Studio 自动探测</h3>
+    <h3>3. 本机独立 CLI 三通道（标准 PATH 探测 + Fail-Closed 熔断）</h3>
     <ul>
-      <li>支持 <strong>Codex CLI</strong>（只读沙盒模式）、<strong>Antigravity CLI（<code>agy</code>，强制独立隔离沙盒，绝不触碰或污染全局 <code>~/.gemini/</code>）</strong>、<strong>Claude Code CLI</strong>。</li>
-      <li><strong>通用自动探测</strong>：无需手动翻找目录！选中任一 CLI 提供方后，点击<strong>「自动探测」</strong>即可自动扫描系统 <code>PATH</code>、Cherry Studio 工具链（<code>%APPDATA%\CherryStudio\Toolchain\mise\installs\</code> 最高版本真实 exe 及 <code>shims</code>）、<code>npm</code> 全局目录与用户目录，支持<strong>一键填入</strong>；即使保持默认命令名 <code>codex</code> / <code>agy</code>，后端也会自动回落使用探测出的最佳真实路径。</li>
+      <li>支持 <strong>Codex CLI (<code>codex_cli</code>)</strong>（只读沙盒，默认 <strong>600s</strong> 超时）、<strong>Antigravity CLI (<code>agy_cli</code>)</strong>（强制独立隔离沙盒，绝不触碰或污染全局 <code>~/.gemini/</code>）、<strong>Claude Code CLI (<code>claude_code</code>)</strong>。</li>
+      <li><strong>通用标准 PATH 免重启探测</strong>：将独立安装的 <code>codex</code> / <code>agy</code> / <code>claude</code> 目录加入系统或用户 <code>PATH</code> 即可（Windows 自动实时读取注册表最新 <code>PATH</code> 并把 <code>.cmd/.ps1</code> 解析为原生 <code>.exe</code>）；在表单中点击<strong>「自动探测」</strong>可扫描系统 <code>PATH</code>、全局 <code>npm</code> 与常见安装目录并一键填入，也支持直接手填绝对路径。</li>
+      <li><strong>Fail-Closed 熔断</strong>：当真实模型或本机 CLI 连续失败/超时达到阈值或整阶段 100% 失败时，流水线立刻熔断中止并告警，绝不放行空报或推进高水位线。</li>
     </ul>
-    <h3>4. 云端同意与成本护栏</h3>
+    <h3>4. 风向标式 8–15 专题编排、云端同意与分阶段预算护栏</h3>
     <ul>
       <li><strong>云端同意（Cloud Consent）</strong>：涉及云端模型（包括本机 Claude / Codex / AGY CLI 发往云端）与联网研究时必须手动打开此开关，否则自动退回离线规则。</li>
-      <li><strong>四道护栏</strong>：可配单次费用上限（元，默认 5 元，0 表示不限）、并发数（默认 3）、每次最多块数（默认 40）、单轮 Token 护栏（默认 500,000）与单轮最长耗时（默认 1800 秒）。</li>
+      <li><strong>分阶段预算隔离</strong>：Stage 5.5 宏观总编聚类规划器将大量群聊压缩为「宏观风向速览 + 8–15 篇双段式深度专题 + 文末实战排障与技巧备忘录」；预算按 <code>extract 55% / planner 10% / compose 35%</code> 隔离，并配套单次费用上限、Token 护栏与最长耗时保护。</li>
     </ul>
   </section>
 
   <section id="s6">
-    <h2>06 · 专题研究、图片 OCR 与系统维护</h2>
+    <h2>06 · 专题研究、视频/图注全链路与系统维护</h2>
     <h3>专题联网研究（默认跟随主模型，不绑死 DeepSeek）</h3>
     <ul>
-      <li>默认模式为<strong>「跟随上方主模型（<code>follow_llm</code>）」</strong>：自动跟随你在上方选好的 Magpie / 禾杨算力 / OpenAI 兼容 / Claude / Codex / AGY 驱动检索词生成、网页要点提炼与 GitHub 中文简介，<strong>完全不需要额外填 DeepSeek API Key</strong>。仅当你主动把搜索模式切为 DeepSeek 官方 Search API 时，再展开「高级覆盖」填写独立密钥。</li>
+      <li>默认模式为<strong>「跟随上方主模型（<code>follow_llm</code>）」</strong>：自动跟随你在上方选好的模型或本机 CLI 驱动检索词生成、网页要点提炼与 GitHub 中文简介，也可按需单独覆盖指定模型或 CLI，<strong>完全不需要额外填 DeepSeek API Key</strong>。</li>
     </ul>
     <h3>GitHub 链接补全 &amp; 如何获取 GitHub Token</h3>
     <ul>
-      <li>GitHub 链接补全直连 GitHub 公开 API（<code>api.github.com</code>），完全不依赖 DeepSeek；匿名每小时限 60 次，填入可选的 <strong>GitHub Token</strong> 后提升至 <strong>5000 次/小时</strong>。</li>
+      <li>GitHub 链接补全直连 GitHub 公开 API（<code>api.github.com</code>），匿名每小时限 60 次，填入可选的 <strong>GitHub Token</strong> 后提升至 <strong>5000 次/小时</strong>。</li>
       <li><strong>创建步骤（无需勾选任何高危写权限）</strong>：
         <ol>
           <li><strong>方式 A（推荐 · Fine-grained Token）</strong>：打开 <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">github.com/settings/personal-access-tokens/new</a> → 名称填 <code>intel-bureau</code> → Repository access 保持 <strong>Public Repositories (read-only)</strong> → Permissions 全部保持默认不勾任何写权限 → 生成并复制 <code>github_pat_...</code>。</li>
@@ -177,23 +179,23 @@ footer{margin-top:28px;font-size:13px;color:var(--muted);text-align:center}
         </ol>
       </li>
     </ul>
-    <h3>图片 OCR、文档提取与数据备份</h3>
+    <h3>视频 / 图片图注全链路与数据备份</h3>
     <ul>
-      <li>群图片默认用 <strong>Windows 本机离线 OCR</strong>（零费用、不发图上云），也可切为视觉模型 OCR；群内 PDF / Word / Excel / PPT / Markdown / CSV / HTML 文档会自动提取正文要点。</li>
-      <li>核心运行数据全部位于 <code>data/</code>（数据库与归档报告），配置位于 <code>config/settings.yaml</code> 与 <code>config/secrets.yaml</code>。升级与备份时请妥善保护这三处，<strong>绝不要提交或分享 <code>secrets.yaml</code> 与 <code>data/</code></strong>。</li>
+      <li>群图片默认用 <strong>Windows 本机离线 OCR</strong>（零费用、不发图上云），也可切为视觉模型生成图注，并自动通过 dHash 感知哈希去重跨群重复压缩图；群视频抽帧与 PDF / Word / Excel / PPT / Markdown / CSV / HTML 文档要点均直达报告与知识库。</li>
+      <li>核心运行数据全部位于 <code>data/</code>（数据库与归档报告），配置位于 <code>config/settings.yaml</code>、<code>config/tracks.yaml</code>（可选）与 <code>config/secrets.yaml</code>。升级与备份时请妥善保护这几处，<strong>绝不要提交或分享 <code>secrets.yaml</code> 与 <code>data/</code></strong>。</li>
     </ul>
   </section>
 
   <section id="s7">
     <h2>07 · 常见报错一键排错 FAQ</h2>
     <div class="faq-grid">
-      <div class="faq"><b>1. Codex / AGY 报「没有找到 codex / agy 命令」？</b>前往「智能体」选对应 CLI → 点击「自动探测」一键填入 Cherry Studio 扫描出的真实路径并保存；即使保留默认名，新版后端也会自动回落探测路径。</div>
-      <div class="faq"><b>2. OpenAI 兼容接口点「拉取模型列表」报 404 / 401 / 超时？</b>401 检查 API Key；连接失败检查本机 Magpie(:3425)/Ollama 是否启动；若中转站关闭了 <code>/models</code>（404），直接在「模型」栏手打模型名即可。</div>
-      <div class="faq"><b>3. 配了 AI 模型但报告仍是「离线规则摘录」？</b>请检查「智能体」页右侧的<strong>「云端同意」</strong>开关是否已开启；未开启时强制保护隐私退回离线规则。</div>
-      <div class="faq"><b>4. GitHub 补全出现 403 / 429 限流？</b>匿名每小时限 60 次。按第 06 节申请无写权限 GitHub Token 填入保存，立刻升至 5000 次/小时；限流时系统也会自动降级抓页面 og 标签。</div>
-      <div class="faq"><b>5. 定时任务到点没自动运行？</b>关闭浏览器约 20 秒后普通模式会停服。请保持页面开启，或执行 <code>scripts\install-autostart.ps1</code> 启用开机静默常驻。</div>
-      <div class="faq"><b>6. 端口 8765 被占用 / 浏览器提示未构建前端？</b>若服务已在跑直接访问 <code>http://127.0.0.1:8765</code>，或双击 <code>停止情报局.bat</code> 重启；未构建前端则在 <code>web</code> 目录执行 <code>npm ci</code> 与 <code>npm run build</code>。</div>
-      <div class="faq"><b>7. 涉密 NDA 群在大屏或公开导出里搜不到？</b>这是涉密四闸物理隔离的正常保护效果，公开接口严禁混入涉密群（传 <code>confidential=1</code> 会返 403），涉密内容会单独生成带红锁水印的内参。</div>
+      <div class="faq"><b>1. Codex / AGY / Claude 报「没有找到命令」？</b>确认独立 CLI 已加入系统或用户 <code>PATH</code> → 前往「智能体」选对应 CLI → 点击「自动探测」一键填入扫描出的真实路径（或手填绝对路径）并保存。</div>
+      <div class="faq"><b>2. 保存模型配置提示 <code>legacy_auto_removed</code>？</b>v3.0.0 已彻底废除旧版 <code>auto</code> 跨通道静默切换；请在「智能体」页点选任一具体提供方（如 <code>openai_compat</code> / <code>codex_cli</code> / <code>offline</code>）并保存。</div>
+      <div class="faq"><b>3. OpenAI 兼容接口点「拉取模型列表」报 404 / 401 / 超时？</b>401 检查 API Key；连接失败检查本机 Magpie(:3425)/Ollama 是否启动；若中转站关闭了 <code>/models</code>（404），直接在「模型」栏手打模型名即可。</div>
+      <div class="faq"><b>4. 配了 AI 模型但报告仍是「离线规则摘录」？</b>请检查「智能体」页右侧的<strong>「云端同意」</strong>开关是否已开启；未开启时强制保护隐私退回离线规则。</div>
+      <div class="faq"><b>5. 流水线提示 Fail-Closed 熔断中止？</b>表示所选模型或 CLI 连续失败/超时；系统已自动冻结水位线防止空报漏采，请先点「测试调用」排障恢复后再重新运行。</div>
+      <div class="faq"><b>6. 定时任务到点没自动运行？</b>关闭浏览器约 20 秒后普通模式会停服。请保持页面开启，或执行 <code>scripts\install-autostart.ps1</code> 启用开机静默常驻。</div>
+      <div class="faq"><b>7. 涉密 NDA 群在大屏、资源榜或公开导出里搜不到？</b>这是涉密四闸物理隔离的正常保护效果，公开接口严禁混入涉密群（传 <code>confidential=1</code> 会返 403），涉密内容会单独生成带红锁水印的内参。</div>
       <div class="faq"><b>8. AGY CLI 提示沙盒目录配置违规？</b>安全红线严禁指向全局 <code>~/.gemini/</code> 或用户主目录，把「独立沙盒配置目录」留空即可自动使用安全的 <code>data/tmp/agy_cli_sandbox</code>。</div>
     </div>
   </section>

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import time
+from typing import Any
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from bureau.api.app import create_app
+from bureau.core import demand_radar as demand_radar_mod
 from bureau.core.app import AppContext
 from bureau.core.demand_radar import (
+    _fetch_pan_library_titles,
     extract_demand_topics,
     format_demand_radar_text,
     is_demand_echo,
@@ -128,6 +133,7 @@ def test_demand_radar_reply_boost_dedup_nda_and_stock(app: AppContext) -> None:
         pan_library_titles=["2026 Office全家桶效率模板合集 2.4GB"],
     )
     assert res["ok"] is True
+    assert res["truncated"] is False
     assert res["pan_stock_checked"] is True
     assert res["total_reply_boosts"] == 3
     topics = [it["topic"] for it in res["items"]]
@@ -136,7 +142,7 @@ def test_demand_radar_reply_boost_dedup_nda_and_stock(app: AppContext) -> None:
     assert topics[0] == "Python全栈实战课"
     top0 = res["items"][0]
     assert top0["unique_requesters"] == 4
-    assert top0["direct_mentions"] == 2
+    assert top0["direct_mentions"] == 1  # u1 重复刷屏按 (topic_key, requester_id) 去重
     assert top0["reply_boosts"] == 3
     assert top0["stock_status"] == "missing"
 
@@ -184,4 +190,178 @@ def test_demand_radar_api_auth_and_confidential_gate(app: AppContext) -> None:
         assert r_ok.status_code == 200
         body = r_ok.json()
         assert body["ok"] is True
+        assert body["truncated"] is False
         assert body["items"][0]["topic"] == "FastAPI实战教程"
+
+
+def test_demand_radar_reverse_truncation_keeps_newest(app: AppContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    """大群消息超过扫描上限时，先倒序保留最新 N 条再正序扫描，不丢失最新需求并标记 truncated=True。"""
+    ctx = app
+    now = int(time.time())
+    _seed_group(ctx, "qq:30001", "qq", "超活跃资料大群", whitelisted=1, confidential=0)
+
+    # 写入 3 条较早的旧需求 + 5 条最新消息（含 1 条新主需求 + 1 条引用 +1 + 3 条闲聊）
+    _seed_msg(ctx, "qq:30001", "qq", "old1", "u1", "求《远古旧资源A》链接", ts=now - 5000)
+    _seed_msg(ctx, "qq:30001", "qq", "old2", "u2", "求《远古旧资源B》链接", ts=now - 4900)
+    _seed_msg(ctx, "qq:30001", "qq", "old3", "u3", "求《远古旧资源C》链接", ts=now - 4800)
+
+    _seed_msg(ctx, "qq:30001", "qq", "new1", "u4", "跪求《最新AI智能体手册》夸克网盘", ts=now - 500)
+    _seed_msg(ctx, "qq:30001", "qq", "new2", "u5", "+1", ts=now - 400, reply_to="new1")
+    _seed_msg(ctx, "qq:30001", "qq", "new3", "u6", "早上好大家", ts=now - 300)
+    _seed_msg(ctx, "qq:30001", "qq", "new4", "u7", "今天真热闹", ts=now - 200)
+    _seed_msg(ctx, "qq:30001", "qq", "new5", "u8", "收到谢谢", ts=now - 100)
+
+    monkeypatch.setattr(demand_radar_mod, "MAX_SCAN_ROWS", 5)
+    res = query_demand_radar(ctx, hours=24, limit=10, platform="qq", check_stock=False)
+    assert res["ok"] is True
+    assert res["truncated"] is True
+    assert res["total_messages_scanned"] == 5
+    topics = [it["topic"] for it in res["items"]]
+    assert "AI智能体手册" in topics
+    assert "远古旧资源A" not in topics
+    assert "远古旧资源B" not in topics
+    assert "远古旧资源C" not in topics
+    assert res["items"][0]["reply_boosts"] == 1
+    assert "截断" in format_demand_radar_text(res)
+
+    # 上限足够覆盖全部 8 条时 truncated 应为 False
+    monkeypatch.setattr(demand_radar_mod, "MAX_SCAN_ROWS", 8)
+    res_full = query_demand_radar(ctx, hours=24, limit=10, platform="qq", check_stock=False)
+    assert res_full["truncated"] is False
+    assert res_full["total_messages_scanned"] == 8
+
+
+def test_demand_radar_anti_spam_single_user_dedup(app: AppContext) -> None:
+    """同一发帖人连发多条重复求词或连刷 10 条 +1，direct_mentions 与 reply_boosts 均按 (topic_key, requester_id) 去重。"""
+    ctx = app
+    now = int(time.time())
+    _seed_group(ctx, "qq:30002", "qq", "防刷屏测试群", whitelisted=1, confidential=0)
+
+    # u1 连刷 5 条相同求词
+    for idx in range(5):
+        _seed_msg(ctx, "qq:30002", "qq", f"req_{idx}", "u1", "求《Rust并发编程指南》资源", ts=now - 900 + idx * 10)
+
+    # u2 针对主贴连刷 10 条 +1 / 同求
+    for idx in range(10):
+        echo_txt = "+1" if idx % 2 == 0 else "同求一份"
+        _seed_msg(
+            ctx,
+            "qq:30002",
+            "qq",
+            f"echo_{idx}",
+            "u2",
+            echo_txt,
+            ts=now - 500 + idx * 10,
+            reply_to="req_0",
+        )
+
+    res = query_demand_radar(ctx, hours=24, limit=10, platform="qq", check_stock=False)
+    assert res["ok"] is True
+    assert len(res["items"]) == 1
+    it = res["items"][0]
+    assert it["topic"] == "Rust并发编程指南"
+    assert it["unique_requesters"] == 2
+    assert it["direct_mentions"] == 1
+    assert it["reply_boosts"] == 1
+    assert it["heat_score"] == 2 * 2 + 1 + 1
+    assert res["total_reply_boosts"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://169.254.169.254/latest/meta-data",
+        "http://0.0.0.0:43120",
+        "http://127.0.0.1:6379",
+        "http://user:pass@127.0.0.1:43120",
+        "file:///etc/passwd",
+        "http://127.0.0.1:43120?foo=bar",
+    ],
+)
+def test_demand_radar_pan_connector_ssrf_blocked(
+    app: AppContext,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_url: str,
+) -> None:
+    """外部连接器 base_url 必须经 validate_connector_base_url SSRF 校验，非法地址直接拦截不发网络请求。"""
+    app.config.update_settings({"connectors": {"pan_workbench": {"enabled": True, "base_url": bad_url}}})
+
+    def _forbid_http(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"SSRF 校验未生效，不应发起 HTTP 请求: {bad_url}")
+
+    monkeypatch.setattr(demand_radar_mod.httpx, "Client", _forbid_http)
+    checked, entries = _fetch_pan_library_titles(app)
+    assert checked is False
+    assert entries == []
+
+
+def test_demand_radar_stock_matches_aliases_and_subitems(
+    app: AppContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """库存比对不仅匹配 title，还能命中 aliases 与 subItems（合集子项），减少误报 missing。"""
+    ctx = app
+    now = int(time.time())
+    _seed_group(ctx, "qq:30003", "qq", "资料比对群", whitelisted=1, confidential=0)
+
+    _seed_msg(ctx, "qq:30003", "qq", "s1", "u1", "求《Docker容器实战》夸克链接", ts=now - 300)
+    _seed_msg(ctx, "qq:30003", "qq", "s2", "u2", "有没有《Flux线稿工作流》资源呀", ts=now - 200)
+    _seed_msg(ctx, "qq:30003", "qq", "s3", "u3", "跪求《SQL性能调优手册》", ts=now - 150)
+    _seed_msg(ctx, "qq:30003", "qq", "s4", "u4", "谁有《Linux内核排错笔记》", ts=now - 120)
+    _seed_msg(ctx, "qq:30003", "qq", "s5", "u5", "谁有《量子计算原理导论》", ts=now - 100)
+
+    mock_payload = {
+        "ok": True,
+        "items": [
+            {
+                "title": "云原生运维大合集",
+                "aliases": ["Docker容器实战课", "K8s入门"],
+                "subItems": [
+                    {"title": "SQL性能调优手册（2026精校版）"},
+                    "Linux内核排错笔记",
+                ],
+            },
+            {
+                "title": "AI绘图节点工具箱",
+                "aliases": "扩散模型包, 节点预设",
+                "subItems": [
+                    {"name": "Flux线稿工作流 v2"},
+                ],
+            },
+        ],
+    }
+
+    ctx.config.update_settings({"connectors": {"pan_workbench": {"enabled": True, "base_url": "http://127.0.0.1:43120"}}})
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/api/library"
+        return httpx.Response(200, json=mock_payload)
+
+    real_client = httpx.Client
+
+    def _mock_client(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = httpx.MockTransport(_handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(demand_radar_mod.httpx, "Client", _mock_client)
+
+    res = query_demand_radar(ctx, hours=24, limit=10, platform="qq", check_stock=True)
+    assert res["ok"] is True
+    assert res["pan_stock_checked"] is True
+
+    by_topic = {it["topic"]: it for it in res["items"]}
+    # aliases 命中
+    assert by_topic["Docker容器实战"]["stock_status"] == "in_stock"
+    assert any("云原生运维大合集" in m for m in by_topic["Docker容器实战"]["matched_library_titles"])
+    # subItems dict.name 命中
+    assert by_topic["Flux线稿工作流"]["stock_status"] == "in_stock"
+    assert any("AI绘图节点工具箱" in m for m in by_topic["Flux线稿工作流"]["matched_library_titles"])
+    # subItems dict.title 命中
+    assert by_topic["SQL性能调优手册"]["stock_status"] == "in_stock"
+    assert any("云原生运维大合集" in m for m in by_topic["SQL性能调优手册"]["matched_library_titles"])
+    # subItems 纯字符串命中
+    assert by_topic["Linux内核排错笔记"]["stock_status"] == "in_stock"
+    assert any("云原生运维大合集" in m for m in by_topic["Linux内核排错笔记"]["matched_library_titles"])
+    # 未命中仍报 missing
+    assert by_topic["量子计算原理导论"]["stock_status"] == "missing"
+    assert res["missing_in_top"] == 1

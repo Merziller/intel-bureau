@@ -6,6 +6,40 @@ Copyright (c) 2026 绍兴市柯桥区禾杨智绘软件开发工作室 (Heyang Z
 
 ---
 
+## v3.0.0 (2026-12-11)
+
+### 架构与核心能力升级
+- **风向标式 8–15 专题漏斗编排（Stage 5.5 Editorial Planner）**
+  - 新增 `bureau/pipeline/planner.py`，在物理先按 `confidential_scope` 分轨隔离的前提下，将候选簇预压至 `≤80` 个紧凑节点，由总编聚类规划器动态收敛为「3–4 条宏观风向速览 + 8–15 篇双段式深度专题 + 文末《今日社群实战排障与技巧备忘录》」，自动剔除纯口令、水聊与会议邀请。
+- **视频与多媒体图注全链路 + 知识库无损洗净**
+  - `bureau/pipeline/compose_media.py` 新增 64-bit dHash 跨群图片去重、图片 OCR / 视觉模型图注、视频抽帧与文档解析全链路贯通报告与知识库。
+  - 新增 `bureau/core/store/kb_sanitize.py` 无损知识库洗净引擎与 `bureau groups prune-stale` 废旧群自愈命令。
+- **严格锁模（彻底移除 `llm.provider: auto`）、`codex_cli` 600s 超时与 Fail-Closed 熔断**
+  - 彻底废除旧版 `llm.provider: auto` 跨通道自动切换（保存 `auto` 返回 `400 legacy_auto_removed`，旧配置残留 `auto` 安全退回 `offline` 并给出升级提示），严格按用户指定模型执行、零静默偷切。
+  - `codex_cli` 默认超时提升至 **600s**；引入 `FailClosedAbort` 熔断器与分阶段预算隔离（`extract 55% / planner 10% / compose 35%`），同一真实模型连续失败/超时或阶段 100% 失败时立刻熔断中止并冻结高水位线，绝不放行空报推进游标；修复 `bureau/pipeline/extract.py` 演示模式 Fail-Closed 判断一致性。
+  - 本机独立 CLI 探测改为通用标准 `PATH`（含 Windows 注册表实时读取与 `.cmd/.ps1` 原生 `.exe` 解析）、全局 `npm` 及自定义绝对路径引导，支持免重启自动生效。
+- **资源金库（`/resources`）、外部网盘工作台连接器与公开群「求资源 Top 10 缺货热词榜」**
+  - 数据库升级至 DB v4 链接库，支持 14 类网盘 0 遗漏抽取与上下文提取码、GitHub 绿/黄/红三色开源协议灯、2-hop 正文深挖、实时 NDA 出口双闸及可选**外部网盘工作台四线连接器**（默认关闭，经 `validate_connector_base_url` SSRF 与高危端口锁校验）。
+  - 新增公开白名单群 **「求资源 Top 10 缺货热词榜」**（`bureau/core/demand_radar.py`、`GET /api/v2/demand-radar`、`python -m bureau demand-radar` CLI 及前端 `DemandRadarPanel.vue` + Mock 路由）：
+    - 大群扫描采用倒序取最新 20,000 条再正序还原的截断保护并输出 `truncated` 布尔标记，防止大群丢掉最新需求；
+    - `direct_mentions` 与 `reply_boosts` 严格按 `(topic_key, requester_id)` 去重计数，杜绝单人连刷 `+1` 虚抬热度；
+    - 外部库存比对复用 `validate_connector_base_url` + DNS 安全校验 + 禁重定向防 SSRF，并同时匹配 `title`、`aliases` 与 `subItems`（合集子项）减少误报缺货；
+    - 全链路保持 100% 开源中性表述与四闸涉密隔离（`confidential=0`）。
+- **情报源与推送通道内嵌随手教程 & 10 大页面完善**
+  - 新增 `web/src/components/guide/InlineGuideCard.vue`，在「情报源」配置表单与「推送通道」编辑弹窗旁直接内嵌与 `/guide` 同源的逐项教程，并统一采用封装的 `copyText` 工具实现 HTTP 局域网降级与复制提示反馈。
+  - 更新 `/guide` 速览为完整 10 大页面（补齐资源金库 `/resources` 与求资源缺货榜）及 `Codex CLI` 600s 超时说明。
+- **Win11 真零黑窗 `pythonw` 启动器 & 双态安全加固**
+  - 新增 `scripts/launch-gui.py`（由 `pythonw.exe` 直接启动，彻底零控制台黑窗，已在线 `<30ms` 秒开大屏）。
+  - 新增 SSRF/DoH 端口锁、可选远程访问 PBKDF2 口令与 HttpOnly Cookie 鉴权、以及零回环移动端交付链路。
+- **版本统一与文档同步**
+  - 统一 `bureau/__init__.py`、`web/package.json`、`web/src/api/client.ts`、`web/src/mock/routes.ts`、`web/src/stores/app.ts`、`README.md`、`CHANGELOG.md`、`新手使用说明.md` 与 `新手使用说明.html` 至 **v3.0.0**。
+
+### 测试与安全门禁
+- 补充 `tests/test_demand_radar.py` 针对大群倒序截断保护、单人刷屏去重、SSRF 拦截及 `aliases`/`subItems` 命中的完整单测，全量单元测试扩展至 **695 passed (100% PASS)**。
+- 通过 `npm run typecheck`、`npm run build` 与 `scripts/release_guard.py` 隐私及开源纯净门禁扫描（0 报错、0 敏感信息/数据库/密钥泄漏）。
+
+---
+
 ## v2.2 (2026-12-05)
 
 ### 新增与优化
