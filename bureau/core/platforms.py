@@ -49,9 +49,14 @@ def _schema_types(key: str) -> dict[str, str]:
 
 def collector_context(app: Any, platform: str, adapter_key: str) -> CollectorContext:
     suffix = adapter_suffix(adapter_key)
+    settings = dict(app.config.get(f"sources.{platform}.{suffix}", {}) or {})
+    if platform == "wechat" and suffix == "wda":
+        top_auto_stop = app.config.get("sources.wechat.auto_stop_after_collect")
+        if top_auto_stop is not None:
+            settings["auto_stop_after_collect"] = bool(top_auto_stop) or bool(settings.get("auto_stop_after_collect", False))
     return CollectorContext(
         platform=Platform(platform),
-        settings=dict(app.config.get(f"sources.{platform}.{suffix}", {}) or {}),
+        settings=settings,
         secrets=dict(app.config.secret(f"sources.{platform}.{suffix}", {}) or {}),
         data_dir=app.paths.data, tz=app.tz, logger=logging.getLogger(f"bureau.collector.{platform}"),
     )
@@ -142,6 +147,12 @@ def platform_dto(app: Any, platform: str, *, demo_view: bool = False, scope_demo
 def masked_platform_config(app: Any, platform: str, adapter: str) -> dict[str, Any]:
     suffix = adapter_suffix(adapter)
     cfg = dict(app.config.get(f"sources.{platform}.{suffix}", {}) or {})
+    if platform == "wechat" and suffix == "wda":
+        top_auto_stop = app.config.get("sources.wechat.auto_stop_after_collect")
+        if top_auto_stop is not None:
+            cfg["auto_stop_after_collect"] = bool(top_auto_stop) or bool(cfg.get("auto_stop_after_collect", False))
+        else:
+            cfg.setdefault("auto_stop_after_collect", False)
     for k, v in (app.config.secret(f"sources.{platform}.{suffix}", {}) or {}).items():
         cfg[k] = mask_secret(v)
     return cfg
@@ -153,6 +164,8 @@ def save_platform_config(app: Any, platform: str, body: dict[str, Any]) -> None:
     patch: dict[str, Any] = {}
     if body.get("enabled") is not None:
         patch["enabled"] = bool(body["enabled"])
+    if platform == "wechat" and body.get("auto_stop_after_collect") is not None:
+        patch["auto_stop_after_collect"] = _coerce(body["auto_stop_after_collect"], "bool")
     adapter = body.get("adapter") or app.config.get(f"sources.{platform}.adapter")
     if body.get("adapter"):
         if body["adapter"] not in adapter_keys(platform):
@@ -171,6 +184,8 @@ def save_platform_config(app: Any, platform: str, body: dict[str, Any]) -> None:
             else:
                 settings_part[k] = _coerce(v, t)
         suffix = adapter_suffix(adapter)
+        if platform == "wechat" and suffix == "wda" and "auto_stop_after_collect" in settings_part:
+            patch["auto_stop_after_collect"] = bool(settings_part.pop("auto_stop_after_collect"))
         if settings_part:
             patch[suffix] = settings_part
         if secrets_part:

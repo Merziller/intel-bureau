@@ -556,3 +556,228 @@ def test_ensure_source_ready_recovers_single_blip_and_fails_fast_when_down(tmp_p
         else:
             raise AssertionError("WDA 不可达时应报错")
     assert hits["count"] == 2
+
+
+def test_auto_stop_disabled_by_default_never_starts_or_stops(tmp_path):
+    events = {"started": 0, "stopped": 0}
+    fake_exe = tmp_path / "WeChatDataAnalysis.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    http = MockHTTP(handler)
+    c = WdaCollector(
+        collector_ctx(tmp_path, "wechat", {}),
+        transport=http.transport,
+        exe_finder=lambda **_: fake_exe,
+        process_launcher=lambda exe, **_: events.__setitem__("started", events["started"] + 1),
+        process_stopper=lambda: events.__setitem__("stopped", events["stopped"] + 1) or {"ok": True},
+        startup_poll_interval=0.01,
+    )
+    assert c.auto_stop_after_collect is False
+    res = run(c.fetch_messages(GROUP, dt("2026-10-27 08:00"), dt("2026-10-28 08:00")))
+    assert len(res.messages) > 0
+    run(c.aclose())
+    assert events == {"started": 0, "stopped": 0}
+
+
+def test_auto_stop_on_demand_starts_when_down_and_stops_after_collect(tmp_path):
+    state = {"running": False, "started_with": None, "stop_calls": 0}
+    fake_exe = tmp_path / "WeChatDataAnalysis.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    def on_demand_handler(request: httpx.Request) -> httpx.Response:
+        if not state["running"]:
+            raise httpx.ConnectError("connection refused")
+        return handler(request)
+
+    def fake_launch(exe, **_):
+        state["started_with"] = exe
+        state["running"] = True
+
+    def fake_stop():
+        state["stop_calls"] += 1
+        state["running"] = False
+        return {"attempted": ["WeChatDataAnalysis.exe", "wechat-backend.exe", "wechatdb_broker.exe"], "ok": True}
+
+    http = MockHTTP(on_demand_handler)
+    c = WdaCollector(
+        collector_ctx(tmp_path, "wechat", {"auto_stop_after_collect": True}),
+        transport=http.transport,
+        exe_finder=lambda **_: fake_exe,
+        process_launcher=fake_launch,
+        process_stopper=fake_stop,
+        startup_poll_interval=0.01,
+    )
+    res = run(c.fetch_messages(GROUP, dt("2026-10-27 08:00"), dt("2026-10-28 08:00")))
+    assert state["started_with"] == fake_exe
+    assert c._started_by_collector is True
+    assert len(res.messages) > 0
+    assert state["stop_calls"] == 0
+    run(c.aclose())
+    assert state["stop_calls"] == 1
+    assert state["running"] is False
+    # 幂等：再次 aclose 不重复停
+    run(c.aclose())
+    assert state["stop_calls"] == 1
+
+
+def test_auto_stop_stops_already_running_wda_after_collect(tmp_path):
+    events = {"started": 0, "stopped": 0}
+    fake_exe = tmp_path / "WeChatDataAnalysis.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    http = MockHTTP(handler)
+    c = WdaCollector(
+        collector_ctx(tmp_path, "wechat", {"auto_stop_after_collect": True}),
+        transport=http.transport,
+        exe_finder=lambda **_: fake_exe,
+        process_launcher=lambda exe, **_: events.__setitem__("started", events["started"] + 1),
+        process_stopper=lambda: events.__setitem__("stopped", events["stopped"] + 1) or {"ok": True},
+        startup_poll_interval=0.01,
+    )
+    res = run(c.fetch_messages(GROUP, dt("2026-10-27 08:00"), dt("2026-10-28 08:00")))
+    assert len(res.messages) > 0
+    run(c.aclose())
+    assert events["started"] == 0
+    assert events["stopped"] == 1
+
+
+def test_auto_stop_health_is_standby_and_never_starts_or_stops(tmp_path):
+    events = {"started": 0, "stopped": 0}
+    fake_exe = tmp_path / "WeChatDataAnalysis.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    http = MockHTTP(refuse)
+    c = WdaCollector(
+        collector_ctx(tmp_path, "wechat", {"auto_stop_after_collect": True}),
+        transport=http.transport,
+        exe_finder=lambda **_: fake_exe,
+        process_launcher=lambda exe, **_: events.__setitem__("started", events["started"] + 1),
+        process_stopper=lambda: events.__setitem__("stopped", events["stopped"] + 1) or {"ok": True},
+        startup_poll_interval=0.01,
+    )
+    h = run(c.health())
+    run(c.aclose())
+    assert h.ok and h.state is Health.OK
+    assert h.data.get("standby") is True and h.data.get("on_demand") is True
+    assert "按需启停待命中" in h.detail
+    assert events == {"started": 0, "stopped": 0}
+
+
+def test_auto_stop_refuses_non_loopback_process_control(tmp_path):
+    events = {"started": 0, "stopped": 0}
+    fake_exe = tmp_path / "WeChatDataAnalysis.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    http = MockHTTP(handler)
+    c = WdaCollector(
+        collector_ctx(tmp_path, "wechat", {"base_url": "http://192.168.1.99:10392", "auto_stop_after_collect": True}),
+        transport=http.transport,
+        exe_finder=lambda **_: fake_exe,
+        process_launcher=lambda exe, **_: events.__setitem__("started", events["started"] + 1),
+        process_stopper=lambda: events.__setitem__("stopped", events["stopped"] + 1) or {"ok": True},
+        startup_poll_interval=0.01,
+    )
+    res = run(c.fetch_messages(GROUP, dt("2026-10-27 08:00"), dt("2026-10-28 08:00")))
+    assert len(res.messages) > 0
+    run(c.aclose())
+    assert events == {"started": 0, "stopped": 0}
+
+
+def test_auto_stop_defer_and_concurrent_leases(tmp_path):
+    stop_calls = []
+
+    def fake_stop():
+        stop_calls.append(1)
+        return {"ok": True}
+
+    http1 = MockHTTP(handler)
+    http2 = MockHTTP(handler)
+    c1 = WdaCollector(
+        collector_ctx(tmp_path, "wechat", {"auto_stop_after_collect": True}),
+        transport=http1.transport,
+        defer_auto_stop=True,
+        process_stopper=fake_stop,
+    )
+    c2 = WdaCollector(
+        collector_ctx(tmp_path, "wechat", {"auto_stop_after_collect": True}),
+        transport=http2.transport,
+        process_stopper=fake_stop,
+    )
+    run(c1.fetch_messages(GROUP, dt("2026-10-28 07:00"), dt("2026-10-28 08:00")))
+    run(c2.fetch_messages(GROUP, dt("2026-10-28 07:00"), dt("2026-10-28 08:00")))
+
+    # c1 延迟回收：aclose 不停止，且 c1 仍持租约
+    run(c1.aclose())
+    assert len(stop_calls) == 0
+    # c2 结束时 c1 仍在租约中（模拟 compose 取图进行中），不得误杀
+    run(c2.aclose())
+    assert len(stop_calls) == 0
+    # c1 完成媒体取回后调用 finalize_deferred_stop，租约归零并统一回收
+    run(c1.finalize_deferred_stop())
+    assert len(stop_calls) == 1
+    # 幂等再调不重复触发
+    run(c1.finalize_deferred_stop())
+    assert len(stop_calls) == 1
+
+
+def test_stop_wda_processes_graceful_then_force_never_touches_wechat():
+    import subprocess
+    from bureau.collectors.wechat_wda import WDA_PROCESS_NAMES, stop_wda_processes
+
+    calls: list[list[str]] = []
+    tasklist_round = {"n": 0}
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[0] == "tasklist":
+            tasklist_round["n"] += 1
+            # 第 1 次检查（优雅关闭后）仍残留 wechat-backend.exe，触发 /T /F 兜底后第 2 次检查清空
+            if tasklist_round["n"] == 1:
+                return subprocess.CompletedProcess(cmd, 0, '"wechat-backend.exe","1234","Console","1","900,000 K"\n', "")
+            return subprocess.CompletedProcess(cmd, 0, '"WeChat.exe","999","Console","1","120,000 K"\n', "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res = stop_wda_processes(graceful_wait_sec=0.0, run_fn=fake_run, sleep_fn=lambda _: None)
+    assert res["ok"] is True
+    assert res["forced"] is True
+    # 严禁触碰 WeChat.exe / Weixin.exe / WeChatAppEx.exe
+    flat = " ".join(" ".join(c) for c in calls).lower()
+    assert "wechat.exe" not in flat and "weixin.exe" not in flat and "wechatappex" not in flat
+    # 优雅阶段必须先尝试全部 3 类 WDA 进程（不带 /F）
+    for pname in WDA_PROCESS_NAMES:
+        assert ["taskkill", "/IM", pname] in calls
+    # 强制兜底仅针对残留进程
+    assert ["taskkill", "/T", "/F", "/IM", "wechat-backend.exe"] in calls
+
+
+def test_settings_example_and_platforms_auto_stop_wiring(tmp_path):
+    from pathlib import Path
+    import yaml
+    from bureau.core.app import AppContext
+    from bureau.core.paths import resolve_paths
+    from bureau.core.platforms import collector_context, save_platform_config
+
+    example_path = Path(__file__).resolve().parents[2] / "config" / "settings.example.yaml"
+    example_cfg = yaml.safe_load(example_path.read_text(encoding="utf-8"))
+    assert example_cfg["sources"]["wechat"]["auto_stop_after_collect"] is False
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "settings.example.yaml").write_text(example_path.read_text(encoding="utf-8"), encoding="utf-8")
+    paths = resolve_paths(root=tmp_path, data=tmp_path / "data", config=cfg_dir)
+    app = AppContext(paths)
+    try:
+        # 默认 false
+        ctx0 = collector_context(app, "wechat", "wechat.wda")
+        assert ctx0.settings.get("auto_stop_after_collect") is False
+
+        # 顶层 sources.wechat.auto_stop_after_collect=True 透传给 wechat.wda
+        app.config.update_settings({"sources": {"wechat": {"auto_stop_after_collect": True}}})
+        ctx1 = collector_context(app, "wechat", "wechat.wda")
+        assert ctx1.settings.get("auto_stop_after_collect") is True
+
+        # 通过 save_platform_config 切回 False 同步更新顶层键
+        save_platform_config(app, "wechat", {"config": {"auto_stop_after_collect": False}})
+        assert app.config.get("sources.wechat.auto_stop_after_collect") is False
+    finally:
+        app.close()

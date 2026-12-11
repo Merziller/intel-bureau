@@ -18,6 +18,7 @@ sources:
   wechat:
     enabled: false
     adapter: wechat.wda
+    auto_stop_after_collect: false # 按需启停 WDA：开启后采集时若未运行则自动拉起，采完优雅停止释放 ~1.5GB 内存与 10392 端口
     wda:
       base_url: http://127.0.0.1:10392
       auto_decrypt_fallback: true

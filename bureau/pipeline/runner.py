@@ -212,6 +212,21 @@ class PipelineRunner:
                 rc.log.warn("NETSAFE", "本轮安全拦截已超过 50 次，后续拦截详见系统日志")
 
         block_tok = set_block_listener(_on_netsafe_block)
+        rc.v2["_runner_manages_wda_cleanup"] = True
+
+        async def _cleanup_deferred_wda() -> None:
+            wda_col = rc.v2.pop("_deferred_wda_collector", None)
+            if wda_col is None:
+                return
+            finalize = getattr(wda_col, "finalize_deferred_stop", None)
+            if callable(finalize):
+                try:
+                    res = await finalize()
+                    if isinstance(res, dict) and res.get("attempted"):
+                        rc.log.info("SCOUT", "按需启停：微信采集与媒体取回完毕，已优雅停止本机 WDA 释放内存", "collect")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("按需回收 WDA 异常：%s", exc)
+
         try:
             for idx, name in enumerate(STAGES):
                 if self._cancel_flag:
@@ -220,6 +235,8 @@ class PipelineRunner:
                     self._finish_stage(rc, name, "skipped", {}, stopped, None, None)
                     continue
                 ok, msg = await self._run_stage(rc, name)
+                if name == "compose":
+                    await _cleanup_deferred_wda()
                 if ok == "stop":
                     stopped = msg
                 elif ok == "fail_closed":
@@ -246,6 +263,7 @@ class PipelineRunner:
             status, error = "failed", f"运行出错：{exc}"
             log.exception("运行 %s 出错", rc.run_id)
         finally:
+            await _cleanup_deferred_wda()
             reset_block_listener(block_tok)
             store.update_run(rc.run_id, status=status, error=error, finished_at=store.now_iso(),
                              totals=self._totals(rc))

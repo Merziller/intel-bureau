@@ -17,10 +17,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
+import subprocess
+import sys
+import threading
 import time
 from datetime import datetime, time as dt_time, timedelta
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
@@ -36,6 +41,241 @@ DEFAULT_BASE_URL = "http://127.0.0.1:10392"
 SECURITY_NOTE = "本地 API 无鉴权且 CORS 为 *，不用时请关闭"
 PAGE_SIZE = 500                 # /api/chat/messages 的上限
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# 仅针对 WeChatDataAnalysis 自身进程（严禁触碰 WeChat.exe / Weixin.exe / WeChatAppEx.exe）
+WDA_PROCESS_NAMES: tuple[str, ...] = (
+    "WeChatDataAnalysis.exe",
+    "wechat-backend.exe",
+    "wechatdb_broker.exe",
+)
+WDA_POSIX_PATTERNS: tuple[str, ...] = (
+    "WeChatDataAnalysis",
+    "wechat-backend",
+    "wechatdb_broker",
+)
+_WDA_LIFECYCLE_LOCK = threading.RLock()
+_WDA_ACTIVE_LEASES = 0
+
+
+def _acquire_wda_lease() -> int:
+    global _WDA_ACTIVE_LEASES
+    with _WDA_LIFECYCLE_LOCK:
+        _WDA_ACTIVE_LEASES += 1
+        return _WDA_ACTIVE_LEASES
+
+
+def _release_wda_lease() -> int:
+    global _WDA_ACTIVE_LEASES
+    with _WDA_LIFECYCLE_LOCK:
+        _WDA_ACTIVE_LEASES = max(0, _WDA_ACTIVE_LEASES - 1)
+        return _WDA_ACTIVE_LEASES
+
+
+def find_wda_executable(*, exe_path: str | None = None, data_dir: Path | None = None) -> Path | None:
+    """查找本机已安装的 WeChatDataAnalysis 可执行文件（优先桌面主程序以完整初始化环境，其次无头后端）。"""
+    candidates: list[Path] = []
+    raw_custom = str(exe_path or "").strip()
+    if raw_custom:
+        candidates.append(Path(os.path.expandvars(os.path.expanduser(raw_custom))))
+
+    roots: list[Path] = []
+    if data_dir is not None:
+        roots.append(Path(data_dir).resolve().parent)
+    roots.append(Path(__file__).resolve().parents[2])
+
+    seen_roots: set[str] = set()
+    for root in roots:
+        key = str(root).lower()
+        if key in seen_roots:
+            continue
+        seen_roots.add(key)
+        wda_dir = root / "third_party" / "tools" / "wda" / "WeChatDataAnalysis"
+        if os.name == "nt":
+            candidates.append(wda_dir / "WeChatDataAnalysis.exe")
+            candidates.append(wda_dir / "resources" / "backend" / "wechat-backend.exe")
+        else:
+            candidates.append(wda_dir / "WeChatDataAnalysis")
+            candidates.append(wda_dir / "resources" / "backend" / "wechat-backend")
+
+    if os.name == "nt":
+        for env_key in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(env_key)
+            if base:
+                candidates.append(Path(base) / "Programs" / "WeChatDataAnalysis" / "WeChatDataAnalysis.exe")
+                candidates.append(Path(base) / "WeChatDataAnalysis" / "WeChatDataAnalysis.exe")
+    elif sys.platform == "darwin":
+        candidates.append(Path("/Applications/WeChatDataAnalysis.app/Contents/MacOS/WeChatDataAnalysis"))
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def launch_wda_process(exe: Path, *, base_url: str = DEFAULT_BASE_URL) -> subprocess.Popen[Any]:
+    """按需以最小化/后台分离方式拉起本机 WeChatDataAnalysis 进程。"""
+    exe_path = Path(exe).resolve()
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    parsed = urlparse(base_url)
+    if parsed.hostname:
+        env.setdefault("WECHAT_TOOL_HOST", parsed.hostname)
+    if parsed.port:
+        env.setdefault("WECHAT_TOOL_PORT", str(parsed.port))
+
+    # 若直接启动 wechat-backend.exe，尽力自动补全桌面版输出与数据目录
+    if exe_path.name.lower().startswith("wechat-backend"):
+        app_root = exe_path.parent.parent.parent
+        out_loc_file = app_root / "output-location.path"
+        if out_loc_file.is_file():
+            try:
+                out_dir = out_loc_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if out_dir:
+                    env.setdefault("WECHAT_TOOL_OUTPUT_DIR", out_dir)
+                    env.setdefault("WECHAT_TOOL_DATA_DIR", str(Path(out_dir).parent))
+            except OSError:
+                pass
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            default_data = Path(appdata) / "wechat-data-analysis-desktop"
+            env.setdefault("WECHAT_TOOL_DATA_DIR", str(default_data))
+            env.setdefault("WECHAT_TOOL_OUTPUT_DIR", str(default_data / "output"))
+
+    popen_kw: dict[str, Any] = {
+        "cwd": str(exe_path.parent),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        creationflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        )
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        # SW_SHOWMINNOACTIVE = 7：最小化启动，不抢占用户当前焦点
+        startupinfo.wShowWindow = 7
+        popen_kw["creationflags"] = creationflags
+        popen_kw["startupinfo"] = startupinfo
+    else:
+        popen_kw["start_new_session"] = True
+    return subprocess.Popen([str(exe_path)], **popen_kw)
+
+
+def _running_windows_wda_processes(
+    run_fn: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[str]:
+    """查询当前仍在运行的 WDA 相关进程名（只认白名单，绝不涉及微信本体）。"""
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    running: list[str] = []
+    try:
+        proc = run_fn(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=cflags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return running
+    if proc.returncode != 0:
+        return running
+    lower_out = (proc.stdout or "").lower()
+    for pname in WDA_PROCESS_NAMES:
+        if f'"{pname.lower()}"' in lower_out or pname.lower() in lower_out:
+            running.append(pname)
+    return running
+
+
+def stop_wda_processes(
+    *,
+    graceful_wait_sec: float = 4.0,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """优雅停止本机 WeChatDataAnalysis / wechat-backend / wechatdb_broker，释放 ~1.5 GB 内存与 10392 端口。
+
+    安全红线：严格仅停止 WDA 自身 3 类进程，绝不触碰 PC 微信本体（WeChat.exe / Weixin.exe / WeChatAppEx.exe）。
+    """
+    runner = run_fn or subprocess.run
+    sleeper = sleep_fn or time.sleep
+    attempted: list[str] = []
+    forced = False
+
+    if os.name == "nt":
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        # 第一阶段：优雅关闭（不带 /F），给应用落盘与释放句柄时间
+        for pname in WDA_PROCESS_NAMES:
+            attempted.append(pname)
+            try:
+                runner(
+                    ["taskkill", "/IM", pname],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    creationflags=cflags,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+        deadline = time.monotonic() + max(0.0, float(graceful_wait_sec))
+        remaining = _running_windows_wda_processes(runner)
+        while remaining and time.monotonic() < deadline:
+            sleeper(0.25)
+            remaining = _running_windows_wda_processes(runner)
+
+        # 第二阶段：若仍有残留进程（如无窗口后台进程忽略 WM_CLOSE），执行 /T /F 兜底回收
+        if remaining:
+            forced = True
+            for pname in remaining:
+                try:
+                    runner(
+                        ["taskkill", "/T", "/F", "/IM", pname],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=10,
+                        creationflags=cflags,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    continue
+            sleeper(0.2)
+            remaining = _running_windows_wda_processes(runner)
+        return {
+            "attempted": attempted,
+            "forced": forced,
+            "remaining": remaining,
+            "ok": len(remaining) == 0,
+        }
+
+    # POSIX（macOS / Linux）
+    for pat in WDA_POSIX_PATTERNS:
+        attempted.append(pat)
+        try:
+            runner(["pkill", "-TERM", "-f", pat], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+    if graceful_wait_sec > 0:
+        sleeper(min(2.0, float(graceful_wait_sec)))
+    for pat in WDA_POSIX_PATTERNS:
+        try:
+            chk = runner(["pgrep", "-f", pat], capture_output=True, text=True, timeout=5)
+            if chk.returncode == 0 and (chk.stdout or "").strip():
+                forced = True
+                runner(["pkill", "-KILL", "-f", pat], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return {"attempted": attempted, "forced": forced, "remaining": [], "ok": True}
 _CORE_MSG_DB_RE = re.compile(r"(?:^|[/\\:\s'\"])(message(?:_\d+)?\.db)(?:$|\s|:|[,;\"')\]])", re.IGNORECASE)
 _KNOWN_ERRORS = {
     "No chat accounts found": "WeChatDataAnalysis 里还没有可用的账号：请先在 WDA 里获取密钥并解密",
@@ -122,17 +362,38 @@ class WdaCollector(Collector):
     platforms = (Platform.WECHAT,)
     supports_realtime = False
 
-    def __init__(self, ctx: CollectorContext, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        ctx: CollectorContext,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        defer_auto_stop: bool = False,
+        exe_finder: Callable[..., Path | None] | None = None,
+        process_launcher: Callable[..., Any] | None = None,
+        process_stopper: Callable[..., dict[str, Any]] | None = None,
+        startup_poll_interval: float = 0.5,
+    ) -> None:
         super().__init__(ctx)
         s = ctx.settings or {}
         self.base_url = (as_str(s.get("base_url")) or DEFAULT_BASE_URL).rstrip("/")
         self.account_setting = as_str(s.get("account")) or None
         self.sync_before_fetch = bool(s.get("sync_before_fetch", False))
         self.auto_decrypt_fallback = bool(s.get("auto_decrypt_fallback", True))
+        self.auto_stop_after_collect = bool(s.get("auto_stop_after_collect", False))
+        self.exe_path_setting = as_str(s.get("exe_path")) or None
+        try:
+            self.startup_timeout = max(1.0, float(s.get("startup_timeout_sec") or 30.0))
+        except (TypeError, ValueError):
+            self.startup_timeout = 30.0
+        self.defer_auto_stop = bool(defer_auto_stop)
         raw_source = as_str(s.get("source")).lower()
         self.source: str | None = None if raw_source in ("", "auto") else raw_source
         self.tz = get_tz(ctx.tz)
         self._transport = transport
+        self._exe_finder = exe_finder or find_wda_executable
+        self._process_launcher = process_launcher or launch_wda_process
+        self._process_stopper = process_stopper or stop_wda_processes
+        self._startup_poll_interval = max(0.01, float(startup_poll_interval))
         self._account: str | None = None
         self._account_info: dict[str, Any] = {}
         self._source_lock: asyncio.Lock | None = None
@@ -141,6 +402,10 @@ class WdaCollector(Collector):
         self._source_error: WdaError | None = None
         self._down_failures = 0
         self._decrypted_refreshed = False
+        self._lease_held = False
+        self._did_collect = False
+        self._started_by_collector = False
+        self._wda_stopped = False
         self.fallback_notice: str | None = None
 
     @classmethod
@@ -157,9 +422,104 @@ class WdaCollector(Collector):
                         help="一般保持自动。实时模式不可用或内核过期时，可自动触发 WDA 纯 Python 解密快照读取最新消息"),
             ConfigField(key="auto_decrypt_fallback", label="实时失效时自动解密快照兜底", type="bool", default=True,
                         help="自动模式下探测到 WDA 实时内核失效（如 45 天有效期到期）时，自动调用本机 WDA 纯 Python 解密接口刷新快照"),
+            ConfigField(key="auto_stop_after_collect", label="按需启停 WDA（采后自动停止省内存）", type="bool", default=False,
+                        help="对应 settings.yaml 的 sources.wechat.auto_stop_after_collect（默认关闭）。开启后仅对本机回环地址生效：采集时若 WDA 未运行会自动拉起，采完优雅停止释放 ~1.5 GB 内存并关闭 10392 端口"),
             ConfigField(key="sync_before_fetch", label="拉取前先同步到解密快照", type="bool", default=False,
                         help="只在数据来源为「只读解密快照」时有用：先调用 WDA 的实时同步再读取"),
         ]
+
+    def _acquire_lease_once(self) -> None:
+        if self._lease_held:
+            return
+        _acquire_wda_lease()
+        self._lease_held = True
+
+    def should_stop_wda(self) -> bool:
+        """判断是否需要在采集结束后优雅停止本机 WDA 进程。"""
+        return (
+            self.auto_stop_after_collect
+            and _is_loopback_url(self.base_url)
+            and (self._did_collect or self._started_by_collector)
+        )
+
+    async def _ensure_wda_running(self) -> None:
+        """按需启停：采集开始前检测本机 WDA；开启 auto_stop_after_collect 且未运行时自动拉起并等待端口就绪。"""
+        self._did_collect = True
+        if not self.auto_stop_after_collect or not _is_loopback_url(self.base_url):
+            return
+        self._acquire_lease_once()
+        try:
+            await self._accounts(timeout=3.0)
+            return
+        except WdaError as exc:
+            if not exc.down:
+                return
+        exe = self._exe_finder(exe_path=self.exe_path_setting, data_dir=self.ctx.data_dir)
+        if exe is None:
+            raise WdaError(
+                f"连不上 WeChatDataAnalysis（{self.base_url}），且本机未找到可自动拉起的 WDA 程序",
+                "请安装 WeChatDataAnalysis 到 third_party/tools/wda/，或手动启动后再试",
+                down=True,
+            )
+        log.info("按需启停：本机 WDA 未运行，正在自动拉起 %s", exe)
+        try:
+            await asyncio.to_thread(self._process_launcher, exe, base_url=self.base_url)
+        except OSError as exc:
+            raise WdaError(
+                f"自动拉起 WeChatDataAnalysis 失败：{exc}",
+                f"请检查可执行文件或手动启动：{exe}",
+                down=True,
+            ) from None
+        self._started_by_collector = True
+        deadline = time.monotonic() + self.startup_timeout
+        last_err: WdaError | None = None
+        while time.monotonic() < deadline:
+            await asyncio.sleep(self._startup_poll_interval)
+            try:
+                await self._accounts(timeout=3.0)
+                log.info("按需启停：本机 WDA 已就绪（%s）", self.base_url)
+                return
+            except WdaError as exc:
+                if not exc.down:
+                    return
+                last_err = exc
+        raise WdaError(
+            f"已自动拉起 WeChatDataAnalysis，但在 {self.startup_timeout:.0f} 秒内仍未监听 {self.base_url}",
+            (last_err.hint if last_err else None) or "请检查 WDA 桌面端是否弹出确认框或端口被占用",
+            down=True,
+        )
+
+    async def _stop_wda_now(self) -> dict[str, Any] | None:
+        if self._wda_stopped:
+            return None
+        remaining_leases = 0
+        if self._lease_held:
+            remaining_leases = _release_wda_lease()
+            self._lease_held = False
+        if not self.should_stop_wda():
+            return None
+        if remaining_leases > 0:
+            log.info("按需启停：仍有 %d 个微信采集租约运行中，暂缓停止本机 WDA", remaining_leases)
+            return None
+        self._wda_stopped = True
+        try:
+            result = await asyncio.to_thread(self._process_stopper)
+            log.info("按需启停：采集完毕已优雅回收本机 WDA 进程（result=%s）", result)
+            return result
+        except Exception as exc:  # noqa: BLE001
+            log.warning("按需启停：停止本机 WDA 进程失败：%s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    async def aclose(self) -> None:
+        if self.defer_auto_stop:
+            return None
+        await self._stop_wda_now()
+        return None
+
+    async def finalize_deferred_stop(self) -> dict[str, Any] | None:
+        """供完整流水线在媒体取回完毕或收尾 finally 阶段统一回收延迟停止的 WDA。"""
+        self.defer_auto_stop = False
+        return await self._stop_wda_now()
 
     async def _get(self, path: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0,
                    method: str = "GET", json_body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -375,6 +735,7 @@ class WdaCollector(Collector):
                     raise self._source_error
                 return self._account or self.account_setting, self._effective_source
             try:
+                await self._ensure_wda_running()
                 account = await self._resolve_account()
                 if self.source == "decrypted":
                     self._effective_source = "decrypted"
@@ -400,6 +761,24 @@ class WdaCollector(Collector):
         try:
             data = await self._accounts(timeout=3.0)
         except WdaError as exc:
+            if (
+                exc.down
+                and self.auto_stop_after_collect
+                and _is_loopback_url(self.base_url)
+                and self._exe_finder(exe_path=self.exe_path_setting, data_dir=self.ctx.data_dir) is not None
+            ):
+                return HealthStatus(
+                    ok=True,
+                    state=Health.OK,
+                    detail="按需启停待命中：WeChatDataAnalysis 当前未驻留（节省内存），采集时将自动拉起并在采后回收",
+                    hint=f"已开启按需启停（sources.wechat.auto_stop_after_collect=true），平时关闭可释放内存并避免 10392 端口常驻暴露。{SECURITY_NOTE}",
+                    data={
+                        "base_url": self.base_url,
+                        "on_demand": True,
+                        "standby": True,
+                        "auto_stop_after_collect": True,
+                    },
+                )
             return HealthStatus(ok=False, state=Health.DOWN, detail=exc.message,
                                 hint=f"{exc.hint or ''}。{SECURITY_NOTE}".lstrip("。"),
                                 data={"base_url": self.base_url})
@@ -484,6 +863,7 @@ class WdaCollector(Collector):
                                   "realtime": realtime})
 
     async def list_groups(self) -> list[GroupInfo]:
+        await self._ensure_wda_running()
         account = await self._resolve_account()
         query_source = self._effective_source if self._decrypted_refreshed else self.source
         data = await self._get("/api/chat/sessions", {"account": account, "limit": 2000, "include_hidden": "true",

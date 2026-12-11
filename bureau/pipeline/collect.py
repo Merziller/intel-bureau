@@ -239,6 +239,16 @@ async def run(rc: RunContext) -> StageResult:
                 unavailable.append(p)
                 rc.log.warn("SCOUT", f"{exc}；该平台只使用已入库的消息", "collect")
                 continue
+            if (
+                p == "wechat"
+                and getattr(collector, "auto_stop_after_collect", False)
+                and rc.v2.get("_runner_manages_wda_cleanup")
+                and rc.cfg("media.enabled", True)
+                and hasattr(collector, "finalize_deferred_stop")
+            ):
+                # 完整流水线的 compose 阶段仍需经 WDA 取回微信图片/视频，由 PipelineRunner 在 compose 后或 finally 统一回收
+                collector.defer_auto_stop = True
+                rc.v2["_deferred_wda_collector"] = collector
             tasks.append(_collect_platform(rc, p, gs, collector))
         results = await asyncio.gather(*tasks)
         inserted = sum(r["inserted"] for r in results)
